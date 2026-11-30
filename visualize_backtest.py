@@ -55,7 +55,7 @@ def _compute_kpis(eq_df: pd.DataFrame, trade_df: pd.DataFrame) -> dict[str, floa
     dd_pct_series = eq_df["drawdown_pct"].to_numpy(dtype=float)
     peak_eq = eq_df["peak_equity"].to_numpy(dtype=float)
 
-    initial_cap = float(eq[0] - eq_df["daily_pnl"].iloc[0]) if len(eq) > 0 else 100_000.0
+    initial_cap = float(eq[0] - eq_df["daily_pnl"].iloc[0]) if len(eq) > 0 else 20_000.0
     final_eq = float(eq[-1])
     net_pnl = final_eq - initial_cap
     total_ret_pct = ((final_eq / initial_cap) - 1.0) * 100.0 if initial_cap > 0 else 0.0

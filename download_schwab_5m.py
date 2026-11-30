@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import numpy as np
 import pandas as pd
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 from schwab.auth import easy_client
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -52,7 +53,9 @@ class MonotonicRateLimiter:
 
 def load_schwab_credentials() -> tuple[str, str, str]:
     """Load Schwab API credentials from environment / ``.env``."""
-    load_dotenv()
+    dotenv_path = find_dotenv(usecwd=True)
+    if dotenv_path:
+        load_dotenv(dotenv_path)
     api_key = os.getenv("SCHWAB_API_KEY", "").strip()
     app_secret = os.getenv("SCHWAB_APP_SECRET", "").strip()
     callback_url = os.getenv("SCHWAB_CALLBACK_URL", DEFAULT_CALLBACK_URL).strip()
@@ -226,19 +229,26 @@ def parse_and_clean_candles(candles: Sequence[dict[str, Any]]) -> pd.DataFrame:
     return _clean_ohlcv_rth(df)
 
 
-def merge_with_existing_csv(new_df: pd.DataFrame, csv_path: Path) -> pd.DataFrame:
-    """Merge newly fetched bars with an existing UTC CSV, keeping older history."""
-    cleaned_new = _clean_ohlcv_rth(new_df) if not new_df.empty else new_df
+def _empty_ohlcv_df() -> pd.DataFrame:
+    """Return an empty UTC-indexed OHLCV DataFrame with canonical columns."""
+    return pd.DataFrame(
+        columns=["open", "high", "low", "close", "volume"],
+        index=pd.DatetimeIndex([], tz=UTC, name="timestamp"),
+    )
+
+
+def load_existing_csv(csv_path: Path) -> pd.DataFrame:
+    """Load and RTH-clean an existing UTC OHLCV CSV, returning empty if absent/corrupt."""
     if not csv_path.exists() or csv_path.stat().st_size == 0:
-        return cleaned_new
+        return _empty_ohlcv_df()
 
     try:
         existing = pd.read_csv(csv_path)
     except pd.errors.EmptyDataError:
-        return cleaned_new
+        return _empty_ohlcv_df()
 
     if existing.empty or not set(CSV_COLUMNS).issubset(existing.columns):
-        return cleaned_new
+        return _empty_ohlcv_df()
 
     existing_ts = pd.to_datetime(
         existing["timestamp"], format="ISO8601", utc=True, errors="coerce"
@@ -253,7 +263,13 @@ def merge_with_existing_csv(new_df: pd.DataFrame, csv_path: Path) -> pd.DataFram
         },
         index=pd.DatetimeIndex(existing_ts, name="timestamp"),
     )
-    existing_df = _clean_ohlcv_rth(existing_df)
+    return _clean_ohlcv_rth(existing_df)
+
+
+def merge_with_existing_csv(new_df: pd.DataFrame, csv_path: Path) -> pd.DataFrame:
+    """Merge newly fetched bars with an existing UTC CSV, keeping older history."""
+    cleaned_new = _clean_ohlcv_rth(new_df) if not new_df.empty else new_df
+    existing_df = load_existing_csv(csv_path)
     if existing_df.empty:
         return cleaned_new
     if cleaned_new.empty:
@@ -261,6 +277,97 @@ def merge_with_existing_csv(new_df: pd.DataFrame, csv_path: Path) -> pd.DataFram
 
     combined = pd.concat([existing_df, cleaned_new])
     return _clean_ohlcv_rth(combined)
+
+
+def _last_closed_rth_session_et(now_utc: datetime) -> tuple[datetime, datetime] | None:
+    """Return ``(final_bar_et, session_close_et)`` when RTH is closed, or ``None`` if open."""
+    now_et = now_utc.astimezone(ET_TZ)
+    weekday = now_et.weekday()  # 0=Mon .. 6=Sun
+    cur_t = now_et.time()
+
+    if weekday < 5 and dt_time(9, 30) <= cur_t < dt_time(16, 0):
+        return None
+
+    if weekday < 5 and cur_t >= dt_time(16, 0):
+        session_date = now_et.date()
+    else:
+        if weekday == 0:
+            days_back = 3
+        elif weekday == 6:
+            days_back = 2
+        else:
+            days_back = 1
+        session_date = now_et.date() - timedelta(days=days_back)
+
+    final_bar_et = datetime(
+        session_date.year, session_date.month, session_date.day, 15, 55, tzinfo=ET_TZ
+    )
+    session_close_et = datetime(
+        session_date.year, session_date.month, session_date.day, 16, 0, tzinfo=ET_TZ
+    )
+    return final_bar_et, session_close_et
+
+
+def is_rth_data_up_to_date(
+    existing_df: pd.DataFrame,
+    csv_path: Path,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True when ``existing_df`` already covers the latest closed RTH session."""
+    if existing_df.empty or not csv_path.exists():
+        return False
+
+    now = now_utc or datetime.now(UTC)
+    last_closed = _last_closed_rth_session_et(now)
+    if last_closed is None:
+        return False
+
+    final_bar_et, session_close_et = last_closed
+    file_mtime_utc = datetime.fromtimestamp(csv_path.stat().st_mtime, tz=UTC)
+    if file_mtime_utc < session_close_et.astimezone(UTC):
+        return False
+
+    latest_ts_et = cast(pd.Timestamp, pd.DatetimeIndex(existing_df.index).max()).tz_convert(
+        ET_TZ
+    )
+    latest_dt_et = latest_ts_et.to_pydatetime()
+    return latest_dt_et >= final_bar_et or latest_dt_et.date() == final_bar_et.date()
+
+
+def plan_incremental_windows(
+    existing_df: pd.DataFrame,
+    csv_path: Path,
+    lookback_days: int,
+    *,
+    no_merge: bool = False,
+    skip_existing: bool = False,
+    backfill: bool = False,
+    now_utc: datetime | None = None,
+) -> list[tuple[datetime, datetime]]:
+    """Compute minimal ``(start_dt, end_dt)`` UTC windows needed without redownloading data."""
+    now = now_utc or datetime.now(UTC)
+    target_earliest = now - timedelta(days=lookback_days)
+
+    if no_merge or existing_df.empty:
+        return [(target_earliest, now)]
+
+    if skip_existing:
+        return []
+
+    windows: list[tuple[datetime, datetime]] = []
+    idx_utc = pd.DatetimeIndex(existing_df.index).tz_convert(UTC)
+    latest_dt = cast(pd.Timestamp, idx_utc.max()).to_pydatetime()
+    earliest_dt = cast(pd.Timestamp, idx_utc.min()).to_pydatetime()
+
+    if not is_rth_data_up_to_date(existing_df, csv_path, now_utc=now) and latest_dt < now:
+        windows.append((latest_dt, now))
+
+    if backfill:
+        backfill_end = earliest_dt - timedelta(milliseconds=1)
+        if target_earliest < backfill_end - timedelta(days=1):
+            windows.append((target_earliest, backfill_end))
+
+    return windows
 
 
 def format_validation_summary(symbol: str, df: pd.DataFrame) -> str:
@@ -301,14 +408,22 @@ def download_symbol_5m(
     lookback_days: int,
     rate_limiter: MonotonicRateLimiter,
     chunk_days: int = 30,
+    *,
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
 ) -> pd.DataFrame:
     """Fetch 5-minute RTH candles backwards in 30-day chunks; stop on 2 empty chunks."""
-    end_dt = datetime.now(UTC)
-    earliest_dt = end_dt - timedelta(days=lookback_days)
+    resolved_end = end_dt if end_dt is not None else datetime.now(UTC)
+    earliest_dt = (
+        start_dt if start_dt is not None else resolved_end - timedelta(days=lookback_days)
+    )
+    if earliest_dt >= resolved_end:
+        return _empty_ohlcv_df()
+
     all_candles: list[dict[str, Any]] = []
     consecutive_empty = 0
 
-    chunk_end = end_dt
+    chunk_end = resolved_end
     while chunk_end > earliest_dt:
         chunk_start = max(earliest_dt, chunk_end - timedelta(days=chunk_days))
         resp = fetch_with_retry(
@@ -372,30 +487,74 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Calendar days to walk backwards from today (default: 270).",
     )
     parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip any ticker that already has a valid non-empty CSV without calling Schwab.",
+    )
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Also fetch older history earlier than existing CSV up to --lookback-days.",
+    )
+    parser.add_argument(
         "--no-merge",
         action="store_true",
-        help="Overwrite existing CSVs instead of merging older history.",
+        help="Force full redownload over --lookback-days and overwrite existing CSVs.",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for downloading Schwab 5-minute OHLCV candles."""
+    """CLI entrypoint for downloading Schwab 5-minute OHLCV candles incrementally."""
     args = parse_args(argv)
     tickers = load_tickers(args.tickers, args.tickers_file)
-    client = create_schwab_client(args.token_path)
+    client: Any | None = None
     rate_limiter = MonotonicRateLimiter(max_requests=100, period_seconds=60.0)
 
     for symbol in tickers:
-        fresh_df = download_symbol_5m(
-            client=client,
-            symbol=symbol,
-            lookback_days=args.lookback_days,
-            rate_limiter=rate_limiter,
-        )
         csv_path = args.out_dir / f"{symbol}_5m.csv"
-        final_df = fresh_df if args.no_merge else merge_with_existing_csv(fresh_df, csv_path)
-        save_ohlcv_csv(final_df, csv_path)
+        existing_df = _empty_ohlcv_df() if args.no_merge else load_existing_csv(csv_path)
+        windows = plan_incremental_windows(
+            existing_df=existing_df,
+            csv_path=csv_path,
+            lookback_days=args.lookback_days,
+            no_merge=args.no_merge,
+            skip_existing=args.skip_existing,
+            backfill=args.backfill,
+        )
+        if not windows:
+            status = "skipped (existing)" if args.skip_existing else "up-to-date (skipped)"
+            print(f"{status} | {format_validation_summary(symbol, existing_df)}")
+            continue
+
+        if client is None:
+            client = create_schwab_client(args.token_path)
+
+        fetched_frames: list[pd.DataFrame] = []
+        for win_start, win_end in windows:
+            part_df = download_symbol_5m(
+                client=client,
+                symbol=symbol,
+                lookback_days=args.lookback_days,
+                rate_limiter=rate_limiter,
+                start_dt=win_start,
+                end_dt=win_end,
+            )
+            if not part_df.empty:
+                fetched_frames.append(part_df)
+
+        fresh_df = (
+            _clean_ohlcv_rth(pd.concat(fetched_frames)) if fetched_frames else _empty_ohlcv_df()
+        )
+        if args.no_merge or existing_df.empty:
+            final_df = fresh_df
+            save_ohlcv_csv(final_df, csv_path)
+        elif fresh_df.empty:
+            final_df = existing_df
+        else:
+            final_df = _clean_ohlcv_rth(pd.concat([existing_df, fresh_df]))
+            save_ohlcv_csv(final_df, csv_path)
+
         print(format_validation_summary(symbol, final_df))
 
     return 0

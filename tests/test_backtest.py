@@ -1131,3 +1131,155 @@ def test_downloader_safety_retries_merge_and_dst_roundtrip(
     reloaded_feat = prepare_features(pd.read_csv(dst_path))
     assert list(reloaded_feat["bar_time"]) == ["09:30", "09:30"]
     assert list(reloaded_feat["session_date"]) == ["2025-03-07", "2025-03-10"]
+
+
+def test_downloader_incremental_skips_existing_and_avoids_redownload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify up-to-date skip (0 API calls), tail-only fetch, --skip-existing, and --backfill."""
+    import os
+
+    out_dir = tmp_path / "ohlcv"
+    csv_path = out_dir / "NVDA_5m.csv"
+
+    # Build an existing CSV covering 2025-06-02 09:30 ET through 2025-06-06 15:55 ET (Friday).
+    fri_close_bar_ts = datetime(2025, 6, 6, 15, 55, tzinfo=ET_TZ).astimezone(UTC)
+    mon_open_bar_ts = datetime(2025, 6, 2, 9, 30, tzinfo=ET_TZ).astimezone(UTC)
+    existing_df = pd.DataFrame(
+        {
+            "open": [100.0, 105.0],
+            "high": [101.0, 106.0],
+            "low": [99.0, 104.0],
+            "close": [100.5, 105.5],
+            "volume": [10_000.0, 12_000.0],
+        },
+        index=pd.DatetimeIndex([mon_open_bar_ts, fri_close_bar_ts], name="timestamp"),
+    )
+    save_ohlcv_csv(existing_df, csv_path)
+
+    # Set file mtime to Friday 17:00 ET (after 16:00 ET close) and test on Sunday 2025-06-08.
+    fri_after_close = datetime(2025, 6, 6, 17, 0, tzinfo=ET_TZ).astimezone(UTC)
+    os.utime(csv_path, (fri_after_close.timestamp(), fri_after_close.timestamp()))
+    sunday_now = datetime(2025, 6, 8, 18, 0, tzinfo=ET_TZ).astimezone(UTC)
+
+    loaded = dschwab.load_existing_csv(csv_path)
+    assert dschwab.is_rth_data_up_to_date(loaded, csv_path, now_utc=sunday_now) is True
+    assert (
+        dschwab.plan_incremental_windows(loaded, csv_path, lookback_days=270, now_utc=sunday_now)
+        == []
+    )
+
+    # Half-day (e.g. Friday 12:55 ET saved after 16:00 ET) is also treated as up-to-date.
+    half_day_csv = out_dir / "HALF_5m.csv"
+    half_bar_ts = datetime(2025, 6, 6, 12, 55, tzinfo=ET_TZ).astimezone(UTC)
+    half_df = pd.DataFrame(
+        {"open": [50.0], "high": [51.0], "low": [49.0], "close": [50.5], "volume": [5_000.0]},
+        index=pd.DatetimeIndex([half_bar_ts], name="timestamp"),
+    )
+    save_ohlcv_csv(half_df, half_day_csv)
+    os.utime(half_day_csv, (fri_after_close.timestamp(), fri_after_close.timestamp()))
+    assert dschwab.is_rth_data_up_to_date(half_df, half_day_csv, now_utc=sunday_now) is True
+
+    # Mid-session capture (mtime Friday 11:00 ET < 16:00 ET) must NOT be skipped after close.
+    mid_session = datetime(2025, 6, 6, 11, 0, tzinfo=ET_TZ).astimezone(UTC)
+    os.utime(half_day_csv, (mid_session.timestamp(), mid_session.timestamp()))
+    assert dschwab.is_rth_data_up_to_date(half_df, half_day_csv, now_utc=sunday_now) is False
+
+    # Next week (Wednesday 2025-06-11 17:00 ET): only fetch missing tail [fri_close_bar, wed_now].
+    wed_now = datetime(2025, 6, 11, 17, 0, tzinfo=ET_TZ).astimezone(UTC)
+    tail_windows = dschwab.plan_incremental_windows(
+        loaded, csv_path, lookback_days=270, now_utc=wed_now
+    )
+    assert tail_windows == [(fri_close_bar_ts, wed_now)]
+
+    # --skip-existing returns no windows even when stale.
+    assert (
+        dschwab.plan_incremental_windows(
+            loaded, csv_path, lookback_days=270, skip_existing=True, now_utc=wed_now
+        )
+        == []
+    )
+
+    # --backfill fetches both missing newer tail and missing older history, skipping the middle.
+    backfill_windows = dschwab.plan_incremental_windows(
+        loaded, csv_path, lookback_days=270, backfill=True, now_utc=wed_now
+    )
+    assert len(backfill_windows) == 2
+    assert backfill_windows[0] == (fri_close_bar_ts, wed_now)
+    assert backfill_windows[1] == (
+        wed_now - timedelta(days=270),
+        mon_open_bar_ts - timedelta(milliseconds=1),
+    )
+
+    # CLI end-to-end: up-to-date ticker skips client initialization & makes 0 API calls.
+    client_created = 0
+    api_calls: list[tuple[str, datetime, datetime]] = []
+
+    class _FakeClient:
+        def get_price_history_every_five_minutes(
+            self,
+            symbol: str,
+            *,
+            start_datetime: datetime,
+            end_datetime: datetime,
+            need_extended_hours_data: bool = False,
+            need_previous_close: bool = False,
+        ) -> Any:
+            del need_extended_hours_data, need_previous_close
+            api_calls.append((symbol, start_datetime, end_datetime))
+            new_ts = datetime(2025, 6, 11, 15, 55, tzinfo=ET_TZ).astimezone(UTC)
+            candle = {
+                "datetime": int(new_ts.timestamp() * 1000),
+                "open": 110.0,
+                "high": 111.0,
+                "low": 109.0,
+                "close": 110.5,
+                "volume": 20_000,
+            }
+            return SimpleNamespace(status_code=200, json=lambda: {"candles": [candle]})
+
+    def _fake_create_client(_token_path: Path) -> Any:
+        nonlocal client_created
+        client_created += 1
+        return _FakeClient()
+
+    monkeypatch.setattr(dschwab, "create_schwab_client", _fake_create_client)
+
+    # 1) --skip-existing on existing CSV: 0 client creations, 0 API calls.
+    assert (
+        dschwab.main(
+            [
+                "--tickers",
+                "NVDA",
+                "--out-dir",
+                str(out_dir),
+                "--skip-existing",
+            ]
+        )
+        == 0
+    )
+    assert client_created == 0
+    assert api_calls == []
+
+    # 2) Normal incremental run on stale CSV: only 1 narrow API call starting at fri_close_bar_ts.
+    orig_plan = dschwab.plan_incremental_windows
+    monkeypatch.setattr(
+        dschwab,
+        "plan_incremental_windows",
+        lambda *args, **kwargs: orig_plan(*args, **{**kwargs, "now_utc": wed_now}),
+    )
+    assert dschwab.main(["--tickers", "NVDA", "--out-dir", str(out_dir)]) == 0
+    assert client_created == 1
+    assert len(api_calls) == 1
+    assert api_calls[0][0] == "NVDA"
+    assert api_calls[0][1] == fri_close_bar_ts
+    assert api_calls[0][2] == wed_now
+
+    # Merged CSV preserves old history + newly fetched bar (3 bars total).
+    merged_after = dschwab.load_existing_csv(csv_path)
+    assert len(merged_after) == 3
+    assert pd.DatetimeIndex(merged_after.index).min() == pd.Timestamp(mon_open_bar_ts)
+    assert pd.DatetimeIndex(merged_after.index).max() == pd.Timestamp(
+        datetime(2025, 6, 11, 15, 55, tzinfo=ET_TZ).astimezone(UTC)
+    )

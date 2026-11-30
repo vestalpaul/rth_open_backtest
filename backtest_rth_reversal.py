@@ -43,7 +43,7 @@ class StrategyConfig:
     scale2_pct: float = 0.25
     time_stop_bars: int = 6
     time_stop_min_mfe_r: float = 0.50
-    dollar_risk: float = 500.0
+    dollar_risk: float = 100.0
     max_bar_vol_pct: float = 0.01
     slippage_bps: float = 3.0
     slippage_atr_mult: float = 0.005
@@ -57,7 +57,7 @@ class StrategyConfig:
 class PortfolioConfig:
     """Portfolio-level capital, risk, and concurrency constraints."""
 
-    initial_capital: float = 100_000.0
+    initial_capital: float = 20_000.0
     max_concurrent_positions: int = 5
     max_daily_trades: int = 10
     max_daily_loss_r: float = 3.0
@@ -1055,8 +1055,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=["off", "avoid_opposing", "strict_confluence"],
         default="strict_confluence",
     )
-    parser.add_argument("--initial-capital", type=float, default=100_000.0)
-    parser.add_argument("--dollar-risk", type=float, default=500.0)
+    parser.add_argument("--initial-capital", type=float, default=20_000.0)
+    parser.add_argument("--dollar-risk", type=float, default=100.0)
     parser.add_argument("--slippage-bps", type=float, default=3.0)
     parser.add_argument("--slippage-atr-mult", type=float, default=0.005)
     return parser.parse_args(argv)
