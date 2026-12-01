@@ -1,0 +1,21 @@
+# Hard Constraints — rth_open_backtest
+
+## Shared Schwab App Key OAuth Token Rotation Invariant
+- **Rule:** Always reuse `./schwab_token.json` via `--token-path`; NEVER launch a fresh `schwab-py` browser OAuth flow without explicit `"yes"` confirmation in chat.
+- **Break Condition:** Completing browser OAuth rotates the refresh token for the shared App Key and invalidates sibling apps (`schwab_autotrader`, `Stock Analyzer`, `SchwabQuantAndroid`).
+- **Maintenance Tax:** Re-authenticating all sibling Schwab workspaces and Android Keystore vault.
+
+## Zero-Lookahead & Disjoint Walk-Forward Invariant
+- **Rule:** Keep `shift(1)` on prior-day Daily ATR(14) and 20-session Time-of-Day RVOL, keep 9-EMA strictly causal, and enforce `step_days >= test_days` in WFA folds.
+- **Break Condition:** Future-bar leakage or overlapping OOS test windows inflating Sharpe/WFE metrics.
+- **Maintenance Tax:** Invalidated backtest research and full re-run of 48-combo sweeps and WFA.
+
+## Conservative Intrabar Fill & Friction Invariant
+- **Rule:** Preserve `$0.01` `limit_trade_through`, `conservative_same_bar_be`, `1.5x` stop slippage, and `1%` causal bar-volume sizing cap.
+- **Break Condition:** Optimistic limit-touch or same-bar stop ordering masking real execution drag.
+- **Maintenance Tax:** Strategy over-allocation to illiquid/fragile intraday setups.
+
+## Schwab Downloader Rate-Limit Invariant
+- **Rule:** Maintain the `100 req/min` throttle and incremental merge defaults in `download_schwab_5m.py`.
+- **Break Condition:** Exceeding Schwab's 120 req/min cap (`429` throttling) or re-downloading 250 tickers unnecessarily.
+- **Maintenance Tax:** Blocked market-data pulls and wasted ~25-minute backfill cycles.
