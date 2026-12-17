@@ -14,6 +14,7 @@ from rth_backtest.bar_store import (
     SUPPORTED_TIMEFRAMES,
     RthBarStore,
     clean_ohlcv_bars,
+    is_signed_internal_symbol,
     resample_ohlcv,
     validate_timeframe,
 )
@@ -190,3 +191,71 @@ def test_extended_hours_cross_midnight_1h_resampling_preserves_volume_and_dates(
     only_d_et = pd.DatetimeIndex(only_d_1h.index).tz_convert(ET_TZ)
     assert [ts.strftime("%Y-%m-%d %H:%M") for ts in only_d_et] == ["2025-06-03 00:00"]
     assert float(only_d_1h["volume"].iloc[0]) == pytest.approx(2_400.0)
+
+
+def test_signed_internal_symbols_preserve_negative_and_zero_bars(tmp_path: Path) -> None:
+    """$TICK/$ADD/$VOLD/NYSE_TICK preserve <= 0 OHLC bars while equities still reject <= 0."""
+    assert is_signed_internal_symbol("$TICK") is True
+    assert is_signed_internal_symbol(" $add ") is True
+    assert is_signed_internal_symbol("$VOLD") is True
+    assert is_signed_internal_symbol("nyse_tick") is True
+    assert is_signed_internal_symbol("SPY") is False
+    assert is_signed_internal_symbol("$VIX.X") is False
+
+    ts0 = datetime(2025, 6, 2, 9, 30, tzinfo=ET_TZ).astimezone(UTC)
+    ts1 = datetime(2025, 6, 2, 9, 35, tzinfo=ET_TZ).astimezone(UTC)
+    ts2 = datetime(2025, 6, 2, 9, 40, tzinfo=ET_TZ).astimezone(UTC)
+    ts3 = datetime(2025, 6, 2, 9, 45, tzinfo=ET_TZ).astimezone(UTC)
+    ts4 = datetime(2025, 6, 2, 9, 50, tzinfo=ET_TZ).astimezone(UTC)
+
+    raw = pd.DataFrame(
+        {
+            "open": [-1200.0, 0.0, -300.0, -100.0, 100.0],
+            "high": [-400.0, 800.0, -50.0, float("inf"), 90.0],  # ts3 inf, ts4 inverted
+            "low": [-1250.0, -200.0, -500.0, -200.0, 110.0],
+            "close": [-600.0, 500.0, -100.0, -150.0, 95.0],
+            "volume": [0.0, 0.0, 10.0, 0.0, 0.0],
+        },
+        index=pd.DatetimeIndex([ts0, ts1, ts2, ts3, ts4], name="timestamp"),
+    )
+
+    signed_df = clean_ohlcv_bars(raw, timeframe="5m", rth_only=True, allow_non_positive_prices=True)
+    assert len(signed_df) == 3
+    assert float(signed_df["open"].iloc[0]) == -1200.0
+    assert float(signed_df["open"].iloc[1]) == 0.0
+
+    # Equities still strictly reject <= 0 prices.
+    eq_df = clean_ohlcv_bars(raw, timeframe="5m", rth_only=True, allow_non_positive_prices=False)
+    assert eq_df.empty
+
+    store = RthBarStore(tmp_path / "bars_5m", timeframe="5m", rth_only=True)
+    store.save_symbol("$TICK", raw)
+    reloaded = store.load_symbol("$TICK")
+    assert len(reloaded) == 3
+    assert float(reloaded["low"].iloc[0]) == -1250.0
+
+    store.save_symbol("SPY", raw)
+    assert store.load_symbol("SPY").empty
+
+    # Resampling via load_universe preserves negative $TICK bars.
+    store_1m = RthBarStore(tmp_path / "bars_1m", timeframe="1m", rth_only=True)
+    bars_1m = pd.DataFrame(
+        {
+            "open": [-1200.0, -900.0, -800.0, -700.0, -600.0],
+            "high": [-800.0, -700.0, -600.0, -500.0, -400.0],
+            "low": [-1250.0, -1000.0, -900.0, -800.0, -700.0],
+            "close": [-900.0, -800.0, -700.0, -600.0, -500.0],
+            "volume": [0.0] * 5,
+        },
+        index=pd.DatetimeIndex(
+            [datetime(2025, 6, 2, 9, 30 + i, tzinfo=ET_TZ).astimezone(UTC) for i in range(5)],
+            name="timestamp",
+        ),
+    )
+    store_1m.save_symbol("$TICK", bars_1m)
+    uni_5m = RthBarStore(tmp_path / "bars_1m", timeframe="5m", rth_only=True).load_universe(
+        ["$TICK"], resample_from="1m"
+    )
+    assert len(uni_5m["$TICK"]) == 1
+    assert float(uni_5m["$TICK"]["open"].iloc[0]) == -1200.0
+    assert float(uni_5m["$TICK"]["close"].iloc[0]) == -500.0

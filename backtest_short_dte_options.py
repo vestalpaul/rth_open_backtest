@@ -45,6 +45,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--vix-symbol", type=str, default="$VIX.X")
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
+    parser.add_argument("--start-date", type=str, default=None)
+    parser.add_argument("--end-date", type=str, default=None)
     parser.add_argument("--sqlite-path", type=Path, default=None)
     parser.add_argument("--render-tearsheet", action="store_true")
     return parser.parse_args(argv)
@@ -82,11 +84,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         bars_1m = store_1m.load_universe(cfg.primary_symbols)
 
     vix_5m = store_5m.load_symbol(args.vix_symbol) if args.vix_symbol else pd.DataFrame()
-    tick_1m: pd.DataFrame | None = None
-    if args.data_1m_dir is not None and args.data_1m_dir.exists() and args.tick_symbol:
-        tick_1m = RthBarStore(args.data_1m_dir, timeframe="1m", rth_only=True).load_symbol(
-            args.tick_symbol
+    if args.vix_symbol and vix_5m.empty:
+        print(
+            f"WARNING: VIX bars missing for --vix-symbol '{args.vix_symbol}' in "
+            f"{args.data_dir}; Put/Call VIX alignment gates will reject entries. "
+            "Check --vix-symbol '$VIX' or --vix-symbol VIXY."
         )
+
+    tick_1m: pd.DataFrame | None = None
+    if args.tick_symbol:
+        if args.data_1m_dir is not None and args.data_1m_dir.exists():
+            tick_1m = RthBarStore(args.data_1m_dir, timeframe="1m", rth_only=True).load_symbol(
+                args.tick_symbol
+            )
+        if tick_1m is None or tick_1m.empty:
+            tick_5m = store_5m.load_symbol(args.tick_symbol)
+            if not tick_5m.empty:
+                tick_1m = tick_5m
+                print(
+                    f"INFO: No 1m TICK CSV for '{args.tick_symbol}'; "
+                    f"using 5m TICK fallback from {args.data_dir}."
+                )
+            else:
+                print(
+                    f"WARNING: TICK bars missing for --tick-symbol '{args.tick_symbol}' "
+                    "(checked 1m and 5m stores); CALL TICK gate will reject entries."
+                )
 
     chain_port = HistoricalChainFileAdapter(args.chain_dir) if args.chain_dir is not None else None
     runner = InstitutionalShortDteRunner(cfg, chain_port=chain_port)
@@ -95,6 +118,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         bars_1m_by_symbol=bars_1m,
         vix_5m=vix_5m if not vix_5m.empty else None,
         tick_1m=tick_1m if tick_1m is not None and not tick_1m.empty else None,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        show_progress=True,
     )
 
     out_dir = Path(args.out_dir)

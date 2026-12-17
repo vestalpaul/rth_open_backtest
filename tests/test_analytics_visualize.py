@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -101,3 +102,51 @@ def test_partial_grid_and_full_tearsheet_rendering(tmp_path: Path) -> None:
     png_disk, html_disk = generate_tearsheets(disk_dir)
     assert png_disk.exists() and html_disk.exists()
     assert vis_cli.main(["--out-dir", str(disk_dir)]) == 0
+
+
+def test_render_png_tearsheet_empty_sensitivity_and_wfa_emits_zero_warnings(
+    tmp_path: Path,
+) -> None:
+    """Empty sensitivity & WFA frames (equity and options) emit zero constrained_layout warnings."""
+    eq_trade = make_trade_record(
+        "AAPL",
+        "2026-12-10T09:40:00-05:00",
+        "2026-12-10T10:15:00-05:00",
+        net_pnl=125.0,
+    )
+    eq_res = compute_portfolio_analytics(
+        accepted=[eq_trade],
+        rejected=[],
+        session_dates=["2026-12-10", "2026-12-11"],
+        p_cfg=PortfolioConfig(initial_capital=50_000.0),
+        peak_concurrent=1,
+    )
+    eq_art = BacktestArtifacts.from_portfolio_result(eq_res)
+
+    opt_trade = make_trade_record(
+        "SPY",
+        "2026-12-10T09:50:00-05:00",
+        "2026-12-10T10:30:00-05:00",
+        net_pnl=250.0,
+    )
+    opt_trade.instrument = "long_option"
+    opt_trade.exit_reason = "T1+RUNNER_LOCK+BREAKEVEN_STOP"
+    opt_res = compute_portfolio_analytics(
+        accepted=[opt_trade],
+        rejected=[],
+        session_dates=["2026-12-10", "2026-12-11"],
+        p_cfg=PortfolioConfig(initial_capital=50_000.0),
+        peak_concurrent=1,
+    )
+    opt_art = BacktestArtifacts.from_portfolio_result(opt_res)
+
+    for label, art in (("equity", eq_art), ("options", opt_art)):
+        out_sub = tmp_path / label
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            png_path = render_png_tearsheet(out_sub, art)
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert user_warnings == [], (
+            f"{label} emitted UserWarnings: {[str(w.message) for w in user_warnings]}"
+        )
+        assert png_path.exists() and png_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"

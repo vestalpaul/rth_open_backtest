@@ -67,7 +67,7 @@ def _extract_options_summary(trade_df: pd.DataFrame) -> list[tuple[str, str]] | 
 
 
 def render_png_tearsheet(out_dir: Path, artifacts: BacktestArtifacts) -> Path:
-    """Render the 4-row static high-DPI PNG tearsheet from ``artifacts``."""
+    """Render the static high-DPI PNG tearsheet from ``artifacts``."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "backtest_tearsheet.png"
@@ -79,11 +79,19 @@ def render_png_tearsheet(out_dir: Path, artifacts: BacktestArtifacts) -> Path:
     grid_df = artifacts.sensitivity_grid
     kpis = artifacts.resolved_summary()
 
-    fig = plt.figure(figsize=(15, 12), dpi=200, constrained_layout=True)
-    gs = GridSpec(4, 6, figure=fig, height_ratios=[1.25, 0.9, 1.15, 1.0])
+    opt_pivot = pivot_options_sensitivity_grid(grid_df)
+    has_sensitivity = not grid_df.empty
+    if has_sensitivity:
+        fig = plt.figure(figsize=(15, 12), dpi=200, layout="constrained")
+        gs = GridSpec(4, 1, figure=fig, height_ratios=[1.25, 0.9, 1.15, 1.0])
+        bottom_row = 3
+    else:
+        fig = plt.figure(figsize=(15, 10), dpi=200, layout="constrained")
+        gs = GridSpec(3, 1, figure=fig, height_ratios=[1.25, 0.9, 1.05])
+        bottom_row = 2
 
     # Row 1: Equity Curve (Baseline vs OOS) + OOS fold shading + KPI callout.
-    ax_eq = fig.add_subplot(gs[0, :])
+    ax_eq = fig.add_subplot(gs[0, 0])
     if not eq_df.empty:
         dates = pd.to_datetime(eq_df["session_date"])
         ax_eq.plot(
@@ -148,7 +156,7 @@ def render_png_tearsheet(out_dir: Path, artifacts: BacktestArtifacts) -> Path:
     ax_eq.grid(True, linestyle=":", alpha=0.5)
 
     # Row 2: Underwater Drawdown (%).
-    ax_dd = fig.add_subplot(gs[1, :])
+    ax_dd = fig.add_subplot(gs[1, 0])
     if not eq_df.empty:
         dates = pd.to_datetime(eq_df["session_date"])
         dd_vals = eq_df["drawdown_pct"].to_numpy(dtype=float)
@@ -172,73 +180,36 @@ def render_png_tearsheet(out_dir: Path, artifacts: BacktestArtifacts) -> Path:
     ax_dd.set_ylabel("Drawdown (%)")
     ax_dd.grid(True, linestyle=":", alpha=0.5)
 
-    # Row 3: Sensitivity Heatmap (options target_delta x dte_days OR 3-panel vwap_mode).
-    vmin = -1.0
-    vmax = 2.0
-    if not grid_df.empty and "sharpe_ratio" in grid_df.columns:
-        sh_arr = grid_df["sharpe_ratio"].to_numpy(dtype=float)
-        if np.isfinite(sh_arr).any():
-            vmin = float(np.nanmin(sh_arr))
-            vmax = float(np.nanmax(sh_arr))
-    if math.isclose(vmin, vmax):
-        vmin -= 0.5
-        vmax += 0.5
+    # Row 3 (optional): Sensitivity Heatmap (options target_delta x dte_days OR 3-panel vwap_mode).
+    if has_sensitivity:
+        vmin = -1.0
+        vmax = 2.0
+        if "sharpe_ratio" in grid_df.columns:
+            sh_arr = grid_df["sharpe_ratio"].to_numpy(dtype=float)
+            if np.isfinite(sh_arr).any():
+                vmin = float(np.nanmin(sh_arr))
+                vmax = float(np.nanmax(sh_arr))
+        if math.isclose(vmin, vmax):
+            vmin -= 0.5
+            vmax += 0.5
 
-    opt_pivot = pivot_options_sensitivity_grid(grid_df)
-    if opt_pivot is not None:
-        ax_hm = fig.add_subplot(gs[2, :])
-        piv_sharpe, piv_avgr = opt_pivot
-        arr = piv_sharpe.to_numpy(dtype=float)
-        avgr_arr = piv_avgr.to_numpy(dtype=float)
-        im = ax_hm.imshow(arr, cmap="RdYlGn", vmin=vmin, vmax=vmax, aspect="auto")
-        ax_hm.set_xticks(range(len(piv_sharpe.columns)))
-        ax_hm.set_xticklabels([f"{int(float(c))}d" for c in piv_sharpe.columns], fontsize=8.5)
-        ax_hm.set_yticks(range(len(piv_sharpe.index)))
-        ax_hm.set_yticklabels([f"{float(r):.2f}" for r in piv_sharpe.index], fontsize=8.5)
-        ax_hm.set_xlabel("dte_days", fontsize=9)
-        ax_hm.set_ylabel("target_delta", fontsize=9)
-        ax_hm.set_title(
-            "Options Sensitivity: target_delta x dte_days (Sharpe / Avg R)",
-            fontsize=10.5,
-            fontweight="bold",
-        )
-        for r_i in range(arr.shape[0]):
-            for c_i in range(arr.shape[1]):
-                sh_val = float(arr[r_i, c_i])
-                ar_val = float(avgr_arr[r_i, c_i])
-                ax_hm.text(
-                    c_i,
-                    r_i,
-                    f"{sh_val:.2f}\n({ar_val:+.2f}R)",
-                    ha="center",
-                    va="center",
-                    fontsize=7.5,
-                    color="black",
-                )
-        fig.colorbar(im, ax=ax_hm, fraction=0.025, pad=0.02, label="Sharpe")
-    else:
-        for panel_idx, mode in enumerate(VWAP_MODES):
-            ax_hm = fig.add_subplot(gs[2, panel_idx * 2 : (panel_idx + 1) * 2])
-            pivoted = pivot_sensitivity_grid(grid_df, mode)
-            if pivoted is None:
-                ax_hm.text(0.5, 0.5, "No grid data", ha="center", va="center")
-                ax_hm.set_title(f"VWAP: {mode}", fontsize=10, fontweight="bold")
-                continue
-
-            piv_sharpe, piv_avgr = pivoted
+        if opt_pivot is not None:
+            ax_hm = fig.add_subplot(gs[2, 0])
+            piv_sharpe, piv_avgr = opt_pivot
             arr = piv_sharpe.to_numpy(dtype=float)
             avgr_arr = piv_avgr.to_numpy(dtype=float)
             im = ax_hm.imshow(arr, cmap="RdYlGn", vmin=vmin, vmax=vmax, aspect="auto")
-
             ax_hm.set_xticks(range(len(piv_sharpe.columns)))
-            ax_hm.set_xticklabels([f"{float(c):.2f}" for c in piv_sharpe.columns], fontsize=8)
+            ax_hm.set_xticklabels([f"{int(float(c))}d" for c in piv_sharpe.columns], fontsize=8.5)
             ax_hm.set_yticks(range(len(piv_sharpe.index)))
-            ax_hm.set_yticklabels([f"{float(r):.2f}" for r in piv_sharpe.index], fontsize=8)
-            ax_hm.set_xlabel("min_session_rvol", fontsize=8.5)
-            if panel_idx == 0:
-                ax_hm.set_ylabel("min_disp_atr", fontsize=8.5)
-            ax_hm.set_title(f"VWAP: {mode}", fontsize=10, fontweight="bold")
-
+            ax_hm.set_yticklabels([f"{float(r):.2f}" for r in piv_sharpe.index], fontsize=8.5)
+            ax_hm.set_xlabel("dte_days", fontsize=9)
+            ax_hm.set_ylabel("target_delta", fontsize=9)
+            ax_hm.set_title(
+                "Options Sensitivity: target_delta x dte_days (Sharpe / Avg R)",
+                fontsize=10.5,
+                fontweight="bold",
+            )
             for r_i in range(arr.shape[0]):
                 for c_i in range(arr.shape[1]):
                     sh_val = float(arr[r_i, c_i])
@@ -249,14 +220,53 @@ def render_png_tearsheet(out_dir: Path, artifacts: BacktestArtifacts) -> Path:
                         f"{sh_val:.2f}\n({ar_val:+.2f}R)",
                         ha="center",
                         va="center",
-                        fontsize=7,
+                        fontsize=7.5,
                         color="black",
                     )
-            if panel_idx == 2:
-                fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Sharpe")
+            fig.colorbar(im, ax=ax_hm, fraction=0.025, pad=0.02, label="Sharpe")
+        else:
+            gs_hm = gs[2, 0].subgridspec(1, len(VWAP_MODES))
+            for panel_idx, mode in enumerate(VWAP_MODES):
+                ax_hm = fig.add_subplot(gs_hm[0, panel_idx])
+                pivoted = pivot_sensitivity_grid(grid_df, mode)
+                if pivoted is None:
+                    ax_hm.text(0.5, 0.5, "No grid data", ha="center", va="center")
+                    ax_hm.set_title(f"VWAP: {mode}", fontsize=10, fontweight="bold")
+                    continue
 
-    # Row 4 Left: Per-ticker Net P&L ($) horizontal bar chart.
-    ax_sym = fig.add_subplot(gs[3, 0:3])
+                piv_sharpe, piv_avgr = pivoted
+                arr = piv_sharpe.to_numpy(dtype=float)
+                avgr_arr = piv_avgr.to_numpy(dtype=float)
+                im = ax_hm.imshow(arr, cmap="RdYlGn", vmin=vmin, vmax=vmax, aspect="auto")
+
+                ax_hm.set_xticks(range(len(piv_sharpe.columns)))
+                ax_hm.set_xticklabels([f"{float(c):.2f}" for c in piv_sharpe.columns], fontsize=8)
+                ax_hm.set_yticks(range(len(piv_sharpe.index)))
+                ax_hm.set_yticklabels([f"{float(r):.2f}" for r in piv_sharpe.index], fontsize=8)
+                ax_hm.set_xlabel("min_session_rvol", fontsize=8.5)
+                if panel_idx == 0:
+                    ax_hm.set_ylabel("min_disp_atr", fontsize=8.5)
+                ax_hm.set_title(f"VWAP: {mode}", fontsize=10, fontweight="bold")
+
+                for r_i in range(arr.shape[0]):
+                    for c_i in range(arr.shape[1]):
+                        sh_val = float(arr[r_i, c_i])
+                        ar_val = float(avgr_arr[r_i, c_i])
+                        ax_hm.text(
+                            c_i,
+                            r_i,
+                            f"{sh_val:.2f}\n({ar_val:+.2f}R)",
+                            ha="center",
+                            va="center",
+                            fontsize=7,
+                            color="black",
+                        )
+                if panel_idx == 2:
+                    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Sharpe")
+
+    # Bottom row: Per-ticker Net P&L ($) & Exit reason counts.
+    gs_bottom = gs[bottom_row, 0].subgridspec(1, 2)
+    ax_sym = fig.add_subplot(gs_bottom[0, 0])
     if not trade_df.empty and "symbol" in trade_df.columns:
         sym_series = pd.Series(trade_df.groupby("symbol")["net_pnl"].sum(), dtype=float)
         sym_pnl = sym_series.sort_values(ascending=True)
@@ -269,8 +279,8 @@ def render_png_tearsheet(out_dir: Path, artifacts: BacktestArtifacts) -> Path:
     ax_sym.set_xlabel("Net P&L ($)")
     ax_sym.grid(True, axis="x", linestyle=":", alpha=0.5)
 
-    # Row 4 Right: Exit reason counts with mean R-multiple labels.
-    ax_exit = fig.add_subplot(gs[3, 3:6])
+    # Bottom Right: Exit reason counts with mean R-multiple labels.
+    ax_exit = fig.add_subplot(gs_bottom[0, 1])
     if not trade_df.empty and "exit_reason" in trade_df.columns:
         exit_grp = (
             trade_df.groupby("exit_reason")

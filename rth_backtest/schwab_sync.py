@@ -26,6 +26,7 @@ from rth_backtest.bar_store import (
     clean_ohlcv_bars,
     empty_ohlcv_df,
     format_validation_summary,
+    is_signed_internal_symbol,
     validate_timeframe,
 )
 
@@ -377,6 +378,7 @@ def parse_candles_to_df(
     *,
     timeframe: Timeframe = "5m",
     rth_only: bool = True,
+    allow_non_positive_prices: bool = False,
 ) -> pd.DataFrame:
     """Convert raw Schwab candle dicts into a left-labeled UTC cleaned DataFrame."""
     tf = validate_timeframe(timeframe)
@@ -400,7 +402,13 @@ def parse_candles_to_df(
         },
         index=pd.DatetimeIndex(ts, name="timestamp"),
     )
-    return clean_ohlcv_bars(df, timeframe=tf, rth_only=rth_only, tz=UTC)
+    return clean_ohlcv_bars(
+        df,
+        timeframe=tf,
+        rth_only=rth_only,
+        tz=UTC,
+        allow_non_positive_prices=allow_non_positive_prices,
+    )
 
 
 @dataclass(frozen=True)
@@ -659,6 +667,7 @@ class OhlcvSync:
             all_candles,
             timeframe=self.config.timeframe,
             rth_only=self.store.rth_only,
+            allow_non_positive_prices=is_signed_internal_symbol(symbol),
         )
 
     def sync_symbol(self, symbol: str) -> SymbolSyncResult:
@@ -688,12 +697,14 @@ class OhlcvSync:
             if not part_df.empty:
                 fetched_frames.append(part_df)
 
+        allow_signed = is_signed_internal_symbol(sym)
         fresh_df = (
             clean_ohlcv_bars(
                 pd.concat(fetched_frames),
                 timeframe=self.config.timeframe,
                 rth_only=self.store.rth_only,
                 tz=UTC,
+                allow_non_positive_prices=allow_signed,
             )
             if fetched_frames
             else empty_ohlcv_df(tz=UTC)
@@ -710,6 +721,7 @@ class OhlcvSync:
                 timeframe=self.config.timeframe,
                 rth_only=self.store.rth_only,
                 tz=UTC,
+                allow_non_positive_prices=allow_signed,
             )
             self.store.save_symbol(sym, final_df)
 

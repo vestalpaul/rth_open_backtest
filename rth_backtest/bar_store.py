@@ -45,6 +45,12 @@ _TIMEFRAME_RANK_MINUTES: dict[str, int] = {
 
 OHLCV_COLUMNS: tuple[str, ...] = ("open", "high", "low", "close", "volume")
 CSV_COLUMNS: list[str] = ["timestamp", "open", "high", "low", "close", "volume"]
+SIGNED_INTERNAL_SYMBOLS: frozenset[str] = frozenset({"$TICK", "$ADD", "$VOLD", "NYSE_TICK"})
+
+
+def is_signed_internal_symbol(symbol: str) -> bool:
+    """Return True when ``symbol`` is a signed market breadth internal (values may be <= 0)."""
+    return symbol.strip().upper() in SIGNED_INTERNAL_SYMBOLS
 
 
 def validate_timeframe(timeframe: str) -> Timeframe:
@@ -96,6 +102,7 @@ def clean_ohlcv_bars(
     timeframe: Timeframe = "5m",
     rth_only: bool = True,
     tz: tzinfo = UTC,
+    allow_non_positive_prices: bool = False,
 ) -> pd.DataFrame:
     """Normalize timestamps, enforce strict OHLCV integrity, deduplicate, sort, and filter."""
     tf = validate_timeframe(timeframe)
@@ -114,17 +121,37 @@ def clean_ohlcv_bars(
     if cleaned.empty:
         return empty_ohlcv_df(tz=tz)
 
+    open_arr = cleaned["open"].to_numpy(dtype=float)
+    high_arr = cleaned["high"].to_numpy(dtype=float)
+    low_arr = cleaned["low"].to_numpy(dtype=float)
+    close_arr = cleaned["close"].to_numpy(dtype=float)
+    vol_arr = cleaned["volume"].to_numpy(dtype=float)
+    finite_mask = (
+        np.isfinite(open_arr)
+        & np.isfinite(high_arr)
+        & np.isfinite(low_arr)
+        & np.isfinite(close_arr)
+        & np.isfinite(vol_arr)
+    )
+    price_mask = (
+        finite_mask
+        if allow_non_positive_prices
+        else (
+            finite_mask
+            & (open_arr > 0.0)
+            & (high_arr > 0.0)
+            & (low_arr > 0.0)
+            & (close_arr > 0.0)
+        )
+    )
     valid_mask = (
-        (cleaned["open"] > 0)
-        & (cleaned["high"] > 0)
-        & (cleaned["low"] > 0)
-        & (cleaned["close"] > 0)
-        & (cleaned["volume"] >= 0)
-        & (cleaned["high"] >= cleaned["low"])
-        & (cleaned["high"] >= cleaned["open"])
-        & (cleaned["high"] >= cleaned["close"])
-        & (cleaned["low"] <= cleaned["open"])
-        & (cleaned["low"] <= cleaned["close"])
+        price_mask
+        & (vol_arr >= 0.0)
+        & (high_arr >= low_arr)
+        & (high_arr >= open_arr)
+        & (high_arr >= close_arr)
+        & (low_arr <= open_arr)
+        & (low_arr <= close_arr)
     )
     cleaned = cast(pd.DataFrame, cleaned.loc[valid_mask].copy())
     if cleaned.empty:
@@ -153,6 +180,7 @@ def resample_ohlcv(
     target_tf: Timeframe,
     *,
     rth_only: bool = True,
+    allow_non_positive_prices: bool = False,
 ) -> pd.DataFrame:
     """Deterministically and causally resample OHLCV bars to a coarser timeframe."""
     src = validate_timeframe(source_tf)
@@ -170,9 +198,21 @@ def resample_ohlcv(
         out_tz = df.index.tz
 
     if src == tgt:
-        return clean_ohlcv_bars(df, timeframe=tgt, rth_only=rth_only, tz=out_tz)
+        return clean_ohlcv_bars(
+            df,
+            timeframe=tgt,
+            rth_only=rth_only,
+            tz=out_tz,
+            allow_non_positive_prices=allow_non_positive_prices,
+        )
 
-    cleaned_et = clean_ohlcv_bars(df, timeframe=src, rth_only=rth_only, tz=ET_TZ)
+    cleaned_et = clean_ohlcv_bars(
+        df,
+        timeframe=src,
+        rth_only=rth_only,
+        tz=ET_TZ,
+        allow_non_positive_prices=allow_non_positive_prices,
+    )
     if cleaned_et.empty:
         return empty_ohlcv_df(tz=out_tz)
 
@@ -193,7 +233,13 @@ def resample_ohlcv(
             name="timestamp",
         )
         grouped.index = daily_idx
-        return clean_ohlcv_bars(grouped, timeframe="1d", rth_only=rth_only, tz=out_tz)
+        return clean_ohlcv_bars(
+            grouped,
+            timeframe="1d",
+            rth_only=rth_only,
+            tz=out_tz,
+            allow_non_positive_prices=allow_non_positive_prices,
+        )
 
     target_minutes = INTRADAY_TIMEFRAME_MINUTES[tgt]
     freq = f"{target_minutes}min"
@@ -223,7 +269,13 @@ def resample_ohlcv(
         return empty_ohlcv_df(tz=out_tz)
 
     combined = pd.concat(session_frames).sort_index()
-    return clean_ohlcv_bars(combined, timeframe=tgt, rth_only=rth_only, tz=out_tz)
+    return clean_ohlcv_bars(
+        combined,
+        timeframe=tgt,
+        rth_only=rth_only,
+        tz=out_tz,
+        allow_non_positive_prices=allow_non_positive_prices,
+    )
 
 
 def format_validation_summary(symbol: str, df: pd.DataFrame) -> str:
@@ -301,7 +353,13 @@ class RthBarStore:
         if raw.empty or not set(CSV_COLUMNS).issubset(raw.columns):
             return empty_ohlcv_df(tz=tz)
 
-        return clean_ohlcv_bars(raw, timeframe=tf, rth_only=self.rth_only, tz=tz)
+        return clean_ohlcv_bars(
+            raw,
+            timeframe=tf,
+            rth_only=self.rth_only,
+            tz=tz,
+            allow_non_positive_prices=is_signed_internal_symbol(symbol),
+        )
 
     def save_symbol(self, symbol: str, df: pd.DataFrame) -> Path:
         """Normalize OHLCV bars to UTC ISO-8601 and atomically write ``<SYMBOL>_<TF>.csv``."""
@@ -312,6 +370,7 @@ class RthBarStore:
             timeframe=self.timeframe,
             rth_only=self.rth_only,
             tz=UTC,
+            allow_non_positive_prices=is_signed_internal_symbol(symbol),
         )
         out = cleaned_utc.copy()
         utc_idx = pd.DatetimeIndex(out.index).tz_convert(UTC)
@@ -344,7 +403,13 @@ class RthBarStore:
                 if df.empty:
                     continue
                 if source_tf != self.timeframe:
-                    df = resample_ohlcv(df, source_tf, self.timeframe, rth_only=self.rth_only)
+                    df = resample_ohlcv(
+                        df,
+                        source_tf,
+                        self.timeframe,
+                        rth_only=self.rth_only,
+                        allow_non_positive_prices=is_signed_internal_symbol(sym),
+                    )
                     if not df.empty:
                         df.index = pd.DatetimeIndex(df.index).tz_convert(tz)
                         df.index.name = "timestamp"
@@ -364,7 +429,13 @@ class RthBarStore:
             if df.empty:
                 continue
             if source_tf != self.timeframe:
-                df = resample_ohlcv(df, source_tf, self.timeframe, rth_only=self.rth_only)
+                df = resample_ohlcv(
+                    df,
+                    source_tf,
+                    self.timeframe,
+                    rth_only=self.rth_only,
+                    allow_non_positive_prices=is_signed_internal_symbol(sym),
+                )
                 if not df.empty:
                     df.index = pd.DatetimeIndex(df.index).tz_convert(tz)
                     df.index.name = "timestamp"

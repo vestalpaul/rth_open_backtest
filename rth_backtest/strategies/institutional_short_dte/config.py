@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -202,11 +203,35 @@ class Layer1Config:
     pre_catalyst_max_dte: int = 2
     post_catalyst_observe_end_et: str = "09:44:59"
     opex_thursday_cutoff_et: str = "12:00:00"
+    block_positive_gex_entries: bool = False
+    min_vix_entry: float | None = None
+    max_vix_entry: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.min_vix_entry is not None and (
+            not math.isfinite(self.min_vix_entry) or self.min_vix_entry < 0.0
+        ):
+            raise ValueError(f"min_vix_entry must be finite and >= 0, got {self.min_vix_entry}")
+        if self.max_vix_entry is not None and (
+            not math.isfinite(self.max_vix_entry) or self.max_vix_entry < 0.0
+        ):
+            raise ValueError(f"max_vix_entry must be finite and >= 0, got {self.max_vix_entry}")
+        if (
+            self.min_vix_entry is not None
+            and self.max_vix_entry is not None
+            and self.min_vix_entry > self.max_vix_entry
+        ):
+            raise ValueError(
+                f"min_vix_entry ({self.min_vix_entry}) must be <= "
+                f"max_vix_entry ({self.max_vix_entry})"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
         """Build ``Layer1Config`` from a partial mapping."""
         base = cls()
+        raw_min_vix = data.get("min_vix_entry", base.min_vix_entry)
+        raw_max_vix = data.get("max_vix_entry", base.max_vix_entry)
         return cls(
             gex_dte_min=int(data.get("gex_dte_min", base.gex_dte_min)),
             gex_dte_max=int(data.get("gex_dte_max", base.gex_dte_max)),
@@ -249,6 +274,11 @@ class Layer1Config:
             opex_thursday_cutoff_et=str(
                 data.get("opex_thursday_cutoff_et", base.opex_thursday_cutoff_et)
             ),
+            block_positive_gex_entries=bool(
+                data.get("block_positive_gex_entries", base.block_positive_gex_entries)
+            ),
+            min_vix_entry=float(raw_min_vix) if raw_min_vix is not None else None,
+            max_vix_entry=float(raw_max_vix) if raw_max_vix is not None else None,
         )
 
 
@@ -271,6 +301,13 @@ class Layer2Config:
     chart_stop_buffer_pct: float = 0.0005
     macro_pivot_stop_buffer_dollars: float = 1.00
     vix_rising_lookback_bars: int = 2
+    put_setup_a_min_rvol: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
+            raise ValueError(
+                f"put_setup_a_min_rvol must be finite and >= 0, got {self.put_setup_a_min_rvol}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer2Config:
@@ -312,6 +349,9 @@ class Layer2Config:
             ),
             vix_rising_lookback_bars=int(
                 data.get("vix_rising_lookback_bars", base.vix_rising_lookback_bars)
+            ),
+            put_setup_a_min_rvol=float(
+                data.get("put_setup_a_min_rvol", base.put_setup_a_min_rvol)
             ),
         )
 
@@ -499,6 +539,8 @@ class RiskLimitsConfig:
     prime_window_2_start_et: str = "14:00:00"
     exits_only_start_et: str = "15:15:00"
     hard_0dte_flatten_et: str = "15:30:00"
+    allow_selective_trend_window: bool = True
+    single_contract_t1_trail_be: bool = False
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -524,6 +566,8 @@ class RiskLimitsConfig:
         for k, default_val in asdict(base).items():
             if k not in data:
                 kwargs[k] = default_val
+            elif isinstance(default_val, bool):
+                kwargs[k] = bool(data[k])
             elif isinstance(default_val, int):
                 kwargs[k] = int(data[k])
             elif isinstance(default_val, float):

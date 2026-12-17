@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, time
-from typing import cast
+from datetime import date, datetime, time, timedelta
+from typing import Literal, cast
 
+import numpy as np
 import pandas as pd
 
 from rth_backtest.analytics import (
@@ -36,6 +38,7 @@ from rth_backtest.strategies.institutional_short_dte.config import (
     SymbolAnchors,
 )
 from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+    IncrementalVolumeProfile,
     OpenOptionPosition,
     SessionRiskTracker,
     TargetLadder,
@@ -60,12 +63,13 @@ from rth_backtest.strategies.institutional_short_dte.regime import (
 )
 from rth_backtest.strategies.institutional_short_dte.signals import (
     ClosedBarContext,
+    SessionLiquidityLevels,
     SetupSignal,
     SetupStateMachine,
+    UnfilledGapZone,
     compute_intraday_vwap_bands,
     compute_multi_anchor_avwaps,
     compute_rvol_5m,
-    compute_session_liquidity,
     compute_vix_intraday_vwap,
 )
 from rth_backtest.strategies.institutional_short_dte.telemetry import (
@@ -119,6 +123,309 @@ class InstitutionalBacktestResult:
             self.portfolio,
             ab_telemetry=self.ab_comparison,
         )
+
+
+def _to_utc_ns_array(idx: pd.DatetimeIndex) -> np.ndarray:
+    """Extract sorted int64 nanosecond epoch timestamps regardless of index unit."""
+    return np.asarray(idx.as_unit("ns").asi8, dtype=np.int64)
+
+
+def _ts_to_ns(ts: pd.Timestamp) -> int:
+    """Convert an ET/UTC Timestamp to int64 nanoseconds regardless of unit."""
+    return int(ts.as_unit("ns").value)
+
+
+def _truncate_df_end_date(df: pd.DataFrame, end_dt: date | None) -> pd.DataFrame:
+    """Drop all bars strictly after ``end_dt`` (ET calendar date) for zero-lookahead truncation."""
+    if end_dt is None or df.empty:
+        return df
+    next_day = end_dt + timedelta(days=1)
+    end_exclusive_et = cast(
+        pd.Timestamp, pd.Timestamp(f"{next_day.isoformat()} 00:00:00", tz=ET_TZ)
+    )
+    return cast(pd.DataFrame, df.loc[pd.DatetimeIndex(df.index) < end_exclusive_et].copy())
+
+
+@dataclass(frozen=True)
+class _SessionLiquidityInvariant:
+    session_date: date
+    session_date_str: str
+    pdh: float | None
+    pdl: float | None
+    pdc: float | None
+    onh: float | None
+    onl: float | None
+    orh_15: float | None
+    orl_15: float | None
+    or_mid: float | None
+    ibh_60: float | None
+    ibl_60: float | None
+    session_open: float | None
+    gap_low: float | None
+    gap_high: float | None
+    gap_pct: float | None
+    gap_direction: Literal["UP", "DOWN"] | None
+
+
+def _preindex_session_liquidity(
+    df5: pd.DataFrame,
+    *,
+    gap_min_pct: float,
+) -> dict[date, _SessionLiquidityInvariant]:
+    """Precompute causal per-session liquidity invariants without future leakage."""
+    if df5.empty:
+        return {}
+    et_idx = pd.DatetimeIndex(df5.index)
+    ts_ns = _to_utc_ns_array(et_idx)
+    dates = et_idx.date
+    times = et_idx.time
+    opens = df5["open"].to_numpy(dtype=float)
+    highs = df5["high"].to_numpy(dtype=float)
+    lows = df5["low"].to_numpy(dtype=float)
+    closes = df5["close"].to_numpy(dtype=float)
+
+    rth_start = time(9, 30, 0)
+    rth_end = time(16, 0, 0)
+    orb_end = time(9, 45, 0)
+    ib_end = time(10, 30, 0)
+
+    rth_dates: list[date] = []
+    rth_open_first: dict[date, float] = {}
+    rth_high_max: dict[date, float] = {}
+    rth_low_min: dict[date, float] = {}
+    rth_close_last: dict[date, float] = {}
+    orb_high_max: dict[date, float] = {}
+    orb_low_min: dict[date, float] = {}
+    ib_high_max: dict[date, float] = {}
+    ib_low_min: dict[date, float] = {}
+
+    for i in range(len(df5)):
+        t_i = times[i]
+        if not (rth_start <= t_i < rth_end):
+            continue
+        d_i = dates[i]
+        hi = float(highs[i])
+        lo = float(lows[i])
+        cl = float(closes[i])
+        op = float(opens[i])
+        if d_i not in rth_open_first:
+            rth_dates.append(d_i)
+            rth_open_first[d_i] = op
+            rth_high_max[d_i] = hi
+            rth_low_min[d_i] = lo
+        else:
+            if hi > rth_high_max[d_i]:
+                rth_high_max[d_i] = hi
+            if lo < rth_low_min[d_i]:
+                rth_low_min[d_i] = lo
+        rth_close_last[d_i] = cl
+
+        if t_i < orb_end:
+            if d_i not in orb_high_max:
+                orb_high_max[d_i] = hi
+                orb_low_min[d_i] = lo
+            else:
+                if hi > orb_high_max[d_i]:
+                    orb_high_max[d_i] = hi
+                if lo < orb_low_min[d_i]:
+                    orb_low_min[d_i] = lo
+
+        if t_i < ib_end:
+            if d_i not in ib_high_max:
+                ib_high_max[d_i] = hi
+                ib_low_min[d_i] = lo
+            else:
+                if hi > ib_high_max[d_i]:
+                    ib_high_max[d_i] = hi
+                if lo < ib_low_min[d_i]:
+                    ib_low_min[d_i] = lo
+
+    out: dict[date, _SessionLiquidityInvariant] = {}
+    for k, d_cur in enumerate(rth_dates):
+        prior_date = rth_dates[k - 1] if k > 0 else None
+        if prior_date is not None:
+            pdh: float | None = rth_high_max[prior_date]
+            pdl: float | None = rth_low_min[prior_date]
+            pdc: float | None = rth_close_last[prior_date]
+        else:
+            pdh = None
+            pdl = None
+            pdc = None
+
+        overnight_start_date = (
+            prior_date if prior_date is not None else (d_cur - timedelta(days=1))
+        )
+        on_start_ns = _ts_to_ns(
+            to_et_timestamp(datetime.combine(overnight_start_date, time(18, 0, 0)))
+        )
+        on_end_ns = _ts_to_ns(to_et_timestamp(datetime.combine(d_cur, time(9, 29, 59))))
+        on_lo_i = int(np.searchsorted(ts_ns, on_start_ns, side="left"))
+        on_hi_i = int(np.searchsorted(ts_ns, on_end_ns, side="right"))
+        if on_lo_i < on_hi_i:
+            onh: float | None = float(np.max(highs[on_lo_i:on_hi_i]))
+            onl: float | None = float(np.min(lows[on_lo_i:on_hi_i]))
+        else:
+            onh = None
+            onl = None
+
+        if d_cur in orb_high_max:
+            orh_15: float | None = orb_high_max[d_cur]
+            orl_15: float | None = orb_low_min[d_cur]
+            or_mid: float | None = 0.5 * (orh_15 + orl_15)
+        else:
+            orh_15 = None
+            orl_15 = None
+            or_mid = None
+
+        if d_cur in ib_high_max:
+            ibh_60: float | None = ib_high_max[d_cur]
+            ibl_60: float | None = ib_low_min[d_cur]
+        else:
+            ibh_60 = None
+            ibl_60 = None
+
+        sess_open = rth_open_first[d_cur]
+        gap_low: float | None = None
+        gap_high: float | None = None
+        gap_pct: float | None = None
+        gap_dir: Literal["UP", "DOWN"] | None = None
+        if pdc is not None and pdc > 0.0:
+            g_pct = (sess_open - pdc) / pdc
+            if abs(g_pct) >= gap_min_pct:
+                gap_dir = "UP" if g_pct > 0.0 else "DOWN"
+                gap_pct = g_pct
+                gap_low = min(pdc, sess_open)
+                gap_high = max(pdc, sess_open)
+
+        out[d_cur] = _SessionLiquidityInvariant(
+            session_date=d_cur,
+            session_date_str=d_cur.isoformat(),
+            pdh=pdh,
+            pdl=pdl,
+            pdc=pdc,
+            onh=onh,
+            onl=onl,
+            orh_15=orh_15,
+            orl_15=orl_15,
+            or_mid=or_mid,
+            ibh_60=ibh_60,
+            ibl_60=ibl_60,
+            session_open=sess_open,
+            gap_low=gap_low,
+            gap_high=gap_high,
+            gap_pct=gap_pct,
+            gap_direction=gap_dir,
+        )
+    return out
+
+
+def _build_causal_liquidity(
+    inv: _SessionLiquidityInvariant,
+    bar_close_et: pd.Timestamp,
+    *,
+    today_min_low: float,
+    today_max_high: float,
+) -> SessionLiquidityLevels:
+    """Materialize causal ``SessionLiquidityLevels`` as of ``bar_close_et``."""
+    cur_time = bar_close_et.time()
+    orb_unlocked = cur_time >= time(9, 45, 0)
+    ib_unlocked = cur_time >= time(10, 30, 0)
+    gap_zones: tuple[UnfilledGapZone, ...] = ()
+    if (
+        inv.pdc is not None
+        and inv.session_open is not None
+        and inv.gap_low is not None
+        and inv.gap_high is not None
+        and inv.gap_pct is not None
+        and inv.gap_direction is not None
+    ):
+        filled = (
+            bool(today_min_low <= inv.pdc)
+            if inv.gap_direction == "UP"
+            else bool(today_max_high >= inv.pdc)
+        )
+        gap_zones = (
+            UnfilledGapZone(
+                session_date=inv.session_date_str,
+                prior_close=inv.pdc,
+                session_open=inv.session_open,
+                gap_low=inv.gap_low,
+                gap_high=inv.gap_high,
+                gap_pct=inv.gap_pct,
+                direction=inv.gap_direction,
+                filled=filled,
+            ),
+        )
+    return SessionLiquidityLevels(
+        as_of_et=bar_close_et,
+        session_date=inv.session_date_str,
+        pdh=inv.pdh,
+        pdl=inv.pdl,
+        pdc=inv.pdc,
+        onh=inv.onh,
+        onl=inv.onl,
+        orh_15=inv.orh_15 if orb_unlocked else None,
+        orl_15=inv.orl_15 if orb_unlocked else None,
+        or_mid=inv.or_mid if orb_unlocked else None,
+        ibh_60=inv.ibh_60 if ib_unlocked else None,
+        ibl_60=inv.ibl_60 if ib_unlocked else None,
+        unfilled_gap_zones=gap_zones,
+    )
+
+
+def _index_date_slices(df: pd.DataFrame) -> tuple[list[date], dict[date, tuple[int, int]]]:
+    """Index sorted unique dates to half-open row-slice bounds ``(start, end)``."""
+    if df.empty:
+        return [], {}
+    dates = pd.DatetimeIndex(df.index).date
+    unique_dates: list[date] = []
+    bounds: dict[date, tuple[int, int]] = {}
+    cur_d: date | None = None
+    start_i = 0
+    for i, d_i in enumerate(dates):
+        if d_i != cur_d:
+            if cur_d is not None:
+                bounds[cur_d] = (start_i, i)
+            cur_d = d_i
+            unique_dates.append(d_i)
+            start_i = i
+    if cur_d is not None:
+        bounds[cur_d] = (start_i, len(dates))
+    return unique_dates, bounds
+
+
+@dataclass
+class _Symbol5mArrays:
+    ts_ns: np.ndarray
+    opens: np.ndarray
+    highs: np.ndarray
+    lows: np.ndarray
+    closes: np.ndarray
+    volumes: np.ndarray
+    intraday_vwap: np.ndarray
+    vwap_p1: np.ndarray
+    vwap_m1: np.ndarray
+    vwap_p2: np.ndarray
+    vwap_m2: np.ndarray
+    avwap_a: np.ndarray
+    avwap_b: np.ndarray
+    avwap_c: np.ndarray
+    rvol: np.ndarray
+    liq_by_date: dict[date, _SessionLiquidityInvariant]
+    anchor_start_date: date
+    comp_vp: IncrementalVolumeProfile
+    vp_source_df: pd.DataFrame
+    vp_bar_minutes: int
+    vp_dates: list[date]
+    vp_bounds: dict[date, tuple[int, int]]
+
+
+@dataclass
+class _Symbol1mArrays:
+    ts_ns: np.ndarray
+    close_ts_et: list[pd.Timestamp]
+    highs: np.ndarray
+    lows: np.ndarray
 
 
 def _normalize_et_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -459,22 +766,35 @@ class InstitutionalShortDteRunner:
         bars_1m_by_symbol: Mapping[str, pd.DataFrame] | None = None,
         vix_5m: pd.DataFrame | None = None,
         tick_1m: pd.DataFrame | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        show_progress: bool = False,
     ) -> InstitutionalBacktestResult:
         """Execute chronological bar-by-bar simulation across primary symbols."""
-        norm_5m: dict[str, pd.DataFrame] = {
-            sym.upper(): _normalize_et_df(df)
-            for sym, df in bars_5m_by_symbol.items()
-            if not df.empty
-        }
-        norm_1m: dict[str, pd.DataFrame] = (
-            {
-                sym.upper(): _normalize_et_df(df)
-                for sym, df in bars_1m_by_symbol.items()
-                if not df.empty
-            }
-            if bars_1m_by_symbol is not None
-            else {}
-        )
+        start_dt = date.fromisoformat(start_date.strip()) if start_date is not None else None
+        end_dt = date.fromisoformat(end_date.strip()) if end_date is not None else None
+        if start_dt is not None and end_dt is not None and start_dt > end_dt:
+            raise ValueError(
+                f"start_date ({start_dt.isoformat()}) must be <= end_date ({end_dt.isoformat()})"
+            )
+
+        norm_5m: dict[str, pd.DataFrame] = {}
+        for sym, df in bars_5m_by_symbol.items():
+            if df.empty:
+                continue
+            truncated = _truncate_df_end_date(_normalize_et_df(df), end_dt)
+            if not truncated.empty:
+                norm_5m[sym.upper()] = truncated
+
+        norm_1m: dict[str, pd.DataFrame] = {}
+        if bars_1m_by_symbol is not None:
+            for sym, df in bars_1m_by_symbol.items():
+                if df.empty:
+                    continue
+                truncated_1m = _truncate_df_end_date(_normalize_et_df(df), end_dt)
+                if not truncated_1m.empty:
+                    norm_1m[sym.upper()] = truncated_1m
+
         if not norm_5m:
             empty_port = compute_portfolio_analytics(
                 [], [], [], PortfolioConfig(initial_capital=self.config.account_equity)
@@ -490,35 +810,57 @@ class InstitutionalShortDteRunner:
             )
 
         vix_df = (
-            _normalize_et_df(vix_5m)
+            _truncate_df_end_date(_normalize_et_df(vix_5m), end_dt)
             if vix_5m is not None and not vix_5m.empty
             else pd.DataFrame()
         )
         vix_vwap_series, vix_mode = compute_vix_intraday_vwap(vix_df)
         tick_df = (
-            _normalize_et_df(tick_1m)
+            _truncate_df_end_date(_normalize_et_df(tick_1m), end_dt)
             if tick_1m is not None and not tick_1m.empty
             else pd.DataFrame()
         )
 
-        # Precompute strictly causal per-symbol feature tables.
-        vwap_by_sym: dict[str, pd.DataFrame] = {}
-        rvol_by_sym: dict[str, pd.Series] = {}
-        avwap_by_sym: dict[str, pd.DataFrame] = {}
+        vix_ts_ns = (
+            _to_utc_ns_array(pd.DatetimeIndex(vix_df.index))
+            if not vix_df.empty
+            else np.empty(0, dtype=np.int64)
+        )
+        vix_closes = (
+            vix_df["close"].to_numpy(dtype=float) if not vix_df.empty else np.empty(0, dtype=float)
+        )
+        vix_vwap_arr = (
+            vix_vwap_series.to_numpy(dtype=float) if not vix_df.empty else np.empty(0, dtype=float)
+        )
+        vix_dates = list(pd.DatetimeIndex(vix_df.index).date) if not vix_df.empty else []
+
+        tick_ts_ns = (
+            _to_utc_ns_array(pd.DatetimeIndex(tick_df.index))
+            if not tick_df.empty
+            else np.empty(0, dtype=np.int64)
+        )
+        tick_closes = (
+            tick_df["close"].to_numpy(dtype=float)
+            if not tick_df.empty
+            else np.empty(0, dtype=float)
+        )
+
+        # Precompute strictly causal per-symbol feature tables and NumPy lookup arrays.
         hv_by_sym: dict[str, pd.Series] = {}
         prior_close_by_sym_date: dict[tuple[str, str], float] = {}
         anchors_by_sym: dict[str, SymbolAnchors] = {}
+        sym_5m_arrays: dict[str, _Symbol5mArrays] = {}
 
         for sym, df5 in norm_5m.items():
-            vwap_by_sym[sym] = compute_intraday_vwap_bands(df5)
-            rvol_by_sym[sym] = compute_rvol_5m(
+            vw_df = compute_intraday_vwap_bands(df5)
+            rvol_s = compute_rvol_5m(
                 df5,
                 lookback_sessions=self.config.layer2.rvol_lookback_sessions,
                 min_periods=self.config.layer2.rvol_min_periods,
             )
             anc = self.config.anchor_pivots.get(sym) or _default_anchors_for(sym, df5)
             anchors_by_sym[sym] = anc
-            avwap_by_sym[sym] = compute_multi_anchor_avwaps(df5, anc)
+            av_df = compute_multi_anchor_avwaps(df5, anc)
             hv_by_sym[sym] = compute_causal_daily_hv(df5)
 
             rth_df = cast(
@@ -539,21 +881,105 @@ class InstitutionalShortDteRunner:
                 if isinstance(pc_val, (int, float)) and math.isfinite(float(pc_val)):
                     prior_close_by_sym_date[(sym, str(d_str))] = float(pc_val)
 
+            src_vp_raw = norm_1m.get(sym, df5)
+            src_vp_times = pd.DatetimeIndex(src_vp_raw.index).time
+            src_vp_rth = cast(
+                pd.DataFrame,
+                src_vp_raw.loc[
+                    (src_vp_times >= time(9, 30, 0)) & (src_vp_times < time(16, 0, 0))
+                ],
+            )
+            src_bm = 1 if sym in norm_1m else 5
+            vp_dates, vp_bounds = _index_date_slices(src_vp_rth)
+            sym_5m_arrays[sym] = _Symbol5mArrays(
+                ts_ns=_to_utc_ns_array(pd.DatetimeIndex(df5.index)),
+                opens=df5["open"].to_numpy(dtype=float),
+                highs=df5["high"].to_numpy(dtype=float),
+                lows=df5["low"].to_numpy(dtype=float),
+                closes=df5["close"].to_numpy(dtype=float),
+                volumes=df5["volume"].to_numpy(dtype=float),
+                intraday_vwap=vw_df["intraday_vwap"].to_numpy(dtype=float),
+                vwap_p1=vw_df["vwap_plus1"].to_numpy(dtype=float),
+                vwap_m1=vw_df["vwap_minus1"].to_numpy(dtype=float),
+                vwap_p2=vw_df["vwap_plus2"].to_numpy(dtype=float),
+                vwap_m2=vw_df["vwap_minus2"].to_numpy(dtype=float),
+                avwap_a=av_df["avwap_macro_high_A"].to_numpy(dtype=float),
+                avwap_b=av_df["avwap_climax_low_B"].to_numpy(dtype=float),
+                avwap_c=av_df["avwap_lower_high_C"].to_numpy(dtype=float),
+                rvol=rvol_s.to_numpy(dtype=float),
+                liq_by_date=_preindex_session_liquidity(
+                    df5, gap_min_pct=self.config.layer2.gap_min_pct
+                ),
+                anchor_start_date=date.fromisoformat(str(anc.macro_high_A.date)[:10]),
+                comp_vp=IncrementalVolumeProfile(
+                    bucket_size=self.config.layer3.vp_bucket_size,
+                    value_area_pct=self.config.layer3.vp_value_area_pct,
+                    hvn_std_mult=self.config.layer3.vp_hvn_std_mult,
+                    lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
+                    lvn_percentile=self.config.layer3.vp_lvn_percentile,
+                    proportional=self.config.layer3.vp_use_proportional_distribution,
+                ),
+                vp_source_df=src_vp_rth,
+                vp_bar_minutes=src_bm,
+                vp_dates=vp_dates,
+                vp_bounds=vp_bounds,
+            )
+
+        sym_1m_arrays: dict[str, _Symbol1mArrays] = {}
+        for sym, df1 in norm_1m.items():
+            idx1 = pd.DatetimeIndex(df1.index)
+            close_idx1 = idx1 + pd.Timedelta(minutes=1)
+            sym_1m_arrays[sym] = _Symbol1mArrays(
+                ts_ns=_to_utc_ns_array(idx1),
+                close_ts_et=list(close_idx1),
+                highs=df1["high"].to_numpy(dtype=float),
+                lows=df1["low"].to_numpy(dtype=float),
+            )
+
         # Build sorted timeline of closed RTH 5m bars across all primary symbols.
-        events: list[tuple[pd.Timestamp, str, int]] = []
+        events: list[tuple[pd.Timestamp, pd.Timestamp, int, int, date, str, str, int]] = []
         session_dates_set: set[str] = set()
         for sym in self.config.primary_symbols:
             s_up = sym.upper()
             if s_up not in norm_5m:
                 continue
             df5 = norm_5m[s_up]
+            arr = sym_5m_arrays[s_up]
             et_idx = pd.DatetimeIndex(df5.index)
-            for pos_i, ts in enumerate(et_idx):
-                if time(9, 30, 0) <= ts.time() < time(16, 0, 0):
-                    events.append((ts, s_up, pos_i))
-                    session_dates_set.add(ts.date().isoformat())
+            close_idx = et_idx + pd.Timedelta(minutes=5)
+            ts_ns_arr = arr.ts_ns
+            close_ns_arr = _to_utc_ns_array(close_idx)
+            et_dates = et_idx.date
+            et_times = et_idx.time
+            for pos_i in range(len(et_idx)):
+                if time(9, 30, 0) <= et_times[pos_i] < time(16, 0, 0):
+                    d_i = et_dates[pos_i]
+                    if start_dt is not None and d_i < start_dt:
+                        if d_i >= arr.anchor_start_date:
+                            arr.comp_vp.add_bar(
+                                float(arr.highs[pos_i]),
+                                float(arr.lows[pos_i]),
+                                float(arr.closes[pos_i]),
+                                float(arr.volumes[pos_i]),
+                            )
+                        continue
+                    d_iso = d_i.isoformat()
+                    events.append(
+                        (
+                            cast(pd.Timestamp, et_idx[pos_i]),
+                            cast(pd.Timestamp, close_idx[pos_i]),
+                            int(ts_ns_arr[pos_i]),
+                            int(close_ns_arr[pos_i]),
+                            d_i,
+                            d_iso,
+                            s_up,
+                            pos_i,
+                        )
+                    )
+                    session_dates_set.add(d_iso)
 
-        events.sort(key=lambda item: (item[0], item[1]))
+        events.sort(key=lambda item: (item[0], item[6]))
+        total_sessions = len(session_dates_set)
 
         setup_sm = SetupStateMachine(config=self.config.layer2)
         risk_tracker = SessionRiskTracker(
@@ -566,53 +992,99 @@ class InstitutionalShortDteRunner:
         telemetry_records: list[TradeTelemetryRecord] = []
         prior_vp_cache: dict[tuple[str, str], VolumeProfile] = {}
 
+        sym_cur_sess: dict[str, str] = {}
+        sym_today_min_low: dict[str, float] = {}
+        sym_today_max_high: dict[str, float] = {}
+        sym_today_open: dict[str, float] = {}
+        sym_today_rth_count: dict[str, int] = {}
+        sym_closed_30m: dict[str, list[float]] = {}
+
         current_equity = self.config.account_equity
         current_session_date: str | None = None
+        session_counter = 0
         trade_seq = 0
         peak_concurrent = 0
 
-        for bar_ts, sym, row_idx in events:
-            sess_str = bar_ts.date().isoformat()
+        for (
+            _bar_ts,
+            bar_close_et,
+            bar_ts_ns,
+            bar_close_ns,
+            bar_date,
+            sess_str,
+            sym,
+            row_idx,
+        ) in events:
             if sess_str != current_session_date:
+                if show_progress and current_session_date is not None and session_counter % 25 == 0:
+                    print(
+                        f"[short-dte] progress: {session_counter}/{total_sessions} sessions "
+                        f"({current_session_date}) | trades={len(accepted_trades)} "
+                        f"open={len(active_positions)}"
+                    )
                 current_session_date = sess_str
+                session_counter += 1
                 setup_sm.reset_session()
                 risk_tracker.reset_day(current_equity)
 
-            bar_close_et = to_et_timestamp(cast(pd.Timestamp, bar_ts + pd.Timedelta(minutes=5)))
-            df5 = norm_5m[sym]
-            row = df5.iloc[row_idx]
-            prev_row = df5.iloc[row_idx - 1] if row_idx > 0 else row
-            spot = float(row["close"])
+            arr = sym_5m_arrays[sym]
+            bar_open = float(arr.opens[row_idx])
+            bar_high = float(arr.highs[row_idx])
+            bar_low = float(arr.lows[row_idx])
+            spot = float(arr.closes[row_idx])
+            bar_vol = float(arr.volumes[row_idx])
 
-            # Lookup causal VIX and TICK up to bar_close_et.
+            # Maintain causal per-symbol intraday state on every closed RTH bar.
+            if sess_str != sym_cur_sess.get(sym):
+                sym_cur_sess[sym] = sess_str
+                sym_today_min_low[sym] = bar_low
+                sym_today_max_high[sym] = bar_high
+                sym_today_open[sym] = bar_open
+                sym_today_rth_count[sym] = 1
+                sym_closed_30m[sym] = []
+            else:
+                if bar_low < sym_today_min_low[sym]:
+                    sym_today_min_low[sym] = bar_low
+                if bar_high > sym_today_max_high[sym]:
+                    sym_today_max_high[sym] = bar_high
+                sym_today_rth_count[sym] += 1
+
+            if sym_today_rth_count[sym] % 6 == 0:
+                sym_closed_30m[sym].append(spot)
+
+            if bar_date >= arr.anchor_start_date:
+                arr.comp_vp.add_bar(bar_high, bar_low, spot, bar_vol)
+
+            # Lookup causal VIX and TICK up to bar_close_et via searchsorted.
             vix_close: float | None = None
             vix_vwap: float | None = None
             vix_rising = False
-            if not vix_df.empty:
-                v_sub = cast(pd.DataFrame, vix_df.loc[vix_df.index < bar_close_et])
-                if not v_sub.empty:
-                    vix_close = float(v_sub["close"].iloc[-1])
-                    vw_sub = vix_vwap_series.loc[v_sub.index]
-                    if pd.notna(vw_sub.iloc[-1]):
-                        vix_vwap = float(vw_sub.iloc[-1])
+            if len(vix_ts_ns) > 0:
+                v_idx = int(np.searchsorted(vix_ts_ns, bar_close_ns, side="left")) - 1
+                if v_idx >= 0:
+                    vix_close = float(vix_closes[v_idx])
+                    vw_val = float(vix_vwap_arr[v_idx])
+                    if not math.isnan(vw_val):
+                        vix_vwap = vw_val
                     lb = self.config.layer2.vix_rising_lookback_bars
-                    v_today = cast(
-                        pd.DataFrame,
-                        v_sub.loc[pd.DatetimeIndex(v_sub.index).date == bar_ts.date()],
-                    )
-                    if len(v_today) > lb:
-                        vix_rising = bool(
-                            v_today["close"].iloc[-1] > v_today["close"].iloc[-1 - lb]
-                        )
+                    if (
+                        v_idx >= lb
+                        and vix_dates[v_idx] == bar_date
+                        and vix_dates[v_idx - lb] == bar_date
+                    ):
+                        vix_rising = bool(vix_closes[v_idx] > vix_closes[v_idx - lb])
 
             tick_close: float | None = None
             tick_3bar: float | None = None
-            if not tick_df.empty:
-                t_sub = cast(pd.DataFrame, tick_df.loc[tick_df.index < bar_close_et])
-                if not t_sub.empty:
-                    tick_close = float(t_sub["close"].iloc[-1])
-                    win_n = min(len(t_sub), self.config.layer2.call_tick_window_bars)
-                    tick_3bar = float(t_sub["close"].iloc[-win_n:].mean())
+            if len(tick_ts_ns) > 0:
+                t_end = int(np.searchsorted(tick_ts_ns, bar_close_ns, side="left"))
+                if t_end > 0:
+                    tick_close = float(tick_closes[t_end - 1])
+                    win_n = min(t_end, self.config.layer2.call_tick_window_bars)
+                    if win_n > 0:
+                        tick_3bar = float(np.mean(tick_closes[t_end - win_n : t_end]))
+                    else:
+                        tick_3bar = float(np.mean(tick_closes[:t_end]))
 
             cal_gate = evaluate_calendar_gates(bar_close_et, self.config)
             raw_hv = hv_by_sym[sym].get(sess_str)
@@ -651,33 +1123,15 @@ class InstitutionalShortDteRunner:
 
                 # Intrabar HARD_PREMIUM_STOP check on 1m bars or adverse 5m wick before bar close.
                 intra_points: list[tuple[pd.Timestamp, float]] = []
-                if sym in norm_1m:
-                    df1_pos = norm_1m[sym]
-                    intra_1m = cast(
-                        pd.DataFrame,
-                        df1_pos.loc[(df1_pos.index >= bar_ts) & (df1_pos.index < bar_close_et)],
-                    )
-                    for ts_1m, hi_1m, lo_1m in zip(
-                        intra_1m.index,
-                        intra_1m["high"].to_numpy(dtype=float),
-                        intra_1m["low"].to_numpy(dtype=float),
-                        strict=True,
-                    ):
-                        intra_ts = to_et_timestamp(
-                            cast(pd.Timestamp, cast(pd.Timestamp, ts_1m) + pd.Timedelta(minutes=1))
-                        )
-                        intra_spot = (
-                            float(hi_1m)
-                            if act.position.direction == "PUT"
-                            else float(lo_1m)
-                        )
-                        intra_points.append((intra_ts, intra_spot))
+                if sym in sym_1m_arrays:
+                    m1 = sym_1m_arrays[sym]
+                    lo_i = int(np.searchsorted(m1.ts_ns, bar_ts_ns, side="left"))
+                    hi_i = int(np.searchsorted(m1.ts_ns, bar_close_ns, side="left"))
+                    m1_px = m1.highs if act.position.direction == "PUT" else m1.lows
+                    for j in range(lo_i, hi_i):
+                        intra_points.append((m1.close_ts_et[j], float(m1_px[j])))
                 if not intra_points:
-                    intra_spot = (
-                        float(row["high"])
-                        if act.position.direction == "PUT"
-                        else float(row["low"])
-                    )
+                    intra_spot = bar_high if act.position.direction == "PUT" else bar_low
                     intra_points.append(
                         (
                             to_et_timestamp(
@@ -785,16 +1239,19 @@ class InstitutionalShortDteRunner:
                     )
                     if scale is not None:
                         qty = scale.contracts_to_close
-                        mult = float(self.config.risk.contract_multiplier)
-                        legs_mult = 2 if act.position.short_strike is not None else 1
-                        act.realized_cash_usd += float(qty) * mark_bid * mult
-                        act.total_commission_usd += (
-                            float(qty * legs_mult) * self.config.risk.commission_per_contract
-                        )
-                        act.weighted_exit_num += float(qty) * mark_bid
-                        act.weighted_exit_den += qty
-                        act.position.remaining_contracts -= qty
-                        act.tranche_events.append(scale.tranche)
+                        if qty > 0:
+                            mult = float(self.config.risk.contract_multiplier)
+                            legs_mult = 2 if act.position.short_strike is not None else 1
+                            act.realized_cash_usd += float(qty) * mark_bid * mult
+                            act.total_commission_usd += (
+                                float(qty * legs_mult) * self.config.risk.commission_per_contract
+                            )
+                            act.weighted_exit_num += float(qty) * mark_bid
+                            act.weighted_exit_den += qty
+                            act.position.remaining_contracts -= qty
+                            act.tranche_events.append(scale.tranche)
+                        elif scale.tranche == "T1" and scale.move_stop_to_breakeven:
+                            act.tranche_events.append("T1_BE")
                         if scale.tranche == "T1":
                             act.position.t1_done = True
                             act.time_to_t1_minutes = (
@@ -850,61 +1307,51 @@ class InstitutionalShortDteRunner:
             paired_sym = "QQQ" if sym == "SPY" else "SPY"
             paired_spot: float | None = None
             paired_vwap: float | None = None
-            if paired_sym in norm_5m:
-                p_df = norm_5m[paired_sym]
-                p_sub = cast(pd.DataFrame, p_df.loc[p_df.index < bar_close_et])
-                if not p_sub.empty:
-                    paired_spot = float(p_sub["close"].iloc[-1])
-                    p_vw = vwap_by_sym[paired_sym].loc[p_sub.index[-1], "intraday_vwap"]
-                    if pd.notna(p_vw):
-                        paired_vwap = float(p_vw)
+            if paired_sym in sym_5m_arrays:
+                p_arr = sym_5m_arrays[paired_sym]
+                p_idx = int(np.searchsorted(p_arr.ts_ns, bar_close_ns, side="left")) - 1
+                if p_idx >= 0:
+                    paired_spot = float(p_arr.closes[p_idx])
+                    p_vw = float(p_arr.intraday_vwap[p_idx])
+                    if not math.isnan(p_vw):
+                        paired_vwap = p_vw
 
-            liq = compute_session_liquidity(
-                df5,
+            liq = _build_causal_liquidity(
+                arr.liq_by_date[bar_date],
                 bar_close_et,
-                bar_minutes=5,
-                gap_min_pct=self.config.layer2.gap_min_pct,
+                today_min_low=sym_today_min_low[sym],
+                today_max_high=sym_today_max_high[sym],
             )
-            vw_row = vwap_by_sym[sym].iloc[row_idx]
-            av_row = avwap_by_sym[sym].iloc[row_idx]
-            raw_rvol = rvol_by_sym[sym].iloc[row_idx]
-            rvol_val = float(raw_rvol) if pd.notna(raw_rvol) else 1.0
+            prev_idx = row_idx - 1 if row_idx > 0 else row_idx
+            raw_rvol = float(arr.rvol[row_idx])
+            rvol_val = raw_rvol if not math.isnan(raw_rvol) else 1.0
+            av_a = float(arr.avwap_a[row_idx])
+            av_b = float(arr.avwap_b[row_idx])
+            av_c = float(arr.avwap_c[row_idx])
 
             ctx = ClosedBarContext(
                 symbol=sym,
                 bar_timestamp_et=bar_close_et,
                 is_closed_bar=True,
-                open_5m=float(row["open"]),
-                high_5m=float(row["high"]),
-                low_5m=float(row["low"]),
+                open_5m=bar_open,
+                high_5m=bar_high,
+                low_5m=bar_low,
                 close_5m=spot,
-                volume_5m=float(row["volume"]),
-                prev_open_5m=float(prev_row["open"]),
-                prev_high_5m=float(prev_row["high"]),
-                prev_low_5m=float(prev_row["low"]),
-                prev_close_5m=float(prev_row["close"]),
+                volume_5m=bar_vol,
+                prev_open_5m=float(arr.opens[prev_idx]),
+                prev_high_5m=float(arr.highs[prev_idx]),
+                prev_low_5m=float(arr.lows[prev_idx]),
+                prev_close_5m=float(arr.closes[prev_idx]),
                 rvol_5m=rvol_val,
-                intraday_vwap=float(vw_row["intraday_vwap"]),
-                vwap_plus1=float(vw_row["vwap_plus1"]),
-                vwap_minus1=float(vw_row["vwap_minus1"]),
-                vwap_plus2=float(vw_row["vwap_plus2"]),
-                vwap_minus2=float(vw_row["vwap_minus2"]),
+                intraday_vwap=float(arr.intraday_vwap[row_idx]),
+                vwap_plus1=float(arr.vwap_p1[row_idx]),
+                vwap_minus1=float(arr.vwap_m1[row_idx]),
+                vwap_plus2=float(arr.vwap_p2[row_idx]),
+                vwap_minus2=float(arr.vwap_m2[row_idx]),
                 liquidity=liq,
-                avwap_macro_high_A=(
-                    float(av_row["avwap_macro_high_A"])
-                    if pd.notna(av_row["avwap_macro_high_A"])
-                    else None
-                ),
-                avwap_climax_low_B=(
-                    float(av_row["avwap_climax_low_B"])
-                    if pd.notna(av_row["avwap_climax_low_B"])
-                    else None
-                ),
-                avwap_lower_high_C=(
-                    float(av_row["avwap_lower_high_C"])
-                    if pd.notna(av_row["avwap_lower_high_C"])
-                    else None
-                ),
+                avwap_macro_high_A=av_a if not math.isnan(av_a) else None,
+                avwap_climax_low_B=av_b if not math.isnan(av_b) else None,
+                avwap_lower_high_C=av_c if not math.isnan(av_c) else None,
                 climax_low_B_price=anchors_by_sym[sym].climax_low_B.price,
                 paired_spot=paired_spot,
                 paired_vwap=paired_vwap,
@@ -940,19 +1387,13 @@ class InstitutionalShortDteRunner:
             )
             em_1d = em_envs[1.0].em_1sigma
 
-            # Layer 3 Volume Profile (Prior-Session cached per day + causal Composite).
+            # Layer 3 Volume Profile (Prior-Session cached per day + incremental causal Composite).
             if (sym, sess_str) not in prior_vp_cache:
-                src_vp_df = norm_1m.get(sym, df5)
-                src_bm = 1 if sym in norm_1m else 5
-                prior_dates = sorted(
-                    {d for d in pd.DatetimeIndex(src_vp_df.index).date if d.isoformat() < sess_str}
-                )
-                if prior_dates:
-                    p_d = prior_dates[-1]
-                    p_sub = cast(
-                        pd.DataFrame,
-                        src_vp_df.loc[pd.DatetimeIndex(src_vp_df.index).date == p_d],
-                    )
+                prior_pos = bisect.bisect_left(arr.vp_dates, bar_date)
+                if prior_pos > 0:
+                    p_d = arr.vp_dates[prior_pos - 1]
+                    s_lo, s_hi = arr.vp_bounds[p_d]
+                    p_sub = arr.vp_source_df.iloc[s_lo:s_hi]
                     prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
                         p_sub,
                         bucket_size=self.config.layer3.vp_bucket_size,
@@ -961,49 +1402,64 @@ class InstitutionalShortDteRunner:
                         lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
                         lvn_percentile=self.config.layer3.vp_lvn_percentile,
                         proportional=self.config.layer3.vp_use_proportional_distribution,
-                        bar_minutes=src_bm,
+                        bar_minutes=arr.vp_bar_minutes,
                     )
                 else:
                     prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
-                        df5.iloc[0:0],
+                        arr.vp_source_df.iloc[0:0],
                         bucket_size=self.config.layer3.vp_bucket_size,
                     )
 
             prior_vp = prior_vp_cache[(sym, sess_str)]
-            comp_vp = compute_volume_profile(
-                df5,
-                bucket_size=self.config.layer3.vp_bucket_size,
-                value_area_pct=self.config.layer3.vp_value_area_pct,
-                hvn_std_mult=self.config.layer3.vp_hvn_std_mult,
-                lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
-                lvn_percentile=self.config.layer3.vp_lvn_percentile,
-                proportional=self.config.layer3.vp_use_proportional_distribution,
-                as_of_et=bar_close_et,
-                start_date=anchors_by_sym[sym].macro_high_A.date,
-                bar_minutes=5,
-            )
+            comp_vp = arr.comp_vp.snapshot()
 
             # 80% Rule check on closed 30m bars today.
-            today_df = cast(
-                pd.DataFrame,
-                df5.loc[
-                    (pd.DatetimeIndex(df5.index).date == bar_ts.date())
-                    & (df5.index <= bar_ts)
-                    & (pd.DatetimeIndex(df5.index).time >= time(9, 30, 0))
-                ],
-            )
             eighty_sig = None
-            if not today_df.empty and prior_vp.vah > prior_vp.val:
-                today_open = float(today_df["open"].iloc[0])
-                closed_30m: list[float] = []
-                if len(today_df) >= 6:
-                    for b_i in range(5, len(today_df), 6):
-                        closed_30m.append(float(today_df["close"].iloc[b_i]))
+            if prior_vp.vah > prior_vp.val:
                 eighty_sig = evaluate_80_percent_rule(
-                    prior_vp.val, prior_vp.vah, today_open, closed_30m
+                    prior_vp.val,
+                    prior_vp.vah,
+                    sym_today_open[sym],
+                    sym_closed_30m[sym],
                 )
 
             for sig in signals:
+                l1_reject_reason: str | None = None
+                if (
+                    self.config.layer1.block_positive_gex_entries
+                    and gex_state.regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+                ):
+                    l1_reject_reason = "POSITIVE_GEX_BLOCKED"
+                elif self.config.layer1.min_vix_entry is not None and (
+                    vix_close is None
+                    or not math.isfinite(vix_close)
+                    or vix_close < self.config.layer1.min_vix_entry
+                ):
+                    l1_reject_reason = "VIX_BELOW_MIN"
+                elif self.config.layer1.max_vix_entry is not None and (
+                    vix_close is None
+                    or not math.isfinite(vix_close)
+                    or vix_close > self.config.layer1.max_vix_entry
+                ):
+                    l1_reject_reason = "VIX_ABOVE_MAX"
+                if l1_reject_reason is not None:
+                    rejected_trades.append(
+                        RejectedTradeRecord(
+                            symbol=sym,
+                            direction="long" if sig.direction == "CALL" else "short",
+                            session_date=sess_str,
+                            entry_time=bar_close_et,
+                            exit_time=bar_close_et,
+                            session_rvol=sig.rvol_5m,
+                            vwap_dist_atr=0.0,
+                            hypothetical_r=0.0,
+                            hypothetical_net_pnl=0.0,
+                            entry_notional=0.0,
+                            reject_reason=l1_reject_reason,
+                        )
+                    )
+                    continue
+
                 macro_lvls: list[float] = [anchors_by_sym[sym].climax_low_B.price]
                 if liq.pdl is not None:
                     macro_lvls.append(liq.pdl)
@@ -1104,8 +1560,8 @@ class InstitutionalShortDteRunner:
                     continue
 
                 # Anti-chase guard on next 1m bar bounded strictly within timeout window.
-                if sym in norm_1m:
-                    df1 = norm_1m[sym]
+                if sym in sym_1m_arrays:
+                    m1 = sym_1m_arrays[sym]
                     timeout_end_et = to_et_timestamp(
                         cast(
                             pd.Timestamp,
@@ -1113,28 +1569,22 @@ class InstitutionalShortDteRunner:
                             + pd.Timedelta(seconds=self.config.risk.anti_chase_timeout_seconds),
                         )
                     )
-                    next_1m = cast(
-                        pd.DataFrame,
-                        df1.loc[(df1.index >= bar_close_et) & (df1.index < timeout_end_et)],
-                    )
-                    if next_1m.empty:
+                    timeout_ns = _ts_to_ns(timeout_end_et)
+                    a_lo = int(np.searchsorted(m1.ts_ns, bar_close_ns, side="left"))
+                    a_hi = int(np.searchsorted(m1.ts_ns, timeout_ns, side="left"))
+                    if a_lo >= a_hi:
                         cancel = True
                         cancel_reason = (
                             f"ANTI_CHASE_TIMEOUT (no 1m bar within "
                             f"{self.config.risk.anti_chase_timeout_seconds}s)"
                         )
                     else:
-                        b1_ts = cast(pd.Timestamp, next_1m.index[0])
-                        b1 = next_1m.iloc[0]
-                        elapsed_sec = float(
-                            (
-                                cast(pd.Timestamp, b1_ts + pd.Timedelta(minutes=1)) - bar_close_et
-                            ).total_seconds()
-                        )
+                        b1_close_ts = m1.close_ts_et[a_lo]
+                        elapsed_sec = float((b1_close_ts - bar_close_et).total_seconds())
                         cancel, cancel_reason = check_anti_chase_cancel(
                             signal_close=sig.signal_close,
-                            bar_1m_high=float(b1["high"]),
-                            bar_1m_low=float(b1["low"]),
+                            bar_1m_high=float(m1.highs[a_lo]),
+                            bar_1m_low=float(m1.lows[a_lo]),
                             elapsed_seconds=elapsed_sec,
                             config=self.config.risk,
                         )
@@ -1262,6 +1712,12 @@ class InstitutionalShortDteRunner:
             telemetry_records.append(tel_rec)
             current_equity += t_rec.net_pnl
             del active_positions[sym]
+
+        if show_progress:
+            print(
+                f"[short-dte] progress: {total_sessions}/{total_sessions} sessions complete | "
+                f"trades={len(accepted_trades)} rejected={len(rejected_trades)}"
+            )
 
         p_cfg = PortfolioConfig(initial_capital=self.config.account_equity)
         portfolio = compute_portfolio_analytics(

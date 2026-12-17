@@ -696,7 +696,15 @@ class SetupStateMachine:
             ctx.close_5m < ctx.open_5m
             and ctx.high_5m <= ctx.prev_high_5m
         )
-        if (bearish_engulfing or lower_high_rejection) and put_ext.passed and put_gate.passed:
+        put_a_rvol_ok = self.config.put_setup_a_min_rvol <= 0.0 or (
+            math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.put_setup_a_min_rvol
+        )
+        if (
+            (bearish_engulfing or lower_high_rejection)
+            and put_ext.passed
+            and put_gate.passed
+            and put_a_rvol_ok
+        ):
             tol = self.config.resistance_tolerance_pct
             for name, lvl in res_levels:
                 tagged = (

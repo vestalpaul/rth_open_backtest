@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Literal, cast
@@ -293,7 +294,40 @@ def compute_volume_profile(
         dtype=float,
     )
     bucket_vols = np.zeros(n_buckets, dtype=float)
+    _fill_volume_buckets(
+        bucket_vols,
+        highs,
+        lows,
+        closes,
+        vols,
+        start_bucket=start_bucket,
+        bucket_size=bucket_size,
+        n_buckets=n_buckets,
+        proportional=proportional,
+    )
+    return _build_volume_profile_from_buckets(
+        bucket_prices,
+        bucket_vols,
+        value_area_pct=value_area_pct,
+        hvn_std_mult=hvn_std_mult,
+        lvn_std_mult=lvn_std_mult,
+        lvn_percentile=lvn_percentile,
+    )
 
+
+def _fill_volume_buckets(
+    bucket_vols: np.ndarray,
+    highs: Iterable[float],
+    lows: Iterable[float],
+    closes: Iterable[float],
+    vols: Iterable[float],
+    *,
+    start_bucket: float,
+    bucket_size: float,
+    n_buckets: int,
+    proportional: bool,
+) -> None:
+    """Distribute bar volumes across fixed price buckets."""
     for hi, lo, cl, v in zip(highs, lows, closes, vols, strict=True):
         if not math.isfinite(v) or v <= 0.0:
             continue
@@ -308,6 +342,18 @@ def compute_volume_profile(
             idx = min(n_buckets - 1, max(0, int(round((tp - start_bucket) / bucket_size))))
             bucket_vols[idx] += float(v)
 
+
+def _build_volume_profile_from_buckets(
+    bucket_prices: np.ndarray,
+    bucket_vols: np.ndarray,
+    *,
+    value_area_pct: float,
+    hvn_std_mult: float,
+    lvn_std_mult: float,
+    lvn_percentile: float,
+) -> VolumeProfile:
+    """Compute POC, 70% Value Area, HVNs, and LVNs from populated bucket arrays."""
+    n_buckets = len(bucket_prices)
     total_vol = float(np.sum(bucket_vols))
     if total_vol <= 0.0:
         mid_b = float(bucket_prices[len(bucket_prices) // 2])
@@ -398,6 +444,138 @@ def compute_volume_profile(
         mean_volume=mean_vol,
         std_volume=std_vol,
     )
+
+
+class IncrementalVolumeProfile:
+    """Causal incremental Volume Profile tracker matching ``compute_volume_profile``."""
+
+    def __init__(
+        self,
+        *,
+        bucket_size: float = 0.25,
+        value_area_pct: float = 0.70,
+        hvn_std_mult: float = 1.0,
+        lvn_std_mult: float = 0.5,
+        lvn_percentile: float = 25.0,
+        proportional: bool = True,
+    ) -> None:
+        if bucket_size <= 0.0:
+            raise ValueError(f"bucket_size must be positive, got {bucket_size}")
+        if not (0.0 < value_area_pct <= 1.0):
+            raise ValueError(f"value_area_pct must be in (0, 1], got {value_area_pct}")
+        self.bucket_size = float(bucket_size)
+        self.value_area_pct = float(value_area_pct)
+        self.hvn_std_mult = float(hvn_std_mult)
+        self.lvn_std_mult = float(lvn_std_mult)
+        self.lvn_percentile = float(lvn_percentile)
+        self.proportional = bool(proportional)
+        # Power-of-2 bucket sizes give exact integer-shift invariance for floor(p / bucket_size).
+        self._fast_pow2 = self.proportional and (math.frexp(self.bucket_size)[0] == 0.5)
+        self._has_bars = False
+        self._min_price = math.inf
+        self._max_price = -math.inf
+        self._bucket_vols: dict[int, float] = {}
+        self._doji_bars: list[tuple[float, float]] = []
+        self._raw_highs: list[float] = []
+        self._raw_lows: list[float] = []
+        self._raw_closes: list[float] = []
+        self._raw_vols: list[float] = []
+
+    def add_bar(self, high: float, low: float, close: float, volume: float) -> None:
+        """Accumulate one closed RTH bar in chronological order."""
+        hi = float(high)
+        lo = float(low)
+        cl = float(close)
+        vol = float(volume)
+        if not self._has_bars:
+            self._has_bars = True
+            self._min_price = lo
+            self._max_price = hi
+        else:
+            if lo < self._min_price:
+                self._min_price = lo
+            if hi > self._max_price:
+                self._max_price = hi
+
+        if not self._fast_pow2:
+            self._raw_highs.append(hi)
+            self._raw_lows.append(lo)
+            self._raw_closes.append(cl)
+            self._raw_vols.append(vol)
+            return
+
+        if not math.isfinite(vol) or vol <= 0.0:
+            return
+
+        bs = self.bucket_size
+        bvols = self._bucket_vols
+        if hi > lo:
+            k_lo = int(math.floor(lo / bs))
+            k_hi = int(math.floor(hi / bs))
+            span = k_hi - k_lo + 1
+            share = vol / float(span)
+            for k in range(k_lo, k_hi + 1):
+                bvols[k] = bvols.get(k, 0.0) + share
+        else:
+            tp = (hi + lo + cl) / 3.0
+            self._doji_bars.append((tp, vol))
+
+    def snapshot(self) -> VolumeProfile:
+        """Return the ``VolumeProfile`` for all bars accumulated so far."""
+        if not self._has_bars:
+            return VolumeProfile(
+                buckets=(),
+                volumes=(),
+                poc=0.0,
+                vah=0.0,
+                val=0.0,
+                hvns=(),
+                lvns=(),
+                total_volume=0.0,
+                mean_volume=0.0,
+                std_volume=0.0,
+            )
+
+        bs = self.bucket_size
+        start_bucket = math.floor(self._min_price / bs) * bs
+        end_bucket = math.ceil(self._max_price / bs) * bs
+        n_buckets = max(1, int(round((end_bucket - start_bucket) / bs)) + 1)
+        bucket_prices = np.array(
+            [round(start_bucket + i * bs, 6) for i in range(n_buckets)],
+            dtype=float,
+        )
+        if self._fast_pow2:
+            k_min = int(math.floor(self._min_price / bs))
+            bvols = self._bucket_vols
+            bucket_vols = np.array(
+                [bvols.get(k_min + i, 0.0) for i in range(n_buckets)],
+                dtype=float,
+            )
+            for tp, vol in self._doji_bars:
+                idx = min(n_buckets - 1, max(0, int(round((tp - start_bucket) / bs))))
+                bucket_vols[idx] += vol
+        else:
+            bucket_vols = np.zeros(n_buckets, dtype=float)
+            _fill_volume_buckets(
+                bucket_vols,
+                self._raw_highs,
+                self._raw_lows,
+                self._raw_closes,
+                self._raw_vols,
+                start_bucket=start_bucket,
+                bucket_size=bs,
+                n_buckets=n_buckets,
+                proportional=self.proportional,
+            )
+
+        return _build_volume_profile_from_buckets(
+            bucket_prices,
+            bucket_vols,
+            value_area_pct=self.value_area_pct,
+            hvn_std_mult=self.hvn_std_mult,
+            lvn_std_mult=self.lvn_std_mult,
+            lvn_percentile=self.lvn_percentile,
+        )
 
 
 def check_inside_hvn(
@@ -939,14 +1117,20 @@ def evaluate_time_gate(
             reason="11:30-13:29:59 ET MIDDAY_CHOP_BAN (0-2 DTE blocked; stops active)",
         )
     if t_now >= t_sel:
+        entries_ok = cfg.allow_selective_trend_window and is_a_plus_lvn_avwap
+        sel_reason = (
+            "10:45-11:29:59 ET SELECTIVE_TREND (A+ LVN + AVWAP only)"
+            if cfg.allow_selective_trend_window
+            else "10:45-11:29:59 ET SELECTIVE_TREND_BLOCKED (disabled by config)"
+        )
         return TimeGateDecision(
             as_of_et=ts_et,
             window="SELECTIVE_TREND",
-            entries_allowed=is_a_plus_lvn_avwap,
+            entries_allowed=entries_ok,
             selective_only=True,
             stops_active=True,
             force_flatten_0dte_etf=False,
-            reason="10:45-11:29:59 ET SELECTIVE_TREND (A+ LVN + AVWAP only)",
+            reason=sel_reason,
         )
     if t_now >= t_pw1:
         return TimeGateDecision(
@@ -1221,7 +1405,7 @@ def evaluate_three_layer_stops(
                 triggered=True,
                 layer="CHART_STOP",
                 exit_limit_price=mkt_limit,
-                is_full_stop=True,
+                is_full_stop=not (position.t1_done or is_zero_risk_locked),
                 reason=(
                     f"Closed 5m chart stop breached ({spot_5m_close:.2f} vs "
                     f"{position.chart_invalidation_level:.2f})"
@@ -1285,6 +1469,13 @@ def evaluate_profit_scaling(
         else spot_price >= position.t1_price
     )
     if not position.t1_done and (gain_pct >= t1_gain or t1_spot_hit):
+        if position.initial_contracts == 1 and cfg.single_contract_t1_trail_be:
+            return ScaleAction(
+                tranche="T1",
+                contracts_to_close=0,
+                move_stop_to_breakeven=True,
+                reason=f"T1 breakeven trail (0 cts closed, gain={gain_pct * 100.0:.1f}%)",
+            )
         if position.initial_contracts == 1:
             qty = position.remaining_contracts
         else:

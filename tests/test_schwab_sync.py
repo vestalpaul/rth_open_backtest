@@ -396,3 +396,67 @@ def test_client_init_oserror_fails_fast_and_sync_validates_store_config(tmp_path
             store=store,
             config=SyncConfig(timeframe="5m", include_extended_hours=True),
         )
+
+
+def test_schwab_sync_preserves_signed_tick_and_rejects_inverted_or_equity_negatives(
+    tmp_path: Path,
+) -> None:
+    """OhlcvSync preserves negative $TICK candles while rejecting inverted bars & <=0 equities."""
+    t0 = datetime(2025, 6, 10, 9, 30, tzinfo=ET_TZ)
+    t1 = datetime(2025, 6, 10, 9, 35, tzinfo=ET_TZ)
+    t2 = datetime(2025, 6, 10, 9, 40, tzinfo=ET_TZ)
+    t3 = datetime(2025, 6, 11, 9, 30, tzinfo=ET_TZ)
+
+    def _candle(dt: datetime, o: float, h: float, lo: float, c: float) -> dict[str, Any]:
+        return {
+            "datetime": int(dt.astimezone(UTC).timestamp() * 1000),
+            "open": o,
+            "high": h,
+            "low": lo,
+            "close": c,
+            "volume": 0,
+        }
+
+    tick_candles = [
+        _candle(t0, -1200.0, -400.0, -1250.0, -600.0),
+        _candle(t1, 0.0, 800.0, -100.0, 450.0),
+        _candle(t2, -100.0, -200.0, 50.0, -150.0),  # inverted high < low -> must drop
+    ]
+    spy_candles = [_candle(t0, -10.0, -5.0, -12.0, -8.0)]
+
+    port = FakeMarketDataAdapter(candles_by_symbol={"$TICK": tick_candles, "SPY": spy_candles})
+    store = RthBarStore(tmp_path / "sync_signed", timeframe="5m", rth_only=True)
+    tuesday_close = datetime(2025, 6, 10, 17, 0, tzinfo=ET_TZ).astimezone(UTC)
+    sync = OhlcvSync(
+        port=port,
+        store=store,
+        config=SyncConfig(timeframe="5m", lookback_days=5),
+        clock=FakeClock(tuesday_close),
+    )
+
+    res_tick = sync.sync_symbol("$TICK")
+    assert res_tick.status == "synced"
+    assert res_tick.bars == 2
+    loaded_tick = store.load_symbol("$TICK")
+    assert float(loaded_tick["open"].iloc[0]) == -1200.0
+    assert float(loaded_tick["open"].iloc[1]) == 0.0
+
+    # Incremental merge on Wednesday preserves prior negative bars and adds new negative bar.
+    port2 = FakeMarketDataAdapter(
+        candles_by_symbol={"$TICK": [_candle(t3, -500.0, 200.0, -750.0, 100.0)]}
+    )
+    wed_close = datetime(2025, 6, 11, 17, 0, tzinfo=ET_TZ).astimezone(UTC)
+    sync2 = OhlcvSync(
+        port=port2,
+        store=store,
+        config=SyncConfig(timeframe="5m", lookback_days=5),
+        clock=FakeClock(wed_close),
+    )
+    res_tick2 = sync2.sync_symbol("$TICK")
+    assert res_tick2.bars == 3
+    assert float(store.load_symbol("$TICK")["low"].iloc[2]) == -750.0
+
+    # Equity symbol SPY still rejects <= 0 candles.
+    res_spy = sync.sync_symbol("SPY")
+    assert res_spy.bars == 0
+    assert store.load_symbol("SPY").empty
