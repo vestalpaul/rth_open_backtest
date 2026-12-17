@@ -1,0 +1,192 @@
+"""Interface-level tests for ``rth_backtest.bar_store``."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, time
+from pathlib import Path
+from typing import cast
+
+import pandas as pd
+import pytest
+
+from rth_backtest.bar_store import (
+    ET_TZ,
+    SUPPORTED_TIMEFRAMES,
+    RthBarStore,
+    clean_ohlcv_bars,
+    resample_ohlcv,
+    validate_timeframe,
+)
+from tests.conftest import build_session_bars
+
+
+def test_supported_timeframes_and_rejections() -> None:
+    """Only 1m/5m/15m/30m/1h/1d are supported; 4h and 12h must be rejected."""
+    for tf in SUPPORTED_TIMEFRAMES:
+        assert validate_timeframe(tf) == tf
+    for bad in ("4h", "12h", "2m", "1w"):
+        with pytest.raises(ValueError, match="Unsupported timeframe"):
+            validate_timeframe(bad)
+
+
+def test_rth_vs_extended_hours_and_integrity_validation() -> None:
+    """RTH filtering keeps 09:30-15:55 ET, extended mode keeps 18:00+ ET, corrupt bars drop."""
+    ts_globex = datetime(2025, 6, 1, 18, 0, tzinfo=ET_TZ).astimezone(UTC)
+    ts_pre = datetime(2025, 6, 2, 9, 25, tzinfo=ET_TZ).astimezone(UTC)
+    ts_rth = datetime(2025, 6, 2, 9, 30, tzinfo=ET_TZ).astimezone(UTC)
+    ts_post = datetime(2025, 6, 2, 16, 0, tzinfo=ET_TZ).astimezone(UTC)
+    ts_bad_vol = datetime(2025, 6, 2, 10, 0, tzinfo=ET_TZ).astimezone(UTC)
+    ts_bad_hl = datetime(2025, 6, 2, 10, 5, tzinfo=ET_TZ).astimezone(UTC)
+
+    raw = pd.DataFrame(
+        {
+            "open": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
+            "high": [101.0, 101.0, 101.0, 101.0, 101.0, 98.0],  # ts_bad_hl has high < low
+            "low": [99.0, 99.0, 99.0, 99.0, 99.0, 102.0],
+            "close": [100.5, 100.5, 100.5, 100.5, 100.5, 100.5],
+            "volume": [500.0, 500.0, 1000.0, 500.0, -50.0, 1000.0],  # ts_bad_vol has volume < 0
+        },
+        index=pd.DatetimeIndex(
+            [ts_globex, ts_pre, ts_rth, ts_post, ts_bad_vol, ts_bad_hl], name="timestamp"
+        ),
+    )
+
+    rth_df = clean_ohlcv_bars(raw, timeframe="5m", rth_only=True)
+    assert len(rth_df) == 1
+    first_et = cast(pd.Timestamp, pd.DatetimeIndex(rth_df.index).tz_convert(ET_TZ)[0])
+    assert first_et.to_pydatetime().time() == time(9, 30)
+
+    ext_df = clean_ohlcv_bars(raw, timeframe="5m", rth_only=False)
+    assert len(ext_df) == 4
+    assert bool((ext_df["volume"] >= 0).all())
+    assert bool((ext_df["high"] >= ext_df["low"]).all())
+
+
+def test_bar_store_corrupt_empty_tolerance_and_dst_roundtrip(tmp_path: Path) -> None:
+    """RthBarStore handles 0-byte/corrupt CSVs gracefully and preserves DST round-trips."""
+    store = RthBarStore(tmp_path, timeframe="5m", rth_only=True)
+
+    # 0-byte CSV
+    (tmp_path / "EMPTY_5m.csv").write_text("", encoding="utf-8")
+    assert store.load_symbol("EMPTY").empty
+
+    # Corrupt rows mixed with 1 valid row
+    (tmp_path / "CORRUPT_5m.csv").write_text(
+        "timestamp,open,high,low,close,volume\n"
+        "not-a-timestamp,100,101,99,100.5,1000\n"
+        "2025-03-07T14:30:00+00:00,100,101,99,100.5,-50\n"
+        "2025-03-07T14:35:00+00:00,100,98,102,100.5,1000\n"
+        "2025-03-07T14:40:00+00:00,100,101,99,100.5,1000\n",
+        encoding="utf-8",
+    )
+    corrupt_loaded = store.load_symbol("CORRUPT")
+    assert len(corrupt_loaded) == 1
+    assert float(corrupt_loaded["volume"].iloc[0]) == 1000.0
+
+    # DST spring-forward round-trip: 2025-03-07 (EST, 14:30Z) and 2025-03-10 (EDT, 13:30Z).
+    est_bar = build_session_bars("2025-03-07", [100.0], [101.0], [99.0], [100.5], [10_000.0])
+    edt_bar = build_session_bars("2025-03-10", [101.0], [102.0], [100.0], [101.5], [10_000.0])
+    store.save_symbol("DST", pd.concat([est_bar, edt_bar]))
+    reloaded = store.load_symbol("DST", tz=ET_TZ)
+    assert [ts.strftime("%H:%M") for ts in pd.DatetimeIndex(reloaded.index)] == ["09:30", "09:30"]
+    assert [ts.strftime("%Y-%m-%d") for ts in pd.DatetimeIndex(reloaded.index)] == [
+        "2025-03-07",
+        "2025-03-10",
+    ]
+
+    # load_universe skips EMPTY and keeps valid files.
+    universe = store.load_universe()
+    assert set(universe.keys()) == {"CORRUPT", "DST"}
+
+
+def test_deterministic_causal_resampling(tmp_path: Path) -> None:
+    """5m -> 15m/30m/1h/1d aligns to 09:30 ET left-labeled bins and rejects downsampling."""
+    n_5m = 78  # full RTH day 09:30..15:55
+    opens = [100.0 + i * 0.1 for i in range(n_5m)]
+    highs = [o + 0.5 for o in opens]
+    lows = [o - 0.5 for o in opens]
+    closes = [o + 0.2 for o in opens]
+    volumes = [1_000.0] * n_5m
+    df_5m = build_session_bars("2025-05-01", opens, highs, lows, closes, volumes)
+
+    df_15m = resample_ohlcv(df_5m, "5m", "15m")
+    assert len(df_15m) == 26
+    first_15m = df_15m.iloc[0]
+    assert float(first_15m["open"]) == pytest.approx(opens[0])
+    assert float(first_15m["high"]) == pytest.approx(max(highs[:3]))
+    assert float(first_15m["low"]) == pytest.approx(min(lows[:3]))
+    assert float(first_15m["close"]) == pytest.approx(closes[2])
+    assert float(first_15m["volume"]) == pytest.approx(3_000.0)
+
+    df_30m = resample_ohlcv(df_5m, "5m", "30m")
+    assert len(df_30m) == 13
+
+    df_1h = resample_ohlcv(df_5m, "5m", "1h")
+    # 09:30, 10:30, 11:30, 12:30, 13:30, 14:30, 15:30 stub = 7 bars
+    assert len(df_1h) == 7
+    et_times_1h = [
+        cast(pd.Timestamp, ts).tz_convert(ET_TZ).strftime("%H:%M")
+        for ts in pd.DatetimeIndex(df_1h.index)
+    ]
+    assert et_times_1h == ["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30"]
+    assert float(df_1h.iloc[-1]["volume"]) == pytest.approx(6_000.0)
+
+    df_1d = resample_ohlcv(df_5m, "5m", "1d")
+    assert len(df_1d) == 1
+    assert float(df_1d.iloc[0]["volume"]) == pytest.approx(78_000.0)
+    assert float(df_1d.iloc[0]["close"]) == pytest.approx(closes[-1])
+
+    with pytest.raises(ValueError, match="Cannot downsample"):
+        resample_ohlcv(df_15m, "15m", "5m")
+
+    # Resampling via RthBarStore.load_universe
+    RthBarStore(tmp_path, timeframe="5m").save_symbol("AAPL", df_5m)
+    uni_15m = RthBarStore(tmp_path, timeframe="15m").load_universe(resample_from="5m")
+    assert len(uni_15m["AAPL"]) == 26
+
+
+def test_extended_hours_cross_midnight_1h_resampling_preserves_volume_and_dates() -> None:
+    """Extended-hours 5m -> 1h across 23:00-00:55 ET never stamps day D into D-1 or drops bars."""
+    day_d_minus_1 = build_session_bars(
+        "2025-06-02",
+        opens=[100.0 + i * 0.1 for i in range(12)],
+        highs=[101.0 + i * 0.1 for i in range(12)],
+        lows=[99.0 + i * 0.1 for i in range(12)],
+        closes=[100.5 + i * 0.1 for i in range(12)],
+        volumes=[100.0] * 12,
+        start_hour=23,
+        start_minute=0,
+    )
+    day_d = build_session_bars(
+        "2025-06-03",
+        opens=[102.0 + i * 0.1 for i in range(12)],
+        highs=[103.0 + i * 0.1 for i in range(12)],
+        lows=[101.0 + i * 0.1 for i in range(12)],
+        closes=[102.5 + i * 0.1 for i in range(12)],
+        volumes=[200.0] * 12,
+        start_hour=0,
+        start_minute=0,
+    )
+    raw_5m = pd.concat([day_d_minus_1, day_d]).sort_index()
+    in_vol = float(raw_5m["volume"].to_numpy(dtype=float).sum())
+
+    res_1h = resample_ohlcv(raw_5m, "5m", "1h", rth_only=False)
+    out_vol = float(res_1h["volume"].to_numpy(dtype=float).sum())
+
+    assert len(res_1h) == 2
+    assert out_vol == pytest.approx(in_vol)
+    et_idx = pd.DatetimeIndex(res_1h.index).tz_convert(ET_TZ)
+    assert [ts.strftime("%Y-%m-%d %H:%M") for ts in et_idx] == [
+        "2025-06-02 23:00",
+        "2025-06-03 00:00",
+    ]
+    assert float(res_1h["volume"].iloc[0]) == pytest.approx(1_200.0)
+    assert float(res_1h["volume"].iloc[1]) == pytest.approx(2_400.0)
+    assert float(res_1h["open"].iloc[1]) == pytest.approx(102.0)
+
+    # Single-day midnight-only input must never stamp backward into D-1.
+    only_d_1h = resample_ohlcv(day_d, "5m", "1h", rth_only=False)
+    assert len(only_d_1h) == 1
+    only_d_et = pd.DatetimeIndex(only_d_1h.index).tz_convert(ET_TZ)
+    assert [ts.strftime("%Y-%m-%d %H:%M") for ts in only_d_et] == ["2025-06-03 00:00"]
+    assert float(only_d_1h["volume"].iloc[0]) == pytest.approx(2_400.0)

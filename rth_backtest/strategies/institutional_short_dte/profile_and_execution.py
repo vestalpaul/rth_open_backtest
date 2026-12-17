@@ -1,0 +1,1376 @@
+"""Layer 3 Volume Profile (AMT), Contract Selection, Time Gates, Risk & Runner Lock."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from typing import Literal, cast
+
+import numpy as np
+import pandas as pd
+
+from rth_backtest.bar_store import ET_TZ
+from rth_backtest.options.chain_store import (
+    OptionChainSnapshot,
+    OptionContract,
+    OptionLeg,
+    OptionPositionSpec,
+)
+from rth_backtest.options.pricing import OptionRight, to_et_timestamp
+from rth_backtest.strategies.institutional_short_dte.config import (
+    DteTierName,
+    ExecutionVehicle,
+    InstitutionalOptionsConfig,
+    Layer3Config,
+    RiskLimitsConfig,
+    SymbolAnchors,
+)
+from rth_backtest.strategies.institutional_short_dte.regime import (
+    CalendarGateState,
+    GexRegimeLabel,
+    GexRegimeState,
+    evaluate_target_reachability,
+)
+from rth_backtest.strategies.institutional_short_dte.signals import TradeDirection
+
+DriverTag = Literal["AVWAP_LIQ_LVN", "FIB_ONLY", "INSIDE_HVN"]
+TimeGateWindow = Literal[
+    "OBSERVE_ONLY",
+    "PRIME_WINDOW_1",
+    "SELECTIVE_TREND",
+    "MIDDAY_CHOP_BAN",
+    "PRE_AFTERNOON_WAIT",
+    "PRIME_WINDOW_2",
+    "EXITS_ONLY",
+    "HARD_0DTE_FLATTEN",
+]
+
+
+@dataclass(frozen=True)
+class VolumeProfile:
+    """Fixed-bucket Volume Profile with POC, 70% Value Area, HVNs, and LVNs."""
+
+    buckets: tuple[float, ...]
+    volumes: tuple[float, ...]
+    poc: float
+    vah: float
+    val: float
+    hvns: tuple[float, ...]
+    lvns: tuple[float, ...]
+    total_volume: float
+    mean_volume: float
+    std_volume: float
+
+
+@dataclass(frozen=True)
+class EightyPercentRuleSignal:
+    """Auction Market Theory 30-minute two-bar 80% Value Area Rule output."""
+
+    active: bool
+    direction: TradeDirection | None
+    target_boundary: float | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class TargetLadder:
+    """Dynamic T1 / T2 / Runner target ladder vetted by Layer 1 EM reachability."""
+
+    t1: float
+    t2: float
+    runner: float
+    t1_z_score: float
+    traverses_lvn: bool
+    inside_hvn: bool
+    driver_tag: DriverTag
+    fib_confluence_flag: bool
+
+
+@dataclass(frozen=True)
+class SelectedOptionPlan:
+    """Resolved contract or debit spread specification from Asymmetric Contract Selector."""
+
+    execution_symbol: str
+    position_spec: OptionPositionSpec
+    dte_tier: DteTierName
+    dte_calendar: int
+    intended_max_hold_minutes: int
+    entry_limit_price: float
+    max_risk_per_contract_usd: float
+    is_spread_substitution: bool
+    selection_reason: str
+
+
+@dataclass(frozen=True)
+class TimeGateDecision:
+    """Intraday ET clock gate state."""
+
+    as_of_et: pd.Timestamp
+    window: TimeGateWindow
+    entries_allowed: bool
+    selective_only: bool
+    stops_active: bool
+    force_flatten_0dte_etf: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class SizingDecision:
+    """Asymmetric position sizing output."""
+
+    accepted: bool
+    contracts: int
+    alloc_pct: float
+    max_debit_usd: float
+    reason: str
+
+
+@dataclass
+class OpenOptionPosition:
+    """Mutable live position state for stop, scale, and runner-lock evaluation."""
+
+    trade_id: str
+    symbol: str
+    vehicle: str
+    direction: TradeDirection
+    entry_timestamp_et: pd.Timestamp
+    dte_at_entry: int
+    right: OptionRight
+    long_strike: float
+    expiration: date
+    entry_fill_price: float
+    initial_contracts: int
+    remaining_contracts: int
+    chart_invalidation_level: float
+    t1_price: float
+    t2_price: float
+    short_strike: float | None = None
+    t1_done: bool = False
+    t2_done: bool = False
+    breakeven_stop_active: bool = False
+    runner_lock_active: bool = False
+    locked_short_credit_per_share: float = 0.0
+    mfe_pct: float = 0.0
+    mae_pct: float = 0.0
+
+
+@dataclass(frozen=True)
+class StopDecision:
+    """First-trigger-wins stop verdict from the Three-Layer Stop Protocol."""
+
+    triggered: bool
+    layer: Literal[
+        "NONE",
+        "CHART_STOP",
+        "HARD_PREMIUM_STOP",
+        "TIME_STOP",
+        "BREAKEVEN_STOP",
+        "EOD_0DTE_FLATTEN",
+        "PRE_CATALYST_FLATTEN",
+    ]
+    exit_limit_price: float
+    is_full_stop: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class ScaleAction:
+    """Tranche 1 or Tranche 2 profit scale-out action."""
+
+    tranche: Literal["T1", "T2"]
+    contracts_to_close: int
+    move_stop_to_breakeven: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class RunnerLockOrder:
+    """Zero-risk Free-Spread Runner Lock STO specification."""
+
+    action: Literal["SELL_TO_OPEN"]
+    underlying: str
+    expiration: date
+    right: OptionRight
+    long_strike: float
+    short_strike: float
+    contracts: int
+    short_leg_bid: float
+    original_entry_fill_price: float
+    net_locked_cost_basis: float
+
+
+def _to_et_index(df: pd.DataFrame) -> pd.DatetimeIndex:
+    if isinstance(df.index, pd.DatetimeIndex):
+        idx = df.index
+    elif "timestamp" in df.columns:
+        idx = pd.DatetimeIndex(pd.to_datetime(df["timestamp"], utc=True, errors="coerce"))
+    else:
+        raise ValueError("bars_df must have a DatetimeIndex or 'timestamp' column")
+    if idx.tz is None:
+        return idx.tz_localize(ET_TZ)
+    return idx.tz_convert(ET_TZ)
+
+
+def compute_volume_profile(
+    bars_df: pd.DataFrame,
+    *,
+    bucket_size: float = 0.25,
+    value_area_pct: float = 0.70,
+    hvn_std_mult: float = 1.0,
+    lvn_std_mult: float = 0.5,
+    lvn_percentile: float = 25.0,
+    proportional: bool = True,
+    as_of_et: pd.Timestamp | datetime | str | None = None,
+    start_date: date | str | None = None,
+    bar_minutes: int = 5,
+) -> VolumeProfile:
+    """Compute strictly causal fixed-bucket Volume Profile (POC, 70% VAH/VAL, HVNs, LVNs)."""
+    if bucket_size <= 0.0:
+        raise ValueError(f"bucket_size must be positive, got {bucket_size}")
+    if not (0.0 < value_area_pct <= 1.0):
+        raise ValueError(f"value_area_pct must be in (0, 1], got {value_area_pct}")
+    if bars_df.empty:
+        return VolumeProfile(
+            buckets=(),
+            volumes=(),
+            poc=0.0,
+            vah=0.0,
+            val=0.0,
+            hvns=(),
+            lvns=(),
+            total_volume=0.0,
+            mean_volume=0.0,
+            std_volume=0.0,
+        )
+
+    et_idx = _to_et_index(bars_df)
+    mask = pd.Series(True, index=bars_df.index)
+
+    et_times = et_idx.time
+    mask &= (et_times >= time(9, 30, 0)) & (et_times < time(16, 0, 0))
+
+    if start_date is not None:
+        sd = (
+            start_date
+            if isinstance(start_date, date) and not isinstance(start_date, datetime)
+            else date.fromisoformat(str(start_date)[:10])
+        )
+        mask &= et_idx.date >= sd
+
+    if as_of_et is not None:
+        cutoff_et = to_et_timestamp(as_of_et)
+        bar_ends = et_idx + pd.Timedelta(minutes=bar_minutes)
+        mask &= bar_ends <= cutoff_et
+
+    sub = cast(pd.DataFrame, bars_df.loc[mask])
+    if sub.empty:
+        return VolumeProfile(
+            buckets=(),
+            volumes=(),
+            poc=0.0,
+            vah=0.0,
+            val=0.0,
+            hvns=(),
+            lvns=(),
+            total_volume=0.0,
+            mean_volume=0.0,
+            std_volume=0.0,
+        )
+
+    highs = sub["high"].to_numpy(dtype=float)
+    lows = sub["low"].to_numpy(dtype=float)
+    closes = sub["close"].to_numpy(dtype=float)
+    vols = sub["volume"].to_numpy(dtype=float)
+
+    min_price = float(np.min(lows))
+    max_price = float(np.max(highs))
+    start_bucket = math.floor(min_price / bucket_size) * bucket_size
+    end_bucket = math.ceil(max_price / bucket_size) * bucket_size
+    n_buckets = max(1, int(round((end_bucket - start_bucket) / bucket_size)) + 1)
+    bucket_prices = np.array(
+        [round(start_bucket + i * bucket_size, 6) for i in range(n_buckets)],
+        dtype=float,
+    )
+    bucket_vols = np.zeros(n_buckets, dtype=float)
+
+    for hi, lo, cl, v in zip(highs, lows, closes, vols, strict=True):
+        if not math.isfinite(v) or v <= 0.0:
+            continue
+        if proportional and hi > lo:
+            idx_lo = max(0, int(math.floor((lo - start_bucket) / bucket_size)))
+            idx_hi = min(n_buckets - 1, int(math.floor((hi - start_bucket) / bucket_size)))
+            span = idx_hi - idx_lo + 1
+            share = float(v) / float(span)
+            bucket_vols[idx_lo : idx_hi + 1] += share
+        else:
+            tp = (hi + lo + cl) / 3.0
+            idx = min(n_buckets - 1, max(0, int(round((tp - start_bucket) / bucket_size))))
+            bucket_vols[idx] += float(v)
+
+    total_vol = float(np.sum(bucket_vols))
+    if total_vol <= 0.0:
+        mid_b = float(bucket_prices[len(bucket_prices) // 2])
+        return VolumeProfile(
+            buckets=tuple(float(b) for b in bucket_prices),
+            volumes=tuple(float(x) for x in bucket_vols),
+            poc=mid_b,
+            vah=mid_b,
+            val=mid_b,
+            hvns=(),
+            lvns=(),
+            total_volume=0.0,
+            mean_volume=0.0,
+            std_volume=0.0,
+        )
+
+    poc_idx = int(np.argmax(bucket_vols))
+    poc_price = float(bucket_prices[poc_idx])
+
+    # 70% Value Area expansion comparing 2-bucket sums above vs below.
+    va_lo = poc_idx
+    va_hi = poc_idx
+    va_vol = float(bucket_vols[poc_idx])
+    target_vol = value_area_pct * total_vol
+
+    while va_vol < target_vol and (va_lo > 0 or va_hi < n_buckets - 1):
+        up_sum = 0.0
+        up_step = 0
+        if va_hi < n_buckets - 1:
+            up_end = min(n_buckets, va_hi + 3)
+            up_sum = float(np.sum(bucket_vols[va_hi + 1 : up_end]))
+            up_step = up_end - 1 - va_hi
+
+        dn_sum = 0.0
+        dn_step = 0
+        if va_lo > 0:
+            dn_start = max(0, va_lo - 2)
+            dn_sum = float(np.sum(bucket_vols[dn_start:va_lo]))
+            dn_step = va_lo - dn_start
+
+        if up_step == 0 and dn_step == 0:
+            break
+        if up_sum >= dn_sum and up_step > 0:
+            va_hi += up_step
+            va_vol += up_sum
+        elif dn_step > 0:
+            va_lo -= dn_step
+            va_vol += dn_sum
+        else:
+            va_hi += up_step
+            va_vol += up_sum
+
+    vah_price = float(bucket_prices[va_hi])
+    val_price = float(bucket_prices[va_lo])
+
+    mean_vol = float(np.mean(bucket_vols))
+    std_vol = float(np.std(bucket_vols, ddof=0))
+    hvn_thresh = mean_vol + hvn_std_mult * std_vol
+    lvn_thresh = mean_vol - lvn_std_mult * std_vol
+    p25 = float(np.percentile(bucket_vols, lvn_percentile))
+    lvn_cutoff = max(lvn_thresh, p25) if lvn_thresh > 0.0 else p25
+
+    hvns: list[float] = []
+    for i in range(n_buckets):
+        if bucket_vols[i] >= hvn_thresh and bucket_vols[i] > 0.0:
+            left_ok = i == 0 or bucket_vols[i] >= bucket_vols[i - 1]
+            right_ok = i == n_buckets - 1 or bucket_vols[i] >= bucket_vols[i + 1]
+            if left_ok and right_ok:
+                hvns.append(float(bucket_prices[i]))
+    if not hvns:
+        hvns = [poc_price]
+
+    lvns = [
+        float(bucket_prices[i])
+        for i in range(1, n_buckets - 1)
+        if bucket_vols[i] <= lvn_cutoff
+    ]
+
+    return VolumeProfile(
+        buckets=tuple(float(b) for b in bucket_prices),
+        volumes=tuple(float(x) for x in bucket_vols),
+        poc=poc_price,
+        vah=vah_price,
+        val=val_price,
+        hvns=tuple(hvns),
+        lvns=tuple(lvns),
+        total_volume=total_vol,
+        mean_volume=mean_vol,
+        std_volume=std_vol,
+    )
+
+
+def check_inside_hvn(
+    spot: float,
+    hvns: tuple[float, ...],
+    *,
+    tolerance_pct: float = 0.0015,
+) -> tuple[bool, float | None]:
+    """Return ``(True, hvn_center)`` if ``spot`` sits directly inside a major HVN."""
+    for h in hvns:
+        if h > 0.0 and abs(spot - h) / h <= tolerance_pct:
+            return True, h
+    return False, None
+
+
+def evaluate_80_percent_rule(
+    prior_val: float,
+    prior_vah: float,
+    today_rth_open: float,
+    closed_30m_closes: tuple[float, ...] | list[float],
+) -> EightyPercentRuleSignal:
+    """Evaluate AMT 30-minute two-bar 80% Value Area Rule."""
+    if prior_vah <= prior_val or len(closed_30m_closes) < 2:
+        return EightyPercentRuleSignal(
+            active=False,
+            direction=None,
+            target_boundary=None,
+            reason="Insufficient 30m bars or invalid VA bounds",
+        )
+
+    last_two = closed_30m_closes[-2:]
+    both_inside = all(prior_val <= c <= prior_vah for c in last_two)
+    if not both_inside:
+        return EightyPercentRuleSignal(
+            active=False,
+            direction=None,
+            target_boundary=None,
+            reason="Last two closed 30m bars not both inside prior VA",
+        )
+
+    if today_rth_open > prior_vah:
+        return EightyPercentRuleSignal(
+            active=True,
+            direction="PUT",
+            target_boundary=prior_val,
+            reason=(
+                f"80% Rule bearish re-entry: open {today_rth_open:.2f} > "
+                f"VAH {prior_vah:.2f} -> VAL {prior_val:.2f}"
+            ),
+        )
+    if today_rth_open < prior_val:
+        return EightyPercentRuleSignal(
+            active=True,
+            direction="CALL",
+            target_boundary=prior_vah,
+            reason=(
+                f"80% Rule bullish re-entry: open {today_rth_open:.2f} < "
+                f"VAL {prior_val:.2f} -> VAH {prior_vah:.2f}"
+            ),
+        )
+    return EightyPercentRuleSignal(
+        active=False,
+        direction=None,
+        target_boundary=None,
+        reason="RTH open already inside prior Value Area",
+    )
+
+
+def compute_fib_confluence(
+    candidate_levels: tuple[float, ...],
+    anchors: SymbolAnchors,
+    active_structural_levels: tuple[float, ...],
+    *,
+    enabled: bool = False,
+    ratios: tuple[float, ...] = (0.382, 0.50, 0.618, 0.786, 1.00),
+    tolerance_pct: float = 0.0015,
+) -> bool:
+    """Compute optional dimmed Fib confluence flag; NEVER emits standalone entries."""
+    if not enabled:
+        return False
+    a = anchors.macro_high_A.price
+    b = anchors.climax_low_B.price
+    c = anchors.lower_high_C.price
+    swing = a - b
+    if swing <= 0.0:
+        return False
+
+    fib_levels = [c - r * swing for r in ratios]
+    for fib in fib_levels:
+        if fib <= 0.0:
+            continue
+        near_structure = any(
+            lvl > 0.0 and abs(fib - lvl) / lvl <= tolerance_pct
+            for lvl in active_structural_levels
+        )
+        near_candidate = any(
+            lvl > 0.0 and abs(fib - lvl) / lvl <= tolerance_pct
+            for lvl in candidate_levels
+        )
+        if near_structure and (not candidate_levels or near_candidate):
+            return True
+    return False
+
+
+def build_target_ladder(
+    direction: TradeDirection,
+    spot: float,
+    em_1sigma: float,
+    prior_profile: VolumeProfile,
+    composite_profile: VolumeProfile,
+    gex_state: GexRegimeState | None,
+    eighty_pct_signal: EightyPercentRuleSignal | None,
+    macro_levels: tuple[float, ...] = (),
+    *,
+    fib_confluence_flag: bool = False,
+    config: Layer3Config | None = None,
+) -> TargetLadder | None:
+    """Map dynamic T1 / T2 / Runner ladder and reject if T1 fails EM z_score <= 1.0."""
+    cfg = config or Layer3Config()
+    front_run = cfg.vp_front_run_dollars
+
+    combined_hvns = tuple(sorted(set(prior_profile.hvns + composite_profile.hvns)))
+    inside_hvn, _ = check_inside_hvn(
+        spot,
+        combined_hvns,
+        tolerance_pct=cfg.vp_inside_hvn_tolerance_pct,
+    )
+
+    if direction == "PUT":
+        t1_cands: list[float] = [spot - 0.5 * em_1sigma]
+        if 0.0 < prior_profile.poc < spot - front_run:
+            t1_cands.append(prior_profile.poc + front_run)
+        for h in combined_hvns:
+            if 0.0 < h < spot - front_run:
+                t1_cands.append(h + front_run)
+        valid_t1 = [c for c in t1_cands if c < spot]
+        t1 = max(valid_t1) if valid_t1 else (spot - 0.5 * em_1sigma)
+
+        t2_cands: list[float] = [spot - em_1sigma]
+        if gex_state is not None and gex_state.put_wall is not None and gex_state.put_wall < t1:
+            t2_cands.append(gex_state.put_wall)
+        if (
+            eighty_pct_signal is not None
+            and eighty_pct_signal.active
+            and eighty_pct_signal.direction == "PUT"
+            and eighty_pct_signal.target_boundary is not None
+            and eighty_pct_signal.target_boundary < t1
+        ):
+            t2_cands.append(eighty_pct_signal.target_boundary)
+        for m in macro_levels:
+            if 0.0 < m < t1:
+                t2_cands.append(m)
+        t2_below = [c for c in t2_cands if c < t1]
+        t2 = max(t2_below) if t2_below else (spot - em_1sigma)
+        runner = min(t2 - 0.25 * em_1sigma, spot - 1.5 * em_1sigma)
+
+        all_lvns = prior_profile.lvns + composite_profile.lvns
+        traverses_lvn = any(t1 <= lvn <= spot for lvn in all_lvns)
+    else:
+        t1_cands = [spot + 0.5 * em_1sigma]
+        if prior_profile.poc > spot + front_run:
+            t1_cands.append(prior_profile.poc - front_run)
+        for h in combined_hvns:
+            if h > spot + front_run:
+                t1_cands.append(h - front_run)
+        valid_t1 = [c for c in t1_cands if c > spot]
+        t1 = min(valid_t1) if valid_t1 else (spot + 0.5 * em_1sigma)
+
+        t2_cands = [spot + em_1sigma]
+        if gex_state is not None and gex_state.call_wall is not None and gex_state.call_wall > t1:
+            t2_cands.append(gex_state.call_wall)
+        if (
+            eighty_pct_signal is not None
+            and eighty_pct_signal.active
+            and eighty_pct_signal.direction == "CALL"
+            and eighty_pct_signal.target_boundary is not None
+            and eighty_pct_signal.target_boundary > t1
+        ):
+            t2_cands.append(eighty_pct_signal.target_boundary)
+        for m in macro_levels:
+            if m > t1:
+                t2_cands.append(m)
+        t2_above = [c for c in t2_cands if c > t1]
+        t2 = min(t2_above) if t2_above else (spot + em_1sigma)
+        runner = max(t2 + 0.25 * em_1sigma, spot + 1.5 * em_1sigma)
+
+        all_lvns = prior_profile.lvns + composite_profile.lvns
+        traverses_lvn = any(spot <= lvn <= t1 for lvn in all_lvns)
+
+    verdict = evaluate_target_reachability(spot, t1, em_1sigma, is_t1=True)
+    if not verdict.passed:
+        return None
+
+    driver_tag: DriverTag = "INSIDE_HVN" if (inside_hvn and not traverses_lvn) else "AVWAP_LIQ_LVN"
+    return TargetLadder(
+        t1=t1,
+        t2=t2,
+        runner=runner,
+        t1_z_score=verdict.z_score,
+        traverses_lvn=traverses_lvn,
+        inside_hvn=inside_hvn,
+        driver_tag=driver_tag,
+        fib_confluence_flag=fib_confluence_flag,
+    )
+
+
+def resolve_execution_symbol(
+    symbol: str,
+    vehicle: ExecutionVehicle,
+    *,
+    account_equity: float,
+    large_account_spx_threshold: float,
+) -> str:
+    """Map SPY/QQQ to cash-settled XSP/SPX/XND when ``INDEX_CASH_SETTLED`` is selected."""
+    sym = symbol.strip().upper()
+    if vehicle == "ETF":
+        return sym
+    if sym == "SPY":
+        return "SPX" if account_equity >= large_account_spx_threshold else "XSP"
+    if sym == "QQQ":
+        return "XND"
+    return sym
+
+
+def compute_entry_limit_price(
+    bid: float,
+    ask: float,
+    mid: float,
+    *,
+    config: RiskLimitsConfig | None = None,
+) -> float:
+    """Compute Section 6.2 limit price: ``min(ask, round_tick(mid + 0.01))``."""
+    cfg = config or RiskLimitsConfig()
+    tick = cfg.option_tick_size if cfg.option_tick_size > 0.0 else 0.01
+    target = round((mid + cfg.entry_limit_mid_offset) / tick) * tick
+    capped = min(ask, target)
+    return round(max(bid, capped), 4)
+
+
+def select_option_contract(
+    *,
+    symbol: str,
+    direction: TradeDirection,
+    chain: OptionChainSnapshot,
+    config: InstitutionalOptionsConfig,
+    dte_tier: DteTierName | None = None,
+    calendar_gate: CalendarGateState | None = None,
+    vix_value: float | None = None,
+    entry_iv_rank: float | None = None,
+    target_t2: float | None = None,
+) -> SelectedOptionPlan | None:
+    """Select an asymmetric single-leg contract or High-IV debit spread."""
+    l3 = config.layer3
+    risk = config.risk
+    right: OptionRight = "P" if direction == "PUT" else "C"
+    tier_name: DteTierName = dte_tier or l3.default_dte_tier
+
+    min_allowed_exp: date | None = None
+    if (
+        calendar_gate is not None
+        and calendar_gate.opex_pin_gate_active
+        and calendar_gate.min_allowed_expiration is not None
+    ):
+        min_allowed_exp = calendar_gate.min_allowed_expiration
+        if tier_name in ("0_DTE", "1_2_DTE"):
+            tier_name = "3_5_DTE"
+
+    tier_cfg = l3.contract_tiers[tier_name]
+    if direction == "PUT":
+        d_min, d_max = tier_cfg.put_delta_min, tier_cfg.put_delta_max
+        max_hold = tier_cfg.max_hold_minutes_put
+    else:
+        d_min, d_max = tier_cfg.call_delta_min, tier_cfg.call_delta_max
+        max_hold = tier_cfg.max_hold_minutes_call
+
+    # Apply liquidity filter & OpEx pin filter.
+    liquid: list[OptionContract] = []
+    for c in chain.contracts:
+        if c.right != right:
+            continue
+        if min_allowed_exp is not None and c.expiration < min_allowed_exp:
+            continue
+        if c.open_interest < l3.min_option_open_interest:
+            continue
+        if c.mid <= 0.0:
+            continue
+        if c.spread > l3.max_option_spread_dollars:
+            continue
+        if (c.spread / c.mid) > l3.max_option_spread_pct_of_mid:
+            continue
+        liquid.append(c)
+
+    if not liquid:
+        return None
+
+    # Filter by DTE tier bounds; if OpEx roll pushed expiration further out, pick post-OpEx.
+    in_tier_exp = [
+        c for c in liquid if tier_cfg.dte_min <= c.dte_calendar <= tier_cfg.dte_max
+    ]
+    if not in_tier_exp and min_allowed_exp is not None:
+        earliest_post_opex = min(c.expiration for c in liquid)
+        in_tier_exp = [c for c in liquid if c.expiration == earliest_post_opex]
+    elif not in_tier_exp:
+        return None
+
+    exec_sym = resolve_execution_symbol(
+        symbol,
+        config.execution_vehicle,
+        account_equity=config.account_equity,
+        large_account_spx_threshold=l3.large_account_spx_threshold,
+    )
+
+    high_iv = (entry_iv_rank is not None and entry_iv_rank >= l3.high_iv_rank_threshold) or (
+        vix_value is not None and vix_value >= l3.high_vix_spread_threshold
+    )
+    should_use_spread = high_iv and (
+        direction == "CALL" or l3.allow_high_iv_put_debit_spread
+    )
+
+    if should_use_spread:
+        long_rng = (
+            l3.debit_spread_call_long_delta
+            if direction == "CALL"
+            else l3.debit_spread_put_long_delta
+        )
+        short_rng = (
+            l3.debit_spread_call_short_delta
+            if direction == "CALL"
+            else l3.debit_spread_put_short_delta
+        )
+        long_target = 0.5 * (long_rng[0] + long_rng[1])
+        short_target = 0.5 * (short_rng[0] + short_rng[1])
+
+        by_exp: dict[date, list[OptionContract]] = {}
+        for c in in_tier_exp:
+            by_exp.setdefault(c.expiration, []).append(c)
+
+        for exp in sorted(by_exp):
+            exp_pool = by_exp[exp]
+            long_cands = [c for c in exp_pool if long_rng[0] <= abs(c.delta) <= long_rng[1]]
+            if not long_cands:
+                long_cands = exp_pool
+            long_leg_c = min(long_cands, key=lambda c: abs(abs(c.delta) - long_target))
+
+            short_cands = [
+                c
+                for c in exp_pool
+                if (
+                    l3.spread_width_min_dollars
+                    <= abs(c.strike - long_leg_c.strike)
+                    <= l3.spread_width_max_dollars
+                )
+                and (
+                    (direction == "CALL" and c.strike > long_leg_c.strike)
+                    or (direction == "PUT" and c.strike < long_leg_c.strike)
+                )
+                and short_rng[0] <= abs(c.delta) <= short_rng[1]
+            ]
+            if not short_cands:
+                short_cands = [
+                    c
+                    for c in exp_pool
+                    if (
+                        l3.spread_width_min_dollars
+                        <= abs(c.strike - long_leg_c.strike)
+                        <= l3.spread_width_max_dollars
+                    )
+                    and (
+                        (direction == "CALL" and c.strike > long_leg_c.strike)
+                        or (direction == "PUT" and c.strike < long_leg_c.strike)
+                    )
+                ]
+            if not short_cands:
+                continue
+
+            if target_t2 is not None:
+                short_leg_c = min(
+                    short_cands,
+                    key=lambda c: (abs(c.strike - target_t2), abs(abs(c.delta) - short_target)),
+                )
+            else:
+                short_leg_c = min(short_cands, key=lambda c: abs(abs(c.delta) - short_target))
+
+            net_mid = max(0.01, long_leg_c.mid - short_leg_c.mid)
+            net_bid = max(0.01, long_leg_c.bid - short_leg_c.ask)
+            net_ask = max(net_mid, long_leg_c.ask - short_leg_c.bid)
+            limit_px = compute_entry_limit_price(net_bid, net_ask, net_mid, config=risk)
+            spec = OptionPositionSpec(
+                structure="debit_spread",
+                direction="long" if direction == "CALL" else "short",
+                legs=(
+                    OptionLeg(contract=long_leg_c, side="buy", ratio=1),
+                    OptionLeg(contract=short_leg_c, side="sell", ratio=1),
+                ),
+                expiration=exp,
+                long_strike=long_leg_c.strike,
+                short_strike=short_leg_c.strike,
+                entry_iv=long_leg_c.iv,
+                entry_delta=long_leg_c.delta - short_leg_c.delta,
+            )
+            return SelectedOptionPlan(
+                execution_symbol=exec_sym,
+                position_spec=spec,
+                dte_tier=tier_name,
+                dte_calendar=long_leg_c.dte_calendar,
+                intended_max_hold_minutes=max_hold,
+                entry_limit_price=limit_px,
+                max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
+                is_spread_substitution=True,
+                selection_reason=(
+                    f"High-IV {direction} debit spread {long_leg_c.strike}/{short_leg_c.strike}"
+                ),
+            )
+
+    delta_cands = [c for c in in_tier_exp if d_min <= abs(c.delta) <= d_max]
+    if not delta_cands:
+        return None
+
+    target_d = 0.5 * (d_min + d_max)
+    chosen = min(
+        delta_cands,
+        key=lambda c: (c.dte_calendar, abs(abs(c.delta) - target_d), c.spread),
+    )
+    limit_px = compute_entry_limit_price(chosen.bid, chosen.ask, chosen.mid, config=risk)
+    spec = OptionPositionSpec(
+        structure="long_option",
+        direction="long" if direction == "CALL" else "short",
+        legs=(OptionLeg(contract=chosen, side="buy", ratio=1),),
+        expiration=chosen.expiration,
+        long_strike=chosen.strike,
+        short_strike=None,
+        entry_iv=chosen.iv,
+        entry_delta=chosen.delta,
+    )
+    return SelectedOptionPlan(
+        execution_symbol=exec_sym,
+        position_spec=spec,
+        dte_tier=tier_name,
+        dte_calendar=chosen.dte_calendar,
+        intended_max_hold_minutes=max_hold,
+        entry_limit_price=limit_px,
+        max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
+        is_spread_substitution=False,
+        selection_reason=(
+            f"{tier_name} {direction} delta={abs(chosen.delta):.2f} "
+            f"exp={chosen.expiration.isoformat()}"
+        ),
+    )
+
+
+def _parse_time_str(raw: str) -> time:
+    parts = [int(p) for p in raw.strip().split(":")]
+    return time(hour=parts[0], minute=parts[1], second=parts[2] if len(parts) > 2 else 0)
+
+
+def evaluate_time_gate(
+    as_of_et: pd.Timestamp | datetime | str,
+    *,
+    dte_calendar: int = 1,
+    execution_vehicle: ExecutionVehicle = "ETF",
+    is_a_plus_lvn_avwap: bool = False,
+    calendar_gate: CalendarGateState | None = None,
+    config: RiskLimitsConfig | None = None,
+) -> TimeGateDecision:
+    """Evaluate Section 6.1 8-window ET Intraday Time-Gate State Machine."""
+    cfg = config or RiskLimitsConfig()
+    ts_et = to_et_timestamp(as_of_et)
+    t_now = ts_et.time()
+
+    t_obs = _parse_time_str(cfg.observe_only_start_et)
+    t_pw1 = _parse_time_str(cfg.prime_window_1_start_et)
+    t_sel = _parse_time_str(cfg.selective_trend_start_et)
+    t_mid = _parse_time_str(cfg.midday_chop_start_et)
+    t_pre_aft = _parse_time_str(cfg.pre_afternoon_wait_start_et)
+    t_pw2 = _parse_time_str(cfg.prime_window_2_start_et)
+    t_exit = _parse_time_str(cfg.exits_only_start_et)
+    t_flat = _parse_time_str(cfg.hard_0dte_flatten_et)
+
+    if calendar_gate is not None and calendar_gate.post_catalyst_observe_only:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="OBSERVE_ONLY",
+            entries_allowed=False,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="Post-08:30 ET catalyst settlement OBSERVE_ONLY",
+        )
+
+    if t_now >= t_flat:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="HARD_0DTE_FLATTEN",
+            entries_allowed=False,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=(execution_vehicle == "ETF"),
+            reason=">= 15:30 ET HARD_0DTE_FLATTEN",
+        )
+    if t_now >= t_exit:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="EXITS_ONLY",
+            entries_allowed=False,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="15:15-15:29:59 ET EXITS_ONLY",
+        )
+    if t_now >= t_pw2:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="PRIME_WINDOW_2",
+            entries_allowed=True,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="14:00-15:14:59 ET PRIME_WINDOW_2",
+        )
+    if t_now >= t_pre_aft:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="PRE_AFTERNOON_WAIT",
+            entries_allowed=False,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="13:30-13:59:59 ET PRE_AFTERNOON_WAIT",
+        )
+    if t_now >= t_mid:
+        entries_ok = dte_calendar > 2
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="MIDDAY_CHOP_BAN",
+            entries_allowed=entries_ok,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="11:30-13:29:59 ET MIDDAY_CHOP_BAN (0-2 DTE blocked; stops active)",
+        )
+    if t_now >= t_sel:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="SELECTIVE_TREND",
+            entries_allowed=is_a_plus_lvn_avwap,
+            selective_only=True,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="10:45-11:29:59 ET SELECTIVE_TREND (A+ LVN + AVWAP only)",
+        )
+    if t_now >= t_pw1:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="PRIME_WINDOW_1",
+            entries_allowed=True,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="09:45-10:44:59 ET PRIME_WINDOW_1",
+        )
+    if t_now >= t_obs:
+        return TimeGateDecision(
+            as_of_et=ts_et,
+            window="OBSERVE_ONLY",
+            entries_allowed=False,
+            selective_only=False,
+            stops_active=True,
+            force_flatten_0dte_etf=False,
+            reason="09:30-09:44:59 ET OBSERVE_ONLY",
+        )
+    return TimeGateDecision(
+        as_of_et=ts_et,
+        window="OBSERVE_ONLY",
+        entries_allowed=False,
+        selective_only=False,
+        stops_active=True,
+        force_flatten_0dte_etf=False,
+        reason="Pre-09:30 ET market closed",
+    )
+
+
+def check_anti_chase_cancel(
+    *,
+    signal_close: float,
+    bar_1m_high: float,
+    bar_1m_low: float,
+    elapsed_seconds: float,
+    config: RiskLimitsConfig | None = None,
+) -> tuple[bool, str]:
+    """Enforce Section 6.2 Anti-Chase and 90s timeout cancellation rules."""
+    cfg = config or RiskLimitsConfig()
+    if elapsed_seconds > float(cfg.anti_chase_timeout_seconds):
+        return (
+            True,
+            f"ANTI_CHASE_TIMEOUT ({elapsed_seconds:.0f}s > {cfg.anti_chase_timeout_seconds}s)",
+        )
+
+    if signal_close > 0.0:
+        max_move_pct = max(
+            abs(bar_1m_high - signal_close),
+            abs(bar_1m_low - signal_close),
+        ) / signal_close
+        if max_move_pct > cfg.anti_chase_max_1m_move_pct:
+            return (
+                True,
+                f"ANTI_CHASE_MOVE ({max_move_pct * 100.0:.3f}% > "
+                f"{cfg.anti_chase_max_1m_move_pct * 100.0:.2f}%)",
+            )
+    return False, "OK"
+
+
+def compute_asymmetric_position_size(
+    *,
+    account_equity: float,
+    direction: TradeDirection,
+    gex_regime: GexRegimeLabel,
+    entry_limit_price: float,
+    config: InstitutionalOptionsConfig,
+) -> SizingDecision:
+    """Compute asymmetric Put/Call integer contract count with Positive-GEX haircut."""
+    risk = config.risk
+    base_alloc = risk.put_alloc_pct if direction == "PUT" else risk.call_alloc_pct
+    mult = (
+        config.layer1.positive_gex_sizing_mult
+        if gex_regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+        else 1.0
+    )
+    eff_alloc = base_alloc * mult
+    max_debit_usd = float(account_equity) * eff_alloc
+    contract_cost = float(entry_limit_price) * float(risk.contract_multiplier)
+    if contract_cost <= 0.0:
+        return SizingDecision(
+            accepted=False,
+            contracts=0,
+            alloc_pct=eff_alloc,
+            max_debit_usd=max_debit_usd,
+            reason="Invalid non-positive entry_limit_price",
+        )
+
+    contracts = int(math.floor(max_debit_usd / contract_cost))
+    if contracts < 1:
+        return SizingDecision(
+            accepted=False,
+            contracts=0,
+            alloc_pct=eff_alloc,
+            max_debit_usd=max_debit_usd,
+            reason=f"contracts == 0 (max_debit=${max_debit_usd:.2f} < cost=${contract_cost:.2f})",
+        )
+    return SizingDecision(
+        accepted=True,
+        contracts=contracts,
+        alloc_pct=eff_alloc,
+        max_debit_usd=max_debit_usd,
+        reason="SIZING_OK",
+    )
+
+
+@dataclass
+class SessionRiskTracker:
+    """Enforces Section 6.3 Global Lockout, Call Lockout, and Hard No-Add Guard."""
+
+    start_of_day_equity: float
+    config: RiskLimitsConfig = field(default_factory=RiskLimitsConfig)
+    consecutive_full_stops: int = 0
+    call_full_stops_today: int = 0
+    daily_realized_pnl_usd: float = 0.0
+
+    def reset_day(self, new_equity: float) -> None:
+        """Reset intraday counters at session start."""
+        self.start_of_day_equity = float(new_equity)
+        self.consecutive_full_stops = 0
+        self.call_full_stops_today = 0
+        self.daily_realized_pnl_usd = 0.0
+
+    def record_trade_close(
+        self,
+        *,
+        direction: TradeDirection,
+        realized_pnl_usd: float,
+        is_full_stop: bool,
+    ) -> None:
+        """Update realized P&L and consecutive/call stop counters upon full close."""
+        self.daily_realized_pnl_usd += float(realized_pnl_usd)
+        if is_full_stop:
+            self.consecutive_full_stops += 1
+            if direction == "CALL":
+                self.call_full_stops_today += 1
+        elif realized_pnl_usd > 0.0:
+            self.consecutive_full_stops = 0
+
+    def can_open_trade(self, direction: TradeDirection) -> tuple[bool, str]:
+        """Return whether a new entry is permitted under global/call circuit breakers."""
+        if self.consecutive_full_stops >= self.config.global_max_consecutive_stops:
+            return (
+                False,
+                f"GLOBAL_LOCKOUT: consecutive_full_stops={self.consecutive_full_stops}",
+            )
+        dd_limit = -self.config.global_daily_drawdown_pct * self.start_of_day_equity
+        if self.daily_realized_pnl_usd <= dd_limit:
+            return (
+                False,
+                f"GLOBAL_LOCKOUT: daily_realized_pnl="
+                f"${self.daily_realized_pnl_usd:.2f} <= ${dd_limit:.2f}",
+            )
+        if direction == "CALL" and self.call_full_stops_today >= self.config.call_max_stops_per_day:
+            return (
+                False,
+                f"CALL_LOCKOUT: call_full_stops_today={self.call_full_stops_today}",
+            )
+        return True, "OK"
+
+    @staticmethod
+    def can_add_to_position(unrealized_pnl_usd: float) -> tuple[bool, str]:
+        """Hard No-Add Guard: block adding contracts to a losing open position."""
+        if unrealized_pnl_usd < 0.0:
+            return (
+                False,
+                "NO_ADD_GUARD: blocked add to losing position "
+                f"(unrealized=${unrealized_pnl_usd:.2f})",
+            )
+        return True, "OK"
+
+
+def evaluate_three_layer_stops(
+    position: OpenOptionPosition,
+    *,
+    as_of_et: pd.Timestamp | datetime | str,
+    current_mark_mid: float,
+    current_bid: float,
+    spot_5m_close: float | None = None,
+    is_5m_bar_close: bool = False,
+    execution_vehicle: ExecutionVehicle = "ETF",
+    calendar_gate: CalendarGateState | None = None,
+    config: RiskLimitsConfig | None = None,
+) -> StopDecision:
+    """Evaluate Section 6.4 Three-Layer Stop Protocol (first trigger wins)."""
+    cfg = config or RiskLimitsConfig()
+    ts_et = to_et_timestamp(as_of_et)
+    mkt_limit = max(0.01, round(current_bid - cfg.stop_marketable_limit_offset, 4))
+    remaining_dte = (position.expiration - ts_et.date()).days
+
+    # 0DTE ETF hard 15:30 ET flatten.
+    if (
+        remaining_dte <= 0
+        and execution_vehicle == "ETF"
+        and ts_et.time() >= _parse_time_str(cfg.hard_0dte_flatten_et)
+    ):
+        return StopDecision(
+            triggered=True,
+            layer="EOD_0DTE_FLATTEN",
+            exit_limit_price=mkt_limit,
+            is_full_stop=False,
+            reason="0DTE ETF hard flatten >= 15:30 ET",
+        )
+
+    # Pre-catalyst overnight hold block >= 15:45 ET on 0-2 DTE.
+    if (
+        calendar_gate is not None
+        and calendar_gate.prohibit_overnight_0_2_dte
+        and remaining_dte <= cfg.pre_catalyst_max_dte
+    ):
+        return StopDecision(
+            triggered=True,
+            layer="PRE_CATALYST_FLATTEN",
+            exit_limit_price=mkt_limit,
+            is_full_stop=False,
+            reason="Pre-catalyst overnight hold block >= 15:45 ET",
+        )
+
+    effective_mark = current_mark_mid + position.locked_short_credit_per_share
+    unrealized_pct = (
+        (effective_mark - position.entry_fill_price) / position.entry_fill_price
+        if position.entry_fill_price > 0.0
+        else 0.0
+    )
+    position.mfe_pct = max(position.mfe_pct, unrealized_pct)
+    position.mae_pct = min(position.mae_pct, unrealized_pct)
+    is_zero_risk_locked = (
+        position.runner_lock_active
+        and (position.entry_fill_price - position.locked_short_credit_per_share) <= 1e-9
+    )
+
+    # Post-T1 breakeven stop.
+    if (
+        not is_zero_risk_locked
+        and position.breakeven_stop_active
+        and effective_mark <= position.entry_fill_price + 1e-9
+    ):
+        return StopDecision(
+            triggered=True,
+            layer="BREAKEVEN_STOP",
+            exit_limit_price=max(0.01, round(current_bid, 4)),
+            is_full_stop=False,
+            reason="Post-T1 breakeven stop triggered",
+        )
+
+    # Layer 2: Hard Premium Stop (continuous monitoring).
+    hard_pct = (
+        cfg.put_hard_premium_stop_pct
+        if position.direction == "PUT"
+        else cfg.call_hard_premium_stop_pct
+    )
+    if not is_zero_risk_locked and unrealized_pct <= hard_pct + 1e-9:
+        return StopDecision(
+            triggered=True,
+            layer="HARD_PREMIUM_STOP",
+            exit_limit_price=mkt_limit,
+            is_full_stop=True,
+            reason=f"Hard premium stop {unrealized_pct * 100.0:.1f}% <= {hard_pct * 100.0:.1f}%",
+        )
+
+    # Layer 1: Closed-5m Chart Stop (strictly ignores unclosed intrabar wicks).
+    if is_5m_bar_close and spot_5m_close is not None:
+        chart_breached = (
+            spot_5m_close > position.chart_invalidation_level
+            if position.direction == "PUT"
+            else spot_5m_close < position.chart_invalidation_level
+        )
+        if chart_breached:
+            return StopDecision(
+                triggered=True,
+                layer="CHART_STOP",
+                exit_limit_price=mkt_limit,
+                is_full_stop=True,
+                reason=(
+                    f"Closed 5m chart stop breached ({spot_5m_close:.2f} vs "
+                    f"{position.chart_invalidation_level:.2f})"
+                ),
+            )
+
+    # Layer 3: Time Stop (0-1 DTE).
+    if position.dte_at_entry <= cfg.time_stop_max_dte:
+        elapsed_min = (ts_et - position.entry_timestamp_et).total_seconds() / 60.0
+        min_hold = (
+            cfg.put_time_stop_minutes
+            if position.direction == "PUT"
+            else cfg.call_time_stop_minutes
+        )
+        min_mfe = (
+            cfg.put_time_stop_mfe_min_pct
+            if position.direction == "PUT"
+            else cfg.call_time_stop_mfe_min_pct
+        )
+        if elapsed_min >= min_hold and position.mfe_pct < min_mfe:
+            return StopDecision(
+                triggered=True,
+                layer="TIME_STOP",
+                exit_limit_price=max(0.01, round(0.5 * (current_bid + current_mark_mid), 4)),
+                is_full_stop=False,
+                reason=(
+                    f"Time stop ({elapsed_min:.1f}m >= {min_hold:.0f}m, "
+                    f"MFE {position.mfe_pct * 100.0:.1f}% < {min_mfe * 100.0:.1f}%)"
+                ),
+            )
+
+    return StopDecision(
+        triggered=False,
+        layer="NONE",
+        exit_limit_price=0.0,
+        is_full_stop=False,
+        reason="OK",
+    )
+
+
+def evaluate_profit_scaling(
+    position: OpenOptionPosition,
+    *,
+    current_mark_mid: float,
+    spot_price: float,
+    config: RiskLimitsConfig | None = None,
+) -> ScaleAction | None:
+    """Evaluate Section 6.5 Tranche 1 (50% + BE) and Tranche 2 (30-40%) scale-outs."""
+    cfg = config or RiskLimitsConfig()
+    if position.remaining_contracts <= 0 or position.entry_fill_price <= 0.0:
+        return None
+
+    effective_mark = current_mark_mid + position.locked_short_credit_per_share
+    gain_pct = (effective_mark - position.entry_fill_price) / position.entry_fill_price
+    t1_gain = cfg.put_t1_gain_pct if position.direction == "PUT" else cfg.call_t1_gain_pct
+    t2_gain = cfg.put_t2_gain_pct if position.direction == "PUT" else cfg.call_t2_gain_pct
+
+    t1_spot_hit = (
+        spot_price <= position.t1_price
+        if position.direction == "PUT"
+        else spot_price >= position.t1_price
+    )
+    if not position.t1_done and (gain_pct >= t1_gain or t1_spot_hit):
+        if position.initial_contracts == 1:
+            qty = position.remaining_contracts
+        else:
+            raw_qty = int(math.floor(position.initial_contracts * cfg.t1_scale_pct))
+            qty = max(1, min(position.remaining_contracts, raw_qty))
+        return ScaleAction(
+            tranche="T1",
+            contracts_to_close=qty,
+            move_stop_to_breakeven=True,
+            reason=f"T1 scale-out ({qty} cts, gain={gain_pct * 100.0:.1f}%)",
+        )
+
+    t2_spot_hit = (
+        spot_price <= position.t2_price
+        if position.direction == "PUT"
+        else spot_price >= position.t2_price
+    )
+    if position.t1_done and not position.t2_done and position.remaining_contracts >= 2 and (
+        gain_pct >= t2_gain or t2_spot_hit
+    ):
+        desired = max(1, int(round(position.initial_contracts * cfg.t2_scale_pct)))
+        qty = min(position.remaining_contracts - 1, desired)
+        if qty >= 1:
+            return ScaleAction(
+                tranche="T2",
+                contracts_to_close=qty,
+                move_stop_to_breakeven=True,
+                reason=f"T2 scale-out ({qty} cts, gain={gain_pct * 100.0:.1f}%)",
+            )
+    return None
+
+
+def evaluate_free_spread_runner_lock(
+    position: OpenOptionPosition,
+    *,
+    current_long_mark: float,
+    chain: OptionChainSnapshot,
+    config: RiskLimitsConfig | None = None,
+) -> RunnerLockOrder | None:
+    """Convert remaining runner into a zero-risk spread when outer short bid >= entry fill."""
+    cfg = config or RiskLimitsConfig()
+    if (
+        position.runner_lock_active
+        or position.short_strike is not None
+        or position.remaining_contracts < 1
+        or position.entry_fill_price <= 0.0
+    ):
+        return None
+
+    gain_pct = (current_long_mark - position.entry_fill_price) / position.entry_fill_price
+    req_gain = (
+        cfg.runner_lock_put_gain_pct
+        if position.direction == "PUT"
+        else cfg.runner_lock_call_gain_pct
+    )
+    if gain_pct < req_gain:
+        return None
+
+    candidates: list[OptionContract] = []
+    for c in chain.contracts:
+        if c.expiration != position.expiration or c.right != position.right:
+            continue
+        width = (
+            position.long_strike - c.strike
+            if position.right == "P"
+            else c.strike - position.long_strike
+        )
+        if not (cfg.runner_lock_min_width <= width <= cfg.runner_lock_max_width):
+            continue
+        if c.bid >= position.entry_fill_price:
+            candidates.append(c)
+
+    if not candidates:
+        return None
+
+    best_short = max(candidates, key=lambda c: (c.bid, -abs(c.strike - position.long_strike)))
+    net_basis = position.entry_fill_price - best_short.bid
+    return RunnerLockOrder(
+        action="SELL_TO_OPEN",
+        underlying=position.symbol,
+        expiration=position.expiration,
+        right=position.right,
+        long_strike=position.long_strike,
+        short_strike=best_short.strike,
+        contracts=position.remaining_contracts,
+        short_leg_bid=best_short.bid,
+        original_entry_fill_price=position.entry_fill_price,
+        net_locked_cost_basis=net_basis,
+    )

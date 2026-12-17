@@ -1,0 +1,639 @@
+"""Comprehensive Phase 2A tests for options pricing, causal chains, execution, WFA, and UI."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+import backtest_rth_reversal
+import walk_forward_sweep
+from rth_backtest.analytics import PortfolioConfig
+from rth_backtest.bar_store import ET_TZ, RthBarStore
+from rth_backtest.engine import PreparedBacktestUniverse, StrategyConfig, run_ticker_backtest
+from rth_backtest.options import (
+    CausalSyntheticChainAdapter,
+    HistoricalChainFileAdapter,
+    OptionChainSnapshot,
+    OptionContract,
+    OptionRight,
+    OptionsConfig,
+    bs_greeks,
+    bs_price,
+    compute_causal_daily_hv,
+    round_strike,
+    solve_strike_for_delta,
+    strike_increment,
+    to_et_timestamp,
+    trading_days_to_expiry,
+    years_to_expiry,
+)
+from rth_backtest.validation import ValidationSuite, WalkForwardConfig
+from rth_backtest.visualize import generate_tearsheets
+from tests.conftest import (
+    build_session_bars,
+    generate_synthetic_rth_universe,
+    make_warmup_and_test_df,
+)
+
+
+def test_bs_put_call_parity_and_boundary_convergence() -> None:
+    """Black-Scholes satisfies put-call parity, T->0 intrinsic convergence, and sigma=0."""
+    for spot in (85.0, 100.0, 125.0):
+        for strike in (90.0, 100.0, 115.0):
+            for t_exp in (1.0 / 252.0, 10.0 / 252.0, 0.5):
+                for rate, div_y, sigma in ((0.045, 0.0, 0.25), (0.05, 0.02, 0.45)):
+                    c = bs_price(spot, strike, t_exp, rate, sigma, "C", dividend_yield=div_y)
+                    p = bs_price(spot, strike, t_exp, rate, sigma, "P", dividend_yield=div_y)
+                    rhs = spot * math.exp(-div_y * t_exp) - strike * math.exp(-rate * t_exp)
+                    assert c - p == pytest.approx(rhs, abs=1e-10)
+
+    # T -> 0 intrinsic convergence and exact T <= 0 / sigma == 0 guards
+    for spot, strike in ((110.0, 100.0), (100.0, 100.0), (90.0, 100.0)):
+        c_tiny = bs_price(spot, strike, 1e-12, 0.045, 0.30, "C")
+        p_tiny = bs_price(spot, strike, 1e-12, 0.045, 0.30, "P")
+        assert c_tiny == pytest.approx(max(spot - strike, 0.0), abs=1e-4)
+        assert p_tiny == pytest.approx(max(strike - spot, 0.0), abs=1e-4)
+
+        assert bs_price(spot, strike, 0.0, 0.045, 0.30, "C") == max(spot - strike, 0.0)
+        assert bs_price(spot, strike, -0.01, 0.045, 0.30, "P") == max(strike - spot, 0.0)
+
+        g_zero_t = bs_greeks(spot, strike, 0.0, 0.045, 0.30, "C")
+        assert all(
+            math.isfinite(v)
+            for v in (g_zero_t.delta, g_zero_t.gamma, g_zero_t.theta, g_zero_t.vega)
+        )
+        assert g_zero_t.gamma == 0.0 and g_zero_t.theta == 0.0 and g_zero_t.vega == 0.0
+
+    # Zero volatility discounted forward intrinsic & finite Greeks
+    c_zv = bs_price(105.0, 100.0, 0.25, 0.04, 0.0, "C")
+    assert c_zv == pytest.approx(105.0 - 100.0 * math.exp(-0.04 * 0.25), abs=1e-12)
+    g_zv = bs_greeks(105.0, 100.0, 0.25, 0.04, 0.0, "P")
+    assert g_zv.delta == 0.0 and g_zv.gamma == 0.0
+
+
+def test_analytical_greeks_vs_finite_differences_and_strike_helpers() -> None:
+    """Analytical Greeks match central finite differences; strike solver & ET DTE work."""
+    spot, strike, t_exp, rate, div_y, sigma = 152.5, 150.0, 15.0 / 252.0, 0.045, 0.01, 0.32
+    ds = 1e-4
+    dt = 1e-6
+    dsig = 1e-5
+
+    for right in ("C", "P"):
+        g = bs_greeks(spot, strike, t_exp, rate, sigma, right, dividend_yield=div_y)
+
+        p_up = bs_price(spot + ds, strike, t_exp, rate, sigma, right, dividend_yield=div_y)
+        p_dn = bs_price(spot - ds, strike, t_exp, rate, sigma, right, dividend_yield=div_y)
+        p_mid = bs_price(spot, strike, t_exp, rate, sigma, right, dividend_yield=div_y)
+        fd_delta = (p_up - p_dn) / (2.0 * ds)
+        fd_gamma = (p_up - 2.0 * p_mid + p_dn) / (ds * ds)
+
+        p_t_up = bs_price(spot, strike, t_exp + dt, rate, sigma, right, dividend_yield=div_y)
+        p_t_dn = bs_price(spot, strike, t_exp - dt, rate, sigma, right, dividend_yield=div_y)
+        fd_theta = -((p_t_up - p_t_dn) / (2.0 * dt)) / 365.0
+
+        p_v_up = bs_price(spot, strike, t_exp, rate, sigma + dsig, right, dividend_yield=div_y)
+        p_v_dn = bs_price(spot, strike, t_exp, rate, sigma - dsig, right, dividend_yield=div_y)
+        fd_vega = 0.01 * ((p_v_up - p_v_dn) / (2.0 * dsig))
+
+        assert g.delta == pytest.approx(fd_delta, rel=1e-5, abs=1e-6)
+        assert g.gamma == pytest.approx(fd_gamma, rel=1e-4, abs=1e-5)
+        assert g.theta == pytest.approx(fd_theta, rel=1e-4, abs=1e-5)
+        assert g.vega == pytest.approx(fd_vega, rel=1e-5, abs=1e-6)
+
+    # US equity strike increment tiers & rounding
+    assert strike_increment(18.0) == 0.50
+    assert strike_increment(100.0) == 1.00
+    assert strike_increment(350.0) == 2.50
+    assert strike_increment(550.0) == 5.00
+    assert round_strike(18.3, 18.0) == 18.5
+    assert round_strike(351.4, 350.0) == 352.5
+    assert round_strike(553.0, 550.0) == 555.0
+
+    # Inverse-delta strike solver
+    raw_call_k = solve_strike_for_delta(
+        100.0, 10.0 / 252.0, 0.045, 0.30, "C", 0.30, round_to_increment=False
+    )
+    assert bs_greeks(100.0, raw_call_k, 10.0 / 252.0, 0.045, 0.30, "C").delta == pytest.approx(
+        0.30, abs=1e-7
+    )
+    raw_put_k = solve_strike_for_delta(
+        100.0, 10.0 / 252.0, 0.045, 0.30, "P", -0.25, round_to_increment=False
+    )
+    assert bs_greeks(100.0, raw_put_k, 10.0 / 252.0, 0.045, 0.30, "P").delta == pytest.approx(
+        -0.25, abs=1e-7
+    )
+
+    # America/New_York continuous trading-days / years-to-expiry helpers
+    exp_same_day = date(2025, 5, 1)
+    assert trading_days_to_expiry("2025-05-01T09:30:00-04:00", exp_same_day) == pytest.approx(1.0)
+    assert trading_days_to_expiry("2025-05-01T12:45:00-04:00", exp_same_day) == pytest.approx(0.5)
+    assert trading_days_to_expiry("2025-05-01T16:00:00-04:00", exp_same_day) == pytest.approx(0.0)
+    assert years_to_expiry("2025-05-01T16:00:00-04:00", date(2025, 5, 8)) == pytest.approx(
+        5.0 / 252.0
+    )
+
+
+def test_causal_daily_hv_zero_lookahead_and_c2c_fallback() -> None:
+    """Mutating session d and future bars never changes causal_hv on or before session d."""
+    universe = generate_synthetic_rth_universe(n_days=40, symbols=("AAPL",), seed=11)
+    df_orig = universe["AAPL"].copy()
+    hv_orig = compute_causal_daily_hv(df_orig, window=20, min_periods=5)
+
+    assert hv_orig.isna().iloc[0]
+    assert hv_orig.dropna().min() >= 0.05
+    assert hv_orig.dropna().max() <= 3.00
+
+    # Mutate session d = index[20] and all subsequent sessions massively
+    cutoff_date = str(hv_orig.index[20])
+    et_dates = pd.DatetimeIndex(df_orig.index).tz_convert(ET_TZ).strftime("%Y-%m-%d")
+    perturbed = df_orig.copy()
+    mask_mut = et_dates >= cutoff_date
+    perturbed.loc[mask_mut, ["open", "high", "low", "close"]] *= 4.5
+    hv_pert = compute_causal_daily_hv(perturbed, window=20, min_periods=5)
+
+    pd.testing.assert_series_equal(
+        hv_orig.loc[:cutoff_date],
+        hv_pert.loc[:cutoff_date],
+        check_exact=True,
+    )
+    # Next session after cutoff reflects the mutated volatility regime
+    next_date = str(hv_orig.index[21])
+    assert hv_orig.loc[next_date] != pytest.approx(hv_pert.loc[next_date])
+
+    # Close-to-close fallback when intraday bars are completely flat (O == H == L == C each day)
+    bdays = pd.bdate_range("2025-02-03", periods=10, freq="B")
+    flat_frames = []
+    for idx, bday in enumerate(bdays):
+        px = 100.0 + (2.0 if idx % 2 == 0 else -1.5) + idx * 0.4
+        flat_frames.append(
+            build_session_bars(
+                bday.strftime("%Y-%m-%d"),
+                opens=[px, px],
+                highs=[px, px],
+                lows=[px, px],
+                closes=[px, px],
+                volumes=[10_000.0, 10_000.0],
+            )
+        )
+    hv_flat = compute_causal_daily_hv(pd.concat(flat_frames), window=10, min_periods=4)
+    assert float(hv_flat.dropna().iloc[-1]) > 0.05
+
+
+def test_causal_synthetic_and_historical_chain_adapters(tmp_path: Path) -> None:
+    """Verify CausalSyntheticChainAdapter schema and HistoricalChainFileAdapter <= lookup."""
+    synth = CausalSyntheticChainAdapter(iv_rv_multiplier=1.10, risk_free_rate=0.045)
+    ts_entry = to_et_timestamp("2025-05-01T09:40:00-04:00")
+    snap = synth.get_chain("SPY", ts_entry, 500.0, causal_iv=0.20, min_dte=0, max_dte=30)
+    assert snap.underlying == "SPY"
+    assert snap.spot_price == 500.0
+    assert len(snap.contracts) > 0
+    for c in snap.contracts:
+        assert c.iv == pytest.approx(0.22)
+        assert c.ask - c.mid >= 0.03 - 1e-12
+        if c.bid > 0.0:
+            assert c.half_spread >= 0.03 - 1e-12
+        assert c.bid <= c.mid <= c.ask
+        assert 0 <= c.dte_calendar <= 30
+
+    # HistoricalChainFileAdapter strict <= as_of_et causal lookup
+    t1 = to_et_timestamp("2025-05-01T09:35:00-04:00")
+    t2 = to_et_timestamp("2025-05-01T10:00:00-04:00")
+    exp = date(2025, 5, 9)
+    rows = [
+        {
+            "as_of_et": t1.isoformat(),
+            "underlying": "SPY",
+            "spot_price": 500.0,
+            "expiration": exp.isoformat(),
+            "right": "C",
+            "strike": 500.0,
+            "bid": 4.90,
+            "ask": 5.10,
+            "mid": 5.00,
+            "iv": 0.21,
+            "delta": 0.52,
+            "gamma": 0.03,
+            "theta": -0.15,
+            "vega": 0.30,
+            "open_interest": 1200,
+            "volume": 300,
+        },
+        {
+            "as_of_et": t2.isoformat(),
+            "underlying": "SPY",
+            "spot_price": 505.0,
+            "expiration": exp.isoformat(),
+            "right": "C",
+            "strike": 500.0,
+            "bid": 8.40,
+            "ask": 8.60,
+            "mid": 8.50,
+            "iv": 0.22,
+            "delta": 0.70,
+            "gamma": 0.02,
+            "theta": -0.14,
+            "vega": 0.25,
+            "open_interest": 1500,
+            "volume": 450,
+        },
+    ]
+    pd.DataFrame(rows).to_csv(tmp_path / "SPY_chains.csv", index=False)
+    hist = HistoricalChainFileAdapter(tmp_path)
+
+    # Before first quote -> empty
+    before = hist.get_chain("SPY", to_et_timestamp("2025-05-01T09:30:00-04:00"), 499.0)
+    assert before.contracts == ()
+
+    # Between t1 and t2 -> returns t1 ONLY (never peeks ahead to t2!)
+    between = hist.get_chain("SPY", to_et_timestamp("2025-05-01T09:50:00-04:00"), 502.0)
+    assert between.as_of_et == t1
+    assert len(between.contracts) == 1
+    assert between.contracts[0].mid == pytest.approx(5.00)
+
+    # Exact t2 -> returns t2
+    exact = hist.get_chain("SPY", t2, 505.0)
+    assert exact.as_of_et == t2
+    assert exact.contracts[0].mid == pytest.approx(8.50)
+
+
+class _DeterministicChainPort:
+    """In-memory deterministic chain port for exact commission & slippage verification."""
+
+    def __init__(
+        self,
+        quotes_by_hhmm: dict[str, list[tuple[OptionRight, float, float, float, float]]],
+    ) -> None:
+        self.quotes_by_hhmm = quotes_by_hhmm
+
+    def get_chain(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        *,
+        causal_iv: float | None = None,
+        min_dte: int = 0,
+        max_dte: int = 60,
+    ) -> OptionChainSnapshot:
+        del causal_iv, min_dte, max_dte
+        ts = to_et_timestamp(as_of_et)
+        hhmm = ts.strftime("%H:%M")
+        exp = date(2025, 4, 7)  # 5 trading days after 2025-03-31
+        rows = self.quotes_by_hhmm.get(hhmm)
+        if rows is None:
+            last_key = sorted(self.quotes_by_hhmm.keys())[-1]
+            rows = self.quotes_by_hhmm[last_key]
+        contracts = []
+        for right, strike, bid, ask, delta in rows:
+            mid = 0.5 * (bid + ask)
+            contracts.append(
+                OptionContract(
+                    as_of_et=ts,
+                    underlying=underlying,
+                    spot_price=spot_price,
+                    option_symbol=f"{underlying}{strike}{right}",
+                    expiration=exp,
+                    dte_calendar=(exp - ts.date()).days,
+                    dte_trading=trading_days_to_expiry(ts, exp),
+                    right=right,
+                    strike=strike,
+                    bid=bid,
+                    ask=ask,
+                    mid=mid,
+                    iv=0.30,
+                    delta=delta,
+                    gamma=0.04,
+                    theta=-0.10,
+                    vega=0.15,
+                    open_interest=1000,
+                    volume=250,
+                )
+            )
+        return OptionChainSnapshot(
+            as_of_et=ts, underlying=underlying, spot_price=spot_price, contracts=tuple(contracts)
+        )
+
+
+def test_options_structures_sizing_and_exact_friction_math() -> None:
+    """Test long_option, debit_spread, credit_spread, <1 contract rejection, and exact fills."""
+    warmup_df, test_date = make_warmup_and_test_df(warmup_days=20)
+    win_bars = build_session_bars(
+        test_date,
+        opens=[100.0, 99.5, 100.5, 102.5, 104.5, 105.0],
+        highs=[100.2, 100.6, 103.5, 105.5, 106.0, 105.5],
+        lows=[98.8, 99.4, 100.5, 102.0, 104.0, 104.5],
+        closes=[99.5, 100.5, 103.0, 105.0, 105.5, 105.0],
+        volumes=[250_000.0, 250_000.0, 250_000.0, 150_000.0, 150_000.0, 150_000.0],
+    )
+    loss_bars = build_session_bars(
+        test_date,
+        opens=[100.0, 99.5, 100.5, 97.5, 97.0],
+        highs=[100.2, 100.6, 100.6, 98.0, 97.5],
+        lows=[98.8, 99.4, 97.5, 97.0, 96.5],
+        closes=[99.5, 100.5, 98.0, 97.2, 97.0],
+        volumes=[250_000.0, 250_000.0, 250_000.0, 150_000.0, 150_000.0],
+    )
+
+    for inst in ("long_option", "debit_spread", "credit_spread"):
+        cfg = StrategyConfig(
+            vwap_mode="off",
+            min_disp_atr=0.20,
+            max_disp_atr=1.50,
+            min_session_rvol=1.10,
+            min_bar_rvol=1.10,
+            dollar_risk=1_500.0,
+            options=OptionsConfig(
+                instrument=inst,
+                dte_days=5,
+                option_profit_target_pct=0.40 if inst == "credit_spread" else None,
+            ),
+        )
+        win_trades = run_ticker_backtest("OPT", pd.concat([warmup_df, win_bars]), cfg)
+        assert len(win_trades) == 1
+        wt = win_trades[0]
+        assert wt.instrument == inst
+        assert wt.contracts is not None and wt.contracts >= 1
+        assert wt.max_risk is not None and wt.max_risk <= cfg.dollar_risk + 1e-6
+        assert wt.net_pnl > 0.0
+
+        loss_trades = run_ticker_backtest("OPT", pd.concat([warmup_df, loss_bars]), cfg)
+        assert len(loss_trades) == 1
+        lt = loss_trades[0]
+        assert lt.exit_reason == "initial_stop"
+        assert lt.net_pnl < 0.0
+        assert lt.net_pnl >= -(lt.max_risk or 0.0) - lt.commission - 1e-6
+
+        # Too-small dollar_risk rejects when contracts < 1
+        tiny_cfg = replace(cfg, dollar_risk=1.0)
+        assert run_ticker_backtest("OPT", pd.concat([warmup_df, win_bars]), tiny_cfg) == []
+
+        # Buying power cap rejects when max_notional < 1 contract's max risk
+        assert (
+            run_ticker_backtest("OPT", pd.concat([warmup_df, win_bars]), cfg, max_notional=1.0)
+            == []
+        )
+
+    # Multi-contract scaling (contracts >= 2) & option_stop_loss_pct trigger
+    scale_cfg = StrategyConfig(
+        vwap_mode="off",
+        min_disp_atr=0.20,
+        max_disp_atr=1.50,
+        min_session_rvol=1.10,
+        min_bar_rvol=1.10,
+        dollar_risk=2_500.0,
+        options=OptionsConfig(
+            instrument="long_option",
+            dte_days=5,
+            option_profit_target_pct=None,
+            option_stop_loss_pct=0.25,
+        ),
+    )
+    opt_win = run_ticker_backtest("OPT", pd.concat([warmup_df, win_bars]), scale_cfg)[0]
+    assert opt_win.contracts is not None and opt_win.contracts >= 2
+    assert opt_win.scale1_hit is True
+
+    # Mild drop triggers option_stop_loss before underlying initial_stop
+    mild_drop = build_session_bars(
+        test_date,
+        opens=[100.0, 99.5, 100.5, 99.3, 99.3],
+        highs=[100.2, 100.6, 100.6, 99.6, 99.6],
+        lows=[98.8, 99.4, 99.1, 99.0, 99.0],
+        closes=[99.5, 100.5, 99.3, 99.2, 99.2],
+        volumes=[250_000.0, 250_000.0, 250_000.0, 150_000.0, 150_000.0],
+    )
+    opt_sl_trade = run_ticker_backtest("OPT", pd.concat([warmup_df, mild_drop]), scale_cfg)[0]
+    assert opt_sl_trade.exit_reason == "option_stop_loss"
+
+    # Exact arithmetic check: 1-leg long_option & 2-leg debit_spread half-spread, 1.5x stop, $0.65
+    det_port = _DeterministicChainPort(
+        {
+            # Entry at 09:40 ET: 100C bid=2.90 ask=3.10 (mid=3.00, half=0.10)
+            #                  105C bid=0.95 ask=1.05 (mid=1.00, half=0.05)
+            "09:40": [
+                ("C", 100.0, 2.90, 3.10, 0.55),
+                ("C", 105.0, 0.95, 1.05, 0.30),
+            ],
+            # Exit bar end 09:45 ET (stop hit!): 100C mid=2.00 half=0.10; 105C mid=0.50 half=0.05
+            "09:45": [
+                ("C", 100.0, 1.90, 2.10, 0.35),
+                ("C", 105.0, 0.45, 0.55, 0.15),
+            ],
+        }
+    )
+    cfg_1leg = StrategyConfig(
+        vwap_mode="off",
+        min_disp_atr=0.20,
+        max_disp_atr=1.50,
+        min_session_rvol=1.10,
+        min_bar_rvol=1.10,
+        dollar_risk=700.0,  # 2 contracts @ $310/contract = $620 max risk
+        options=OptionsConfig(
+            instrument="long_option",
+            dte_days=5,
+            stop_slippage_mult=1.5,
+            commission_per_contract=0.65,
+            option_profit_target_pct=None,
+        ),
+    )
+    t_1leg = run_ticker_backtest(
+        "DET", pd.concat([warmup_df, loss_bars]), cfg_1leg, chain_port=det_port
+    )[0]
+    assert t_1leg.contracts == 2
+    assert t_1leg.entry_fill_price == pytest.approx(3.10)
+    # Stop exit: bid = mid - 1.5 * half_spread = 2.00 - 1.5 * 0.10 = 1.85
+    # Gross PnL = (1.85 - 3.10) * 2 * 100 = -250.0; Comm = 2 * 2 * 1 * 0.65 = 2.60
+    assert t_1leg.gross_pnl == pytest.approx(-250.0)
+    assert t_1leg.commission == pytest.approx(2.60)
+    assert t_1leg.net_pnl == pytest.approx(-252.60)
+
+    cfg_2leg = replace(
+        cfg_1leg,
+        dollar_risk=500.0,  # entry debit = 3.10 - 0.95 = 2.15 ($215/ct) -> 2 contracts
+        options=replace(cfg_1leg.options, instrument="debit_spread"),
+    )
+    t_2leg = run_ticker_backtest(
+        "DET", pd.concat([warmup_df, loss_bars]), cfg_2leg, chain_port=det_port
+    )[0]
+    assert t_2leg.contracts == 2
+    assert t_2leg.entry_fill_price == pytest.approx(2.15)
+    # Stop exit: sell 100C @ 1.85 (2.00 - 0.15), buy 105C @ 0.575 (0.50 + 0.075) -> 1.275
+    # Gross PnL = (1.275 - 2.15) * 2 * 100 = -175.0; Comm = 2 * 2 * 2 * 0.65 = 5.20
+    assert t_2leg.gross_pnl == pytest.approx(-175.0)
+    assert t_2leg.commission == pytest.approx(5.20)
+    assert t_2leg.net_pnl == pytest.approx(-180.20)
+
+
+def test_options_validation_wfa_cli_and_tearsheets(tmp_path: Path) -> None:
+    """Options WFA, delta x DTE sweep, friction spread scaling, CLIs, and tearsheets work."""
+    universe = generate_synthetic_rth_universe(n_days=140, symbols=("AAPL", "TSLA"), seed=42)
+    prepared = PreparedBacktestUniverse(universe, timeframe="5m")
+    opt_base = StrategyConfig(
+        vwap_mode="off",
+        min_disp_atr=0.20,
+        min_session_rvol=1.25,
+        dollar_risk=1_000.0,
+        options=OptionsConfig(instrument="long_option", dte_days=5, long_delta=0.50),
+    )
+    p_cfg = PortfolioConfig(initial_capital=25_000.0)
+
+    suite = ValidationSuite(prepared, base_cfg=opt_base, p_cfg=p_cfg, sweep_options=True)
+    val_res = suite.run_all(
+        wf_cfg=WalkForwardConfig(train_days=60, test_days=20, step_days=20, min_is_trades=1)
+    )
+
+    assert len(val_res.sensitivity_grid) == 16  # 4 deltas x 4 DTEs
+    assert set(val_res.sensitivity_grid["instrument"]) == {"long_option"}
+    assert list(val_res.friction_stress["multiplier"]) == ["1x", "2x", "3x"]
+    assert not val_res.walk_forward_folds.empty
+    assert "selected_dte_days" in val_res.walk_forward_folds.columns
+    assert val_res.stitched_oos.summary.trades > 0
+
+    # Render PNG + HTML tearsheets with Options & Greeks cards and options sensitivity heatmap
+    artifacts = val_res.to_artifacts()
+    out_viz = tmp_path / "viz"
+    png_path, html_path = generate_tearsheets(out_viz, artifacts)
+    assert png_path.exists() and png_path.stat().st_size > 10_000
+    assert html_path.exists() and "Options &amp; Greeks Summary" in html_path.read_text(
+        encoding="utf-8"
+    )
+    assert "Options Sensitivity Heatmap" in html_path.read_text(encoding="utf-8")
+
+    # Root CLI smoke runs (--instrument & --sweep-options)
+    data_dir = tmp_path / "data"
+    store = RthBarStore(data_dir, timeframe="5m", rth_only=True)
+    for sym, df in universe.items():
+        store.save_symbol(sym, df)
+
+    cli_bt_out = tmp_path / "cli_bt"
+    assert (
+        backtest_rth_reversal.main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--out-dir",
+                str(cli_bt_out),
+                "--vwap-mode",
+                "off",
+                "--instrument",
+                "debit_spread",
+                "--dte-days",
+                "5",
+                "--dollar-risk",
+                "1000",
+            ]
+        )
+        == 0
+    )
+    bt_trades = pd.read_csv(cli_bt_out / "portfolio_trade_log.csv")
+    assert not bt_trades.empty
+    assert set(bt_trades["instrument"]) == {"debit_spread"}
+
+    cli_wfa_out = tmp_path / "cli_wfa"
+    assert (
+        walk_forward_sweep.main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--out-dir",
+                str(cli_wfa_out),
+                "--instrument",
+                "long_option",
+                "--sweep-options",
+                "--dollar-risk",
+                "1000",
+                "--min-is-trades",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert (cli_wfa_out / "sensitivity_grid.csv").exists()
+    assert (cli_wfa_out / "walk_forward_folds.csv").exists()
+
+
+def test_historical_chain_naive_et_no_lookahead_and_bs_finite_validation(tmp_path: Path) -> None:
+    """H-1 & L-1 regressions: tz-naive as_of_et stays ET; non-finite BS inputs raise ValueError."""
+    exp = date(2025, 5, 9)
+    rows = [
+        {
+            "as_of_et": "2025-05-01 09:35:00",
+            "underlying": "SPY",
+            "spot_price": 500.0,
+            "expiration": exp.isoformat(),
+            "right": "C",
+            "strike": 500.0,
+            "bid": 4.90,
+            "ask": 5.10,
+            "mid": 5.00,
+            "iv": 0.21,
+            "delta": 0.52,
+            "gamma": 0.03,
+            "theta": -0.15,
+            "vega": 0.30,
+            "open_interest": 1200,
+            "volume": 300,
+        },
+        {
+            "as_of_et": "2025-05-01 14:00:00",
+            "underlying": "SPY",
+            "spot_price": 510.0,
+            "expiration": exp.isoformat(),
+            "right": "C",
+            "strike": 500.0,
+            "bid": 11.90,
+            "ask": 12.10,
+            "mid": 12.00,
+            "iv": 0.23,
+            "delta": 0.80,
+            "gamma": 0.02,
+            "theta": -0.12,
+            "vega": 0.20,
+            "open_interest": 1500,
+            "volume": 450,
+        },
+    ]
+    pd.DataFrame(rows).to_csv(tmp_path / "SPY_chains.csv", index=False)
+    hist = HistoricalChainFileAdapter(tmp_path)
+
+    # Querying at 10:30 EDT must NEVER see the 14:00 EDT naive row (no 4h UTC shift leak).
+    snap_1030 = hist.get_chain("SPY", to_et_timestamp("2025-05-01T10:30:00-04:00"), 501.0)
+    assert snap_1030.as_of_et == to_et_timestamp("2025-05-01T09:35:00-04:00")
+    assert snap_1030.contracts[0].mid == pytest.approx(5.00)
+
+    # Querying at 14:00 EDT returns the 14:00 EDT row cleanly.
+    snap_1400 = hist.get_chain("SPY", to_et_timestamp("2025-05-01T14:00:00-04:00"), 510.0)
+    assert snap_1400.as_of_et == to_et_timestamp("2025-05-01T14:00:00-04:00")
+    assert snap_1400.contracts[0].mid == pytest.approx(12.00)
+
+    # Mixed tz-aware + tz-naive rows also preserve ET wall time for naive rows.
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    mixed_rows = [
+        {**rows[0], "as_of_et": "2025-05-01T09:35:00-04:00"},
+        rows[1],  # naive 14:00:00
+    ]
+    pd.DataFrame(mixed_rows).to_csv(mixed_dir / "SPY_chains.csv", index=False)
+    hist_mixed = HistoricalChainFileAdapter(mixed_dir)
+    snap_mixed_1030 = hist_mixed.get_chain(
+        "SPY", to_et_timestamp("2025-05-01T10:30:00-04:00"), 501.0
+    )
+    assert snap_mixed_1030.contracts[0].mid == pytest.approx(5.00)
+
+    # L-1: Non-finite time_to_expiry, rate, or dividend_yield raise ValueError.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="time_to_expiry"):
+            bs_price(100.0, 100.0, bad_val, 0.045, 0.25, "C")
+        with pytest.raises(ValueError, match="time_to_expiry"):
+            bs_greeks(100.0, 100.0, bad_val, 0.045, 0.25, "P")
+        with pytest.raises(ValueError, match="time_to_expiry"):
+            solve_strike_for_delta(100.0, bad_val, 0.045, 0.25, "C", 0.50)
+        with pytest.raises(ValueError, match="rate"):
+            bs_price(100.0, 100.0, 0.05, bad_val, 0.25, "C")
+        with pytest.raises(ValueError, match="dividend_yield"):
+            bs_price(100.0, 100.0, 0.05, 0.045, 0.25, "C", dividend_yield=bad_val)
+

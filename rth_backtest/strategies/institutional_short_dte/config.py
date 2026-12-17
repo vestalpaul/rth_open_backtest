@@ -1,0 +1,707 @@
+"""JSON-configurable schema for the 3-Layer Institutional Short-DTE Options Engine."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal, cast
+
+DailyTrendBias = Literal["BEARISH", "BULLISH", "NEUTRAL"]
+ExecutionVehicle = Literal["ETF", "INDEX_CASH_SETTLED"]
+DteTierName = Literal["0_DTE", "1_2_DTE", "3_5_DTE"]
+
+
+@dataclass(frozen=True)
+class AnchorPivot:
+    """Single historical price/date anchor used for AVWAP and optional Fib extensions."""
+
+    date: str
+    price: float
+
+    def __post_init__(self) -> None:
+        if not self.date.strip():
+            raise ValueError("AnchorPivot.date must be non-empty")
+        if self.price <= 0.0:
+            raise ValueError(f"AnchorPivot.price must be positive, got {self.price}")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AnchorPivot:
+        """Build an ``AnchorPivot`` from a dictionary."""
+        return cls(date=str(data["date"]), price=float(data["price"]))
+
+
+@dataclass(frozen=True)
+class SymbolAnchors:
+    """Three canonical structural anchor pivots per ticker (Section 1.3)."""
+
+    macro_high_A: AnchorPivot
+    climax_low_B: AnchorPivot
+    lower_high_C: AnchorPivot
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SymbolAnchors:
+        """Build ``SymbolAnchors`` from a nested mapping."""
+        return cls(
+            macro_high_A=AnchorPivot.from_dict(cast(Mapping[str, Any], data["macro_high_A"])),
+            climax_low_B=AnchorPivot.from_dict(cast(Mapping[str, Any], data["climax_low_B"])),
+            lower_high_C=AnchorPivot.from_dict(cast(Mapping[str, Any], data["lower_high_C"])),
+        )
+
+
+@dataclass(frozen=True)
+class MacroCatalyst:
+    """Scheduled macro event timestamp in ET and overnight hold restriction."""
+
+    timestamp_et: str
+    name: str
+    block_overnight_holds: bool = True
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MacroCatalyst:
+        """Build ``MacroCatalyst`` from a dictionary."""
+        return cls(
+            timestamp_et=str(data["timestamp_et"]),
+            name=str(data["name"]),
+            block_overnight_holds=bool(data.get("block_overnight_holds", True)),
+        )
+
+
+@dataclass(frozen=True)
+class DeltaTierConfig:
+    """Asymmetric Put/Call delta bounds and intended hold limits for one DTE tier."""
+
+    name: DteTierName
+    dte_min: int
+    dte_max: int
+    put_delta_min: float
+    put_delta_max: float
+    call_delta_min: float
+    call_delta_max: float
+    max_hold_minutes_put: int
+    max_hold_minutes_call: int
+
+    def __post_init__(self) -> None:
+        if self.dte_min < 0 or self.dte_max < self.dte_min:
+            raise ValueError(f"Invalid DTE bounds: [{self.dte_min}, {self.dte_max}]")
+        if not (0.0 < self.put_delta_min <= self.put_delta_max < 1.0):
+            raise ValueError("Invalid put delta range")
+        if not (0.0 < self.call_delta_min <= self.call_delta_max < 1.0):
+            raise ValueError("Invalid call delta range")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DeltaTierConfig:
+        """Build ``DeltaTierConfig`` from a dictionary."""
+        return cls(
+            name=cast(DteTierName, str(data["name"])),
+            dte_min=int(data["dte_min"]),
+            dte_max=int(data["dte_max"]),
+            put_delta_min=float(data["put_delta_min"]),
+            put_delta_max=float(data["put_delta_max"]),
+            call_delta_min=float(data["call_delta_min"]),
+            call_delta_max=float(data["call_delta_max"]),
+            max_hold_minutes_put=int(data["max_hold_minutes_put"]),
+            max_hold_minutes_call=int(data["max_hold_minutes_call"]),
+        )
+
+
+def default_contract_tiers() -> dict[str, DeltaTierConfig]:
+    """Return the canonical Section 5.1 asymmetric contract delta tier lookup table."""
+    return {
+        "0_DTE": DeltaTierConfig(
+            name="0_DTE",
+            dte_min=0,
+            dte_max=0,
+            put_delta_min=0.40,
+            put_delta_max=0.55,
+            call_delta_min=0.50,
+            call_delta_max=0.65,
+            max_hold_minutes_put=60,
+            max_hold_minutes_call=45,
+        ),
+        "1_2_DTE": DeltaTierConfig(
+            name="1_2_DTE",
+            dte_min=1,
+            dte_max=2,
+            put_delta_min=0.45,
+            put_delta_max=0.60,
+            call_delta_min=0.55,
+            call_delta_max=0.65,
+            max_hold_minutes_put=360,
+            max_hold_minutes_call=240,
+        ),
+        "3_5_DTE": DeltaTierConfig(
+            name="3_5_DTE",
+            dte_min=3,
+            dte_max=5,
+            put_delta_min=0.50,
+            put_delta_max=0.65,
+            call_delta_min=0.60,
+            call_delta_max=0.70,
+            max_hold_minutes_put=1170,
+            max_hold_minutes_call=780,
+        ),
+    }
+
+
+def default_anchor_pivots() -> dict[str, SymbolAnchors]:
+    """Return Section 1.3 default structural anchors for SPY and QQQ."""
+    return {
+        "SPY": SymbolAnchors(
+            macro_high_A=AnchorPivot(date="2026-10-06", price=781.62),
+            climax_low_B=AnchorPivot(date="2026-11-20", price=686.75),
+            lower_high_C=AnchorPivot(date="2026-12-02", price=741.32),
+        ),
+        "QQQ": SymbolAnchors(
+            macro_high_A=AnchorPivot(date="2026-10-06", price=762.86),
+            climax_low_B=AnchorPivot(date="2026-11-20", price=606.23),
+            lower_high_C=AnchorPivot(date="2026-12-03", price=675.47),
+        ),
+    }
+
+
+def default_macro_catalysts() -> tuple[MacroCatalyst, ...]:
+    """Return Section 1.3 default scheduled ET macro catalysts."""
+    return (
+        MacroCatalyst(
+            timestamp_et="2026-12-16T08:30:00-05:00",
+            name="Advance Retail Sales",
+            block_overnight_holds=True,
+        ),
+        MacroCatalyst(
+            timestamp_et="2026-12-17T08:30:00-05:00",
+            name="Jobless Claims / Housing Starts / Philly Fed",
+            block_overnight_holds=True,
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class Layer1Config:
+    """Layer 1 parameters: GEX, Expected Move Cones, and Calendar/OpEx Gates."""
+
+    gex_dte_min: int = 0
+    gex_dte_max: int = 7
+    gex_intraday_dte_max: int = 2
+    dealer_sign_convention: float = 1.0
+    gamma_flip_span_pct: float = 0.05
+    gamma_flip_grid_step: float = 0.50
+    risk_free_rate: float = 0.045
+    dividend_yield: float = 0.0
+    positive_gex_sizing_mult: float = 0.65
+    vix_negative_gex_threshold: float = 20.0
+    vix_positive_gex_threshold: float = 16.0
+    straddle_em_factor: float = 0.85
+    em_horizons_days: tuple[float, ...] = (0.5, 1.0, 2.0, 3.0, 5.0)
+    em_sigma_multipliers: tuple[float, ...] = (0.5, 1.0, 1.5)
+    z_high_prob_max: float = 0.50
+    z_standard_max: float = 1.00
+    z_stretch_max: float = 1.50
+    pre_catalyst_cutoff_et: str = "15:45:00"
+    pre_catalyst_max_dte: int = 2
+    post_catalyst_observe_end_et: str = "09:44:59"
+    opex_thursday_cutoff_et: str = "12:00:00"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
+        """Build ``Layer1Config`` from a partial mapping."""
+        base = cls()
+        return cls(
+            gex_dte_min=int(data.get("gex_dte_min", base.gex_dte_min)),
+            gex_dte_max=int(data.get("gex_dte_max", base.gex_dte_max)),
+            gex_intraday_dte_max=int(data.get("gex_intraday_dte_max", base.gex_intraday_dte_max)),
+            dealer_sign_convention=float(
+                data.get("dealer_sign_convention", base.dealer_sign_convention)
+            ),
+            gamma_flip_span_pct=float(data.get("gamma_flip_span_pct", base.gamma_flip_span_pct)),
+            gamma_flip_grid_step=float(data.get("gamma_flip_grid_step", base.gamma_flip_grid_step)),
+            risk_free_rate=float(data.get("risk_free_rate", base.risk_free_rate)),
+            dividend_yield=float(data.get("dividend_yield", base.dividend_yield)),
+            positive_gex_sizing_mult=float(
+                data.get("positive_gex_sizing_mult", base.positive_gex_sizing_mult)
+            ),
+            vix_negative_gex_threshold=float(
+                data.get("vix_negative_gex_threshold", base.vix_negative_gex_threshold)
+            ),
+            vix_positive_gex_threshold=float(
+                data.get("vix_positive_gex_threshold", base.vix_positive_gex_threshold)
+            ),
+            straddle_em_factor=float(data.get("straddle_em_factor", base.straddle_em_factor)),
+            em_horizons_days=tuple(
+                float(x) for x in data.get("em_horizons_days", base.em_horizons_days)
+            ),
+            em_sigma_multipliers=tuple(
+                float(x) for x in data.get("em_sigma_multipliers", base.em_sigma_multipliers)
+            ),
+            z_high_prob_max=float(data.get("z_high_prob_max", base.z_high_prob_max)),
+            z_standard_max=float(data.get("z_standard_max", base.z_standard_max)),
+            z_stretch_max=float(data.get("z_stretch_max", base.z_stretch_max)),
+            pre_catalyst_cutoff_et=str(
+                data.get("pre_catalyst_cutoff_et", base.pre_catalyst_cutoff_et)
+            ),
+            pre_catalyst_max_dte=int(
+                data.get("pre_catalyst_max_dte", base.pre_catalyst_max_dte)
+            ),
+            post_catalyst_observe_end_et=str(
+                data.get("post_catalyst_observe_end_et", base.post_catalyst_observe_end_et)
+            ),
+            opex_thursday_cutoff_et=str(
+                data.get("opex_thursday_cutoff_et", base.opex_thursday_cutoff_et)
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class Layer2Config:
+    """Layer 2 parameters: AVWAP, Liquidity Levels, Internals, and 4 Setups."""
+
+    rvol_lookback_sessions: int = 20
+    rvol_min_periods: int = 5
+    rvol_breakout_min: float = 1.25
+    rvol_reclaim_min: float = 1.20
+    call_tick_min: float = 400.0
+    call_tick_window_bars: int = 3
+    gap_min_pct: float = 0.0025
+    resistance_tolerance_pct: float = 0.0015
+    retest_tolerance_pct: float = 0.0015
+    retest_max_bars: int = 6
+    sweep_reclaim_max_bars: int = 6
+    vwap_pullback_tolerance_pct: float = 0.0010
+    chart_stop_buffer_pct: float = 0.0005
+    macro_pivot_stop_buffer_dollars: float = 1.00
+    vix_rising_lookback_bars: int = 2
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Layer2Config:
+        """Build ``Layer2Config`` from a partial mapping."""
+        base = cls()
+        return cls(
+            rvol_lookback_sessions=int(
+                data.get("rvol_lookback_sessions", base.rvol_lookback_sessions)
+            ),
+            rvol_min_periods=int(data.get("rvol_min_periods", base.rvol_min_periods)),
+            rvol_breakout_min=float(data.get("rvol_breakout_min", base.rvol_breakout_min)),
+            rvol_reclaim_min=float(data.get("rvol_reclaim_min", base.rvol_reclaim_min)),
+            call_tick_min=float(data.get("call_tick_min", base.call_tick_min)),
+            call_tick_window_bars=int(
+                data.get("call_tick_window_bars", base.call_tick_window_bars)
+            ),
+            gap_min_pct=float(data.get("gap_min_pct", base.gap_min_pct)),
+            resistance_tolerance_pct=float(
+                data.get("resistance_tolerance_pct", base.resistance_tolerance_pct)
+            ),
+            retest_tolerance_pct=float(
+                data.get("retest_tolerance_pct", base.retest_tolerance_pct)
+            ),
+            retest_max_bars=int(data.get("retest_max_bars", base.retest_max_bars)),
+            sweep_reclaim_max_bars=int(
+                data.get("sweep_reclaim_max_bars", base.sweep_reclaim_max_bars)
+            ),
+            vwap_pullback_tolerance_pct=float(
+                data.get("vwap_pullback_tolerance_pct", base.vwap_pullback_tolerance_pct)
+            ),
+            chart_stop_buffer_pct=float(
+                data.get("chart_stop_buffer_pct", base.chart_stop_buffer_pct)
+            ),
+            macro_pivot_stop_buffer_dollars=float(
+                data.get(
+                    "macro_pivot_stop_buffer_dollars",
+                    base.macro_pivot_stop_buffer_dollars,
+                )
+            ),
+            vix_rising_lookback_bars=int(
+                data.get("vix_rising_lookback_bars", base.vix_rising_lookback_bars)
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class Layer3Config:
+    """Layer 3 parameters: Volume Profile, Optional Fib Flag, Liquidity & Contract Selection."""
+
+    vp_bucket_size: float = 0.25
+    vp_value_area_pct: float = 0.70
+    vp_hvn_std_mult: float = 1.0
+    vp_lvn_std_mult: float = 0.5
+    vp_lvn_percentile: float = 25.0
+    vp_inside_hvn_tolerance_pct: float = 0.0015
+    vp_front_run_dollars: float = 0.35
+    vp_use_proportional_distribution: bool = True
+    fib_ratios: tuple[float, ...] = (0.382, 0.50, 0.618, 0.786, 1.00)
+    fib_confluence_tolerance_pct: float = 0.0015
+    max_option_spread_dollars: float = 0.05
+    max_option_spread_pct_of_mid: float = 0.02
+    min_option_open_interest: int = 500
+    high_iv_rank_threshold: float = 60.0
+    high_vix_spread_threshold: float = 25.0
+    spread_width_min_dollars: float = 5.0
+    spread_width_max_dollars: float = 10.0
+    debit_spread_call_long_delta: tuple[float, float] = (0.60, 0.65)
+    debit_spread_call_short_delta: tuple[float, float] = (0.25, 0.35)
+    debit_spread_put_long_delta: tuple[float, float] = (0.55, 0.65)
+    debit_spread_put_short_delta: tuple[float, float] = (0.25, 0.35)
+    allow_high_iv_put_debit_spread: bool = False
+    large_account_spx_threshold: float = 250_000.0
+    contract_tiers: dict[str, DeltaTierConfig] = field(default_factory=default_contract_tiers)
+    default_dte_tier: DteTierName = "1_2_DTE"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Layer3Config:
+        """Build ``Layer3Config`` from a partial mapping."""
+        base = cls()
+        raw_tiers = data.get("contract_tiers")
+        tiers = (
+            {
+                str(k): DeltaTierConfig.from_dict(cast(Mapping[str, Any], v))
+                for k, v in raw_tiers.items()
+            }
+            if isinstance(raw_tiers, Mapping)
+            else default_contract_tiers()
+        )
+        return cls(
+            vp_bucket_size=float(data.get("vp_bucket_size", base.vp_bucket_size)),
+            vp_value_area_pct=float(data.get("vp_value_area_pct", base.vp_value_area_pct)),
+            vp_hvn_std_mult=float(data.get("vp_hvn_std_mult", base.vp_hvn_std_mult)),
+            vp_lvn_std_mult=float(data.get("vp_lvn_std_mult", base.vp_lvn_std_mult)),
+            vp_lvn_percentile=float(data.get("vp_lvn_percentile", base.vp_lvn_percentile)),
+            vp_inside_hvn_tolerance_pct=float(
+                data.get("vp_inside_hvn_tolerance_pct", base.vp_inside_hvn_tolerance_pct)
+            ),
+            vp_front_run_dollars=float(data.get("vp_front_run_dollars", base.vp_front_run_dollars)),
+            vp_use_proportional_distribution=bool(
+                data.get("vp_use_proportional_distribution", base.vp_use_proportional_distribution)
+            ),
+            fib_ratios=tuple(float(x) for x in data.get("fib_ratios", base.fib_ratios)),
+            fib_confluence_tolerance_pct=float(
+                data.get("fib_confluence_tolerance_pct", base.fib_confluence_tolerance_pct)
+            ),
+            max_option_spread_dollars=float(
+                data.get("max_option_spread_dollars", base.max_option_spread_dollars)
+            ),
+            max_option_spread_pct_of_mid=float(
+                data.get("max_option_spread_pct_of_mid", base.max_option_spread_pct_of_mid)
+            ),
+            min_option_open_interest=int(
+                data.get("min_option_open_interest", base.min_option_open_interest)
+            ),
+            high_iv_rank_threshold=float(
+                data.get("high_iv_rank_threshold", base.high_iv_rank_threshold)
+            ),
+            high_vix_spread_threshold=float(
+                data.get("high_vix_spread_threshold", base.high_vix_spread_threshold)
+            ),
+            spread_width_min_dollars=float(
+                data.get("spread_width_min_dollars", base.spread_width_min_dollars)
+            ),
+            spread_width_max_dollars=float(
+                data.get("spread_width_max_dollars", base.spread_width_max_dollars)
+            ),
+            debit_spread_call_long_delta=cast(
+                tuple[float, float],
+                tuple(
+                    float(x)
+                    for x in data.get(
+                        "debit_spread_call_long_delta",
+                        base.debit_spread_call_long_delta,
+                    )
+                ),
+            ),
+            debit_spread_call_short_delta=cast(
+                tuple[float, float],
+                tuple(
+                    float(x)
+                    for x in data.get(
+                        "debit_spread_call_short_delta",
+                        base.debit_spread_call_short_delta,
+                    )
+                ),
+            ),
+            debit_spread_put_long_delta=cast(
+                tuple[float, float],
+                tuple(
+                    float(x)
+                    for x in data.get(
+                        "debit_spread_put_long_delta",
+                        base.debit_spread_put_long_delta,
+                    )
+                ),
+            ),
+            debit_spread_put_short_delta=cast(
+                tuple[float, float],
+                tuple(
+                    float(x)
+                    for x in data.get(
+                        "debit_spread_put_short_delta",
+                        base.debit_spread_put_short_delta,
+                    )
+                ),
+            ),
+            allow_high_iv_put_debit_spread=bool(
+                data.get("allow_high_iv_put_debit_spread", base.allow_high_iv_put_debit_spread)
+            ),
+            large_account_spx_threshold=float(
+                data.get("large_account_spx_threshold", base.large_account_spx_threshold)
+            ),
+            contract_tiers=tiers,
+            default_dte_tier=cast(
+                DteTierName, str(data.get("default_dte_tier", base.default_dte_tier))
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class RiskLimitsConfig:
+    """Section 6 parameters: Time Gates, Order Entry, Sizing, Circuit Breakers, Stops, Scaling."""
+
+    put_alloc_pct: float = 0.015
+    put_alloc_min_pct: float = 0.010
+    put_alloc_max_pct: float = 0.020
+    call_alloc_pct: float = 0.0075
+    call_alloc_min_pct: float = 0.005
+    call_alloc_max_pct: float = 0.0125
+    entry_limit_mid_offset: float = 0.01
+    entry_limit_max_inside_ask: float = 0.02
+    option_tick_size: float = 0.01
+    anti_chase_max_1m_move_pct: float = 0.0015
+    anti_chase_timeout_seconds: int = 90
+    global_max_consecutive_stops: int = 2
+    global_daily_drawdown_pct: float = 0.015
+    call_max_stops_per_day: int = 2
+    put_hard_premium_stop_pct: float = -0.25
+    put_hard_premium_ceiling_pct: float = -0.30
+    call_hard_premium_stop_pct: float = -0.20
+    call_hard_premium_ceiling_pct: float = -0.25
+    put_time_stop_minutes: float = 35.0
+    put_time_stop_mfe_min_pct: float = 0.12
+    call_time_stop_minutes: float = 25.0
+    call_time_stop_mfe_min_pct: float = 0.10
+    time_stop_max_dte: int = 1
+    pre_catalyst_max_dte: int = 2
+    stop_marketable_limit_offset: float = 0.02
+    t1_scale_pct: float = 0.50
+    t2_scale_pct: float = 0.35
+    put_t1_gain_pct: float = 0.25
+    put_t2_gain_pct: float = 0.60
+    call_t1_gain_pct: float = 0.20
+    call_t2_gain_pct: float = 0.45
+    runner_lock_put_gain_pct: float = 0.60
+    runner_lock_call_gain_pct: float = 0.45
+    runner_lock_min_width: float = 3.0
+    runner_lock_max_width: float = 5.0
+    commission_per_contract: float = 0.65
+    contract_multiplier: int = 100
+    observe_only_start_et: str = "09:30:00"
+    prime_window_1_start_et: str = "09:45:00"
+    selective_trend_start_et: str = "10:45:00"
+    midday_chop_start_et: str = "11:30:00"
+    pre_afternoon_wait_start_et: str = "13:30:00"
+    prime_window_2_start_et: str = "14:00:00"
+    exits_only_start_et: str = "15:15:00"
+    hard_0dte_flatten_et: str = "15:30:00"
+
+    def __post_init__(self) -> None:
+        if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
+            raise ValueError(
+                f"put_alloc_pct={self.put_alloc_pct} outside "
+                f"[{self.put_alloc_min_pct}, {self.put_alloc_max_pct}]"
+            )
+        if not (self.call_alloc_min_pct <= self.call_alloc_pct <= self.call_alloc_max_pct):
+            raise ValueError(
+                f"call_alloc_pct={self.call_alloc_pct} outside "
+                f"[{self.call_alloc_min_pct}, {self.call_alloc_max_pct}]"
+            )
+        if self.contract_multiplier <= 0:
+            raise ValueError("contract_multiplier must be positive")
+        if self.commission_per_contract < 0.0:
+            raise ValueError("commission_per_contract must be non-negative")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
+        """Build ``RiskLimitsConfig`` from a partial mapping."""
+        base = cls()
+        kwargs: dict[str, Any] = {}
+        for k, default_val in asdict(base).items():
+            if k not in data:
+                kwargs[k] = default_val
+            elif isinstance(default_val, int):
+                kwargs[k] = int(data[k])
+            elif isinstance(default_val, float):
+                kwargs[k] = float(data[k])
+            else:
+                kwargs[k] = str(data[k])
+        return cls(**kwargs)
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    """Section 7 A/B telemetry & Vega/Theta audit thresholds."""
+
+    vega_theta_efficiency_alert_threshold: float = 0.80
+    vega_theta_rolling_window: int = 10
+    min_ab_sample_trades: int = 25
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TelemetryConfig:
+        """Build ``TelemetryConfig`` from a partial mapping."""
+        base = cls()
+        return cls(
+            vega_theta_efficiency_alert_threshold=float(
+                data.get(
+                    "vega_theta_efficiency_alert_threshold",
+                    base.vega_theta_efficiency_alert_threshold,
+                )
+            ),
+            vega_theta_rolling_window=int(
+                data.get("vega_theta_rolling_window", base.vega_theta_rolling_window)
+            ),
+            min_ab_sample_trades=int(data.get("min_ab_sample_trades", base.min_ab_sample_trades)),
+        )
+
+
+@dataclass(frozen=True)
+class InstitutionalOptionsConfig:
+    """Root JSON-serializable configuration for the 3-Layer Institutional Short-DTE Engine."""
+
+    account_equity: float = 50_000.0
+    daily_trend_bias: DailyTrendBias = "BEARISH"
+    execution_vehicle: ExecutionVehicle = "ETF"
+    primary_symbols: tuple[str, ...] = ("SPY", "QQQ")
+    anchor_pivots: dict[str, SymbolAnchors] = field(default_factory=default_anchor_pivots)
+    macro_catalysts_et: tuple[MacroCatalyst, ...] = field(default_factory=default_macro_catalysts)
+    opex_dates: tuple[str, ...] = ("2026-12-18",)
+    optional_fib_tiebreaker_enabled: bool = False
+    shadow_mode_log_inside_hvn: bool = False
+    layer1: Layer1Config = field(default_factory=Layer1Config)
+    layer2: Layer2Config = field(default_factory=Layer2Config)
+    layer3: Layer3Config = field(default_factory=Layer3Config)
+    risk: RiskLimitsConfig = field(default_factory=RiskLimitsConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
+
+    def __post_init__(self) -> None:
+        if self.account_equity <= 0.0:
+            raise ValueError(f"account_equity must be positive, got {self.account_equity}")
+        if self.daily_trend_bias not in ("BEARISH", "BULLISH", "NEUTRAL"):
+            raise ValueError(f"Invalid daily_trend_bias: {self.daily_trend_bias}")
+        if self.execution_vehicle not in ("ETF", "INDEX_CASH_SETTLED"):
+            raise ValueError(f"Invalid execution_vehicle: {self.execution_vehicle}")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize full configuration to a plain JSON-safe dictionary."""
+        return {
+            "account_equity": self.account_equity,
+            "daily_trend_bias": self.daily_trend_bias,
+            "execution_vehicle": self.execution_vehicle,
+            "primary_symbols": list(self.primary_symbols),
+            "anchor_pivots": {sym: asdict(anc) for sym, anc in self.anchor_pivots.items()},
+            "macro_catalysts_et": [asdict(cat) for cat in self.macro_catalysts_et],
+            "opex_dates": list(self.opex_dates),
+            "optional_fib_tiebreaker_enabled": self.optional_fib_tiebreaker_enabled,
+            "shadow_mode_log_inside_hvn": self.shadow_mode_log_inside_hvn,
+            "layer1": asdict(self.layer1),
+            "layer2": asdict(self.layer2),
+            "layer3": {
+                **{k: v for k, v in asdict(self.layer3).items() if k != "contract_tiers"},
+                "contract_tiers": {k: asdict(v) for k, v in self.layer3.contract_tiers.items()},
+            },
+            "risk": asdict(self.risk),
+            "telemetry": asdict(self.telemetry),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> InstitutionalOptionsConfig:
+        """Construct ``InstitutionalOptionsConfig`` from a mapping with defaults."""
+        base = cls()
+        raw_anchors = data.get("anchor_pivots")
+        anchors = (
+            {
+                str(sym).upper(): SymbolAnchors.from_dict(cast(Mapping[str, Any], val))
+                for sym, val in raw_anchors.items()
+            }
+            if isinstance(raw_anchors, Mapping)
+            else default_anchor_pivots()
+        )
+        raw_cats = data.get("macro_catalysts_et")
+        catalysts = (
+            tuple(MacroCatalyst.from_dict(cast(Mapping[str, Any], c)) for c in raw_cats)
+            if isinstance(raw_cats, list)
+            else default_macro_catalysts()
+        )
+        raw_opex = data.get("opex_dates")
+        opex = (
+            tuple(str(d) for d in raw_opex)
+            if isinstance(raw_opex, list)
+            else base.opex_dates
+        )
+        raw_syms = data.get("primary_symbols")
+        symbols = (
+            tuple(str(s).strip().upper() for s in raw_syms if str(s).strip())
+            if isinstance(raw_syms, list)
+            else base.primary_symbols
+        )
+        return cls(
+            account_equity=float(data.get("account_equity", base.account_equity)),
+            daily_trend_bias=cast(
+                DailyTrendBias, str(data.get("daily_trend_bias", base.daily_trend_bias))
+            ),
+            execution_vehicle=cast(
+                ExecutionVehicle,
+                str(data.get("execution_vehicle", base.execution_vehicle)),
+            ),
+            primary_symbols=symbols,
+            anchor_pivots=anchors,
+            macro_catalysts_et=catalysts,
+            opex_dates=opex,
+            optional_fib_tiebreaker_enabled=bool(
+                data.get("optional_fib_tiebreaker_enabled", base.optional_fib_tiebreaker_enabled)
+            ),
+            shadow_mode_log_inside_hvn=bool(
+                data.get("shadow_mode_log_inside_hvn", base.shadow_mode_log_inside_hvn)
+            ),
+            layer1=(
+                Layer1Config.from_dict(cast(Mapping[str, Any], data["layer1"]))
+                if isinstance(data.get("layer1"), Mapping)
+                else base.layer1
+            ),
+            layer2=(
+                Layer2Config.from_dict(cast(Mapping[str, Any], data["layer2"]))
+                if isinstance(data.get("layer2"), Mapping)
+                else base.layer2
+            ),
+            layer3=(
+                Layer3Config.from_dict(cast(Mapping[str, Any], data["layer3"]))
+                if isinstance(data.get("layer3"), Mapping)
+                else base.layer3
+            ),
+            risk=(
+                RiskLimitsConfig.from_dict(cast(Mapping[str, Any], data["risk"]))
+                if isinstance(data.get("risk"), Mapping)
+                else base.risk
+            ),
+            telemetry=(
+                TelemetryConfig.from_dict(cast(Mapping[str, Any], data["telemetry"]))
+                if isinstance(data.get("telemetry"), Mapping)
+                else base.telemetry
+            ),
+        )
+
+    def to_json(self) -> str:
+        """Serialize configuration to formatted JSON."""
+        return json.dumps(self.to_dict(), indent=2)
+
+    @classmethod
+    def from_json(cls, payload: str) -> InstitutionalOptionsConfig:
+        """Deserialize configuration from JSON text."""
+        return cls.from_dict(cast(Mapping[str, Any], json.loads(payload)))
+
+    def to_json_file(self, path: Path | str) -> Path:
+        """Write configuration to a JSON file."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(self.to_json(), encoding="utf-8")
+        return target
+
+    @classmethod
+    def from_json_file(cls, path: Path | str) -> InstitutionalOptionsConfig:
+        """Load configuration from a JSON file."""
+        return cls.from_json(Path(path).read_text(encoding="utf-8"))

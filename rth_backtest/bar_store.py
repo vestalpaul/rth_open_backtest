@@ -1,0 +1,373 @@
+"""Canonical OHLCV bar normalization, integrity validation, causal resampling, and CSV store."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime, tzinfo
+from pathlib import Path
+from typing import Literal, cast
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+ET_TZ = ZoneInfo("America/New_York")
+
+Timeframe = Literal["1m", "5m", "15m", "30m", "1h", "1d"]
+SUPPORTED_TIMEFRAMES: tuple[Timeframe, ...] = ("1m", "5m", "15m", "30m", "1h", "1d")
+
+INTRADAY_TIMEFRAME_MINUTES: dict[str, int] = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "30m": 30,
+    "1h": 60,
+}
+
+# Last valid left-labeled RTH bar start minute-of-day in America/New_York.
+# 1h includes the 15:30 stub bar covering 15:30-16:00 ET.
+RTH_LAST_BAR_MINUTE_ET: dict[str, int] = {
+    "1m": 15 * 60 + 59,
+    "5m": 15 * 60 + 55,
+    "15m": 15 * 60 + 45,
+    "30m": 15 * 60 + 30,
+    "1h": 15 * 60 + 30,
+}
+
+_TIMEFRAME_RANK_MINUTES: dict[str, int] = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "30m": 30,
+    "1h": 60,
+    "1d": 1440,
+}
+
+OHLCV_COLUMNS: tuple[str, ...] = ("open", "high", "low", "close", "volume")
+CSV_COLUMNS: list[str] = ["timestamp", "open", "high", "low", "close", "volume"]
+
+
+def validate_timeframe(timeframe: str) -> Timeframe:
+    """Validate and narrow a timeframe string to a supported RTH/daily timeframe."""
+    if timeframe not in SUPPORTED_TIMEFRAMES:
+        raise ValueError(
+            f"Unsupported timeframe '{timeframe}'. Supported: {', '.join(SUPPORTED_TIMEFRAMES)}"
+        )
+    return cast(Timeframe, timeframe)
+
+
+def bar_timedelta(timeframe: Timeframe) -> pd.Timedelta:
+    """Return the bar duration as a ``pandas.Timedelta``."""
+    tf = validate_timeframe(timeframe)
+    if tf == "1d":
+        return cast(pd.Timedelta, pd.Timedelta(days=1))
+    return cast(pd.Timedelta, pd.Timedelta(minutes=INTRADAY_TIMEFRAME_MINUTES[tf]))
+
+
+def empty_ohlcv_df(*, tz: tzinfo = UTC) -> pd.DataFrame:
+    """Return an empty timezone-aware OHLCV DataFrame with canonical columns."""
+    return pd.DataFrame(
+        columns=list(OHLCV_COLUMNS),
+        index=pd.DatetimeIndex([], tz=tz, name="timestamp"),
+    )
+
+
+def _extract_datetime_index(df: pd.DataFrame) -> pd.DatetimeIndex:
+    """Normalize a DataFrame's ``timestamp`` column or index to a UTC DatetimeIndex."""
+    if "timestamp" in df.columns and not isinstance(df.index, pd.DatetimeIndex):
+        ts = pd.to_datetime(df["timestamp"], format="ISO8601", utc=True, errors="coerce")
+        if bool(ts.isna().all()) and not bool(df["timestamp"].isna().all()):
+            ts = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+        return pd.DatetimeIndex(ts, name="timestamp")
+
+    if isinstance(df.index, pd.DatetimeIndex):
+        idx = df.index
+    else:
+        idx = pd.DatetimeIndex(pd.to_datetime(df.index, utc=True, errors="coerce"))
+
+    idx = idx.tz_localize(UTC) if idx.tz is None else idx.tz_convert(UTC)
+    idx.name = "timestamp"
+    return idx
+
+
+def clean_ohlcv_bars(
+    df: pd.DataFrame,
+    *,
+    timeframe: Timeframe = "5m",
+    rth_only: bool = True,
+    tz: tzinfo = UTC,
+) -> pd.DataFrame:
+    """Normalize timestamps, enforce strict OHLCV integrity, deduplicate, sort, and filter."""
+    tf = validate_timeframe(timeframe)
+    if df.empty or not set(OHLCV_COLUMNS).issubset(df.columns):
+        return empty_ohlcv_df(tz=tz)
+
+    idx_utc = _extract_datetime_index(df)
+    cleaned = pd.DataFrame(
+        {
+            col: np.asarray(pd.to_numeric(df[col], errors="coerce"), dtype=float)
+            for col in OHLCV_COLUMNS
+        },
+        index=idx_utc,
+    )
+    cleaned = cleaned.loc[cleaned.index.notna()].dropna(subset=list(OHLCV_COLUMNS))
+    if cleaned.empty:
+        return empty_ohlcv_df(tz=tz)
+
+    valid_mask = (
+        (cleaned["open"] > 0)
+        & (cleaned["high"] > 0)
+        & (cleaned["low"] > 0)
+        & (cleaned["close"] > 0)
+        & (cleaned["volume"] >= 0)
+        & (cleaned["high"] >= cleaned["low"])
+        & (cleaned["high"] >= cleaned["open"])
+        & (cleaned["high"] >= cleaned["close"])
+        & (cleaned["low"] <= cleaned["open"])
+        & (cleaned["low"] <= cleaned["close"])
+    )
+    cleaned = cast(pd.DataFrame, cleaned.loc[valid_mask].copy())
+    if cleaned.empty:
+        return empty_ohlcv_df(tz=tz)
+
+    cleaned = cast(pd.DataFrame, cleaned.loc[~cleaned.index.duplicated(keep="last")].sort_index())
+
+    if rth_only and tf != "1d":
+        et_idx = pd.DatetimeIndex(cleaned.index).tz_convert(ET_TZ)
+        et_minutes = et_idx.hour * 60 + et_idx.minute
+        last_min = RTH_LAST_BAR_MINUTE_ET[tf]
+        rth_mask = (et_minutes >= 9 * 60 + 30) & (et_minutes <= last_min)
+        cleaned = cast(pd.DataFrame, cleaned.loc[rth_mask].copy())
+        if cleaned.empty:
+            return empty_ohlcv_df(tz=tz)
+
+    out_idx = pd.DatetimeIndex(cleaned.index).tz_convert(tz)
+    out_idx.name = "timestamp"
+    cleaned.index = out_idx
+    return cleaned
+
+
+def resample_ohlcv(
+    df: pd.DataFrame,
+    source_tf: Timeframe,
+    target_tf: Timeframe,
+    *,
+    rth_only: bool = True,
+) -> pd.DataFrame:
+    """Deterministically and causally resample OHLCV bars to a coarser timeframe."""
+    src = validate_timeframe(source_tf)
+    tgt = validate_timeframe(target_tf)
+
+    src_rank = _TIMEFRAME_RANK_MINUTES[src]
+    tgt_rank = _TIMEFRAME_RANK_MINUTES[tgt]
+    if tgt_rank < src_rank:
+        raise ValueError(f"Cannot downsample from coarser '{src}' to finer '{tgt}'")
+    if tgt != "1d" and tgt_rank % src_rank != 0:
+        raise ValueError(f"Target timeframe '{tgt}' must be an integer multiple of '{src}'")
+
+    out_tz: tzinfo = UTC
+    if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None:
+        out_tz = df.index.tz
+
+    if src == tgt:
+        return clean_ohlcv_bars(df, timeframe=tgt, rth_only=rth_only, tz=out_tz)
+
+    cleaned_et = clean_ohlcv_bars(df, timeframe=src, rth_only=rth_only, tz=ET_TZ)
+    if cleaned_et.empty:
+        return empty_ohlcv_df(tz=out_tz)
+
+    et_idx = pd.DatetimeIndex(cleaned_et.index)
+    session_dates = et_idx.strftime("%Y-%m-%d")
+
+    if tgt == "1d":
+        grouped = cleaned_et.groupby(session_dates, sort=True).agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+        )
+        anchor_time = "09:30:00" if rth_only else "00:00:00"
+        daily_idx = pd.DatetimeIndex(
+            [pd.Timestamp(f"{d} {anchor_time}", tz=ET_TZ) for d in grouped.index],
+            name="timestamp",
+        )
+        grouped.index = daily_idx
+        return clean_ohlcv_bars(grouped, timeframe="1d", rth_only=rth_only, tz=out_tz)
+
+    target_minutes = INTRADAY_TIMEFRAME_MINUTES[tgt]
+    freq = f"{target_minutes}min"
+
+    session_frames: list[pd.DataFrame] = []
+    for s_date, sess_df in cleaned_et.groupby(session_dates, sort=True):
+        origin: pd.Timestamp | Literal["start_day"]
+        if rth_only:
+            origin = cast(pd.Timestamp, pd.Timestamp(f"{s_date} 09:30:00", tz=ET_TZ))
+        else:
+            origin = "start_day"
+        agg_df = cast(
+            pd.DataFrame,
+            sess_df.resample(freq, origin=origin, label="left", closed="left").agg(
+                open=("open", "first"),
+                high=("high", "max"),
+                low=("low", "min"),
+                close=("close", "last"),
+                volume=("volume", "sum"),
+            ),
+        )
+        resampled = agg_df.dropna(subset=["open", "high", "low", "close"])
+        if not resampled.empty:
+            session_frames.append(resampled)
+
+    if not session_frames:
+        return empty_ohlcv_df(tz=out_tz)
+
+    combined = pd.concat(session_frames).sort_index()
+    return clean_ohlcv_bars(combined, timeframe=tgt, rth_only=rth_only, tz=out_tz)
+
+
+def format_validation_summary(symbol: str, df: pd.DataFrame) -> str:
+    """Build a single-line bar validation summary for ``symbol``."""
+    if df.empty:
+        return f"{symbol}: bars=0 sessions=0 range=N/A et_time=N/A avg_bars_per_day=0.0"
+
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is None:
+        idx = idx.tz_localize(UTC)
+    et_idx = idx.tz_convert(ET_TZ)
+    et_dates = pd.Series(et_idx.date)
+    sessions = int(et_dates.nunique())
+    bar_count = len(df)
+    start_date = str(et_dates.min())
+    end_date = str(et_dates.max())
+    et_times = et_idx.strftime("%H:%M")
+    min_time = str(et_times.min())
+    max_time = str(et_times.max())
+    avg_bars = bar_count / sessions if sessions > 0 else 0.0
+    return (
+        f"{symbol}: bars={bar_count} sessions={sessions} "
+        f"range={start_date}..{end_date} et_time={min_time}-{max_time} "
+        f"avg_bars_per_day={avg_bars:.1f}"
+    )
+
+
+class RthBarStore:
+    """Canonical multi-timeframe CSV store with integrity validation and resampling."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        timeframe: Timeframe = "5m",
+        *,
+        rth_only: bool = True,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.timeframe: Timeframe = validate_timeframe(timeframe)
+        self.rth_only = rth_only
+
+    def symbol_path(self, symbol: str, *, timeframe: Timeframe | None = None) -> Path:
+        """Return canonical ``<SYMBOL>_<TF>.csv`` path inside ``data_dir``."""
+        tf = validate_timeframe(timeframe) if timeframe is not None else self.timeframe
+        clean_sym = symbol.strip().upper()
+        if not clean_sym:
+            raise ValueError("Ticker symbol must be non-empty")
+        return self.data_dir / f"{clean_sym}_{tf}.csv"
+
+    def file_mtime_utc(self, symbol: str) -> datetime | None:
+        """Return the UTC modification timestamp of ``symbol``'s CSV if present."""
+        path = self.symbol_path(symbol)
+        if not path.exists():
+            return None
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+
+    def load_symbol(
+        self,
+        symbol: str,
+        *,
+        timeframe: Timeframe | None = None,
+        tz: tzinfo = UTC,
+    ) -> pd.DataFrame:
+        """Load and clean one symbol CSV; return empty DataFrame when absent or corrupt."""
+        tf = validate_timeframe(timeframe) if timeframe is not None else self.timeframe
+        csv_path = self.symbol_path(symbol, timeframe=tf)
+        if not csv_path.exists() or csv_path.stat().st_size == 0:
+            return empty_ohlcv_df(tz=tz)
+
+        try:
+            raw = pd.read_csv(csv_path)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, OSError):
+            return empty_ohlcv_df(tz=tz)
+
+        if raw.empty or not set(CSV_COLUMNS).issubset(raw.columns):
+            return empty_ohlcv_df(tz=tz)
+
+        return clean_ohlcv_bars(raw, timeframe=tf, rth_only=self.rth_only, tz=tz)
+
+    def save_symbol(self, symbol: str, df: pd.DataFrame) -> Path:
+        """Normalize OHLCV bars to UTC ISO-8601 and atomically write ``<SYMBOL>_<TF>.csv``."""
+        csv_path = self.symbol_path(symbol)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        cleaned_utc = clean_ohlcv_bars(
+            df,
+            timeframe=self.timeframe,
+            rth_only=self.rth_only,
+            tz=UTC,
+        )
+        out = cleaned_utc.copy()
+        utc_idx = pd.DatetimeIndex(out.index).tz_convert(UTC)
+        out.insert(0, "timestamp", utc_idx.strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+        tmp_path = csv_path.with_suffix(".csv.tmp")
+        out[CSV_COLUMNS].to_csv(tmp_path, index=False)
+        tmp_path.replace(csv_path)
+        return csv_path
+
+    def load_universe(
+        self,
+        symbols: Sequence[str] | None = None,
+        *,
+        resample_from: Timeframe | None = None,
+        tz: tzinfo = UTC,
+    ) -> dict[str, pd.DataFrame]:
+        """Load universe OHLCV DataFrames, optionally resampling from ``resample_from``."""
+        if not self.data_dir.exists():
+            raise FileNotFoundError(f"OHLCV data directory not found: {self.data_dir}")
+
+        source_tf = (
+            validate_timeframe(resample_from) if resample_from is not None else self.timeframe
+        )
+
+        if symbols is not None:
+            requested = [s.strip().upper() for s in symbols if s.strip()]
+            universe: dict[str, pd.DataFrame] = {}
+            for sym in dict.fromkeys(requested):
+                df = self.load_symbol(sym, timeframe=source_tf, tz=tz)
+                if df.empty:
+                    continue
+                if source_tf != self.timeframe:
+                    df = resample_ohlcv(df, source_tf, self.timeframe, rth_only=self.rth_only)
+                    if not df.empty:
+                        df.index = pd.DatetimeIndex(df.index).tz_convert(tz)
+                        df.index.name = "timestamp"
+                if not df.empty:
+                    universe[sym] = df
+            return universe
+
+        suffix = f"_{source_tf}.csv"
+        csv_files = sorted(self.data_dir.glob(f"*{suffix}"))
+        if not csv_files:
+            raise FileNotFoundError(f"No *{suffix} files found in: {self.data_dir}")
+
+        universe = {}
+        for path in csv_files:
+            sym = path.stem.removesuffix(f"_{source_tf}").upper()
+            df = self.load_symbol(sym, timeframe=source_tf, tz=tz)
+            if df.empty:
+                continue
+            if source_tf != self.timeframe:
+                df = resample_ohlcv(df, source_tf, self.timeframe, rth_only=self.rth_only)
+                if not df.empty:
+                    df.index = pd.DatetimeIndex(df.index).tz_convert(tz)
+                    df.index.name = "timestamp"
+            if not df.empty:
+                universe[sym] = df
+        return universe
