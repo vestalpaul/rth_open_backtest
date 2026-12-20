@@ -48,6 +48,8 @@ from rth_backtest.strategies.institutional_short_dte.profile_and_execution impor
     evaluate_time_gate,
     resolve_execution_symbol,
     select_option_contract,
+    select_option_contract_with_reason,
+    trading_session_dte,
 )
 from rth_backtest.strategies.institutional_short_dte.regime import (
     CalendarGateState,
@@ -192,4 +194,6 @@ __all__ = [
     "records_to_dataframe",
     "resolve_execution_symbol",
     "select_option_contract",
+    "select_option_contract_with_reason",
+    "trading_session_dte",
 ]

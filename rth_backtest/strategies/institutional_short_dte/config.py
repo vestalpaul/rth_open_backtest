@@ -190,6 +190,7 @@ class Layer1Config:
     gamma_flip_grid_step: float = 0.50
     risk_free_rate: float = 0.045
     dividend_yield: float = 0.0
+    historical_dividend_yield: float = 0.013
     positive_gex_sizing_mult: float = 0.65
     vix_negative_gex_threshold: float = 20.0
     vix_positive_gex_threshold: float = 16.0
@@ -206,6 +207,8 @@ class Layer1Config:
     block_positive_gex_entries: bool = False
     min_vix_entry: float | None = None
     max_vix_entry: float | None = None
+    require_positive_gex_pin_alignment: bool = False
+    pin_alignment_deadband_dollars: float = 0.25
 
     def __post_init__(self) -> None:
         if self.min_vix_entry is not None and (
@@ -225,6 +228,14 @@ class Layer1Config:
                 f"min_vix_entry ({self.min_vix_entry}) must be <= "
                 f"max_vix_entry ({self.max_vix_entry})"
             )
+        if (
+            not math.isfinite(self.pin_alignment_deadband_dollars)
+            or self.pin_alignment_deadband_dollars < 0.0
+        ):
+            raise ValueError(
+                "pin_alignment_deadband_dollars must be finite and >= 0, "
+                f"got {self.pin_alignment_deadband_dollars}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
@@ -243,6 +254,9 @@ class Layer1Config:
             gamma_flip_grid_step=float(data.get("gamma_flip_grid_step", base.gamma_flip_grid_step)),
             risk_free_rate=float(data.get("risk_free_rate", base.risk_free_rate)),
             dividend_yield=float(data.get("dividend_yield", base.dividend_yield)),
+            historical_dividend_yield=float(
+                data.get("historical_dividend_yield", base.historical_dividend_yield)
+            ),
             positive_gex_sizing_mult=float(
                 data.get("positive_gex_sizing_mult", base.positive_gex_sizing_mult)
             ),
@@ -279,6 +293,18 @@ class Layer1Config:
             ),
             min_vix_entry=float(raw_min_vix) if raw_min_vix is not None else None,
             max_vix_entry=float(raw_max_vix) if raw_max_vix is not None else None,
+            require_positive_gex_pin_alignment=bool(
+                data.get(
+                    "require_positive_gex_pin_alignment",
+                    base.require_positive_gex_pin_alignment,
+                )
+            ),
+            pin_alignment_deadband_dollars=float(
+                data.get(
+                    "pin_alignment_deadband_dollars",
+                    base.pin_alignment_deadband_dollars,
+                )
+            ),
         )
 
 
@@ -385,6 +411,29 @@ class Layer3Config:
     large_account_spx_threshold: float = 250_000.0
     contract_tiers: dict[str, DeltaTierConfig] = field(default_factory=default_contract_tiers)
     default_dte_tier: DteTierName = "1_2_DTE"
+    front_run_intraday_walls_t1: bool = False
+    min_wall_t1_room_em_mult: float = 0.15
+    wall_break_proximity_dollars: float = 1.50
+    tag_wall_magnet_driver: bool = False
+    require_put_gex_wall_magnet: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.min_wall_t1_room_em_mult)
+            or self.min_wall_t1_room_em_mult < 0.0
+        ):
+            raise ValueError(
+                "min_wall_t1_room_em_mult must be finite and >= 0, "
+                f"got {self.min_wall_t1_room_em_mult}"
+            )
+        if (
+            not math.isfinite(self.wall_break_proximity_dollars)
+            or self.wall_break_proximity_dollars < 0.0
+        ):
+            raise ValueError(
+                "wall_break_proximity_dollars must be finite and >= 0, "
+                f"got {self.wall_break_proximity_dollars}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer3Config:
@@ -487,6 +536,21 @@ class Layer3Config:
             default_dte_tier=cast(
                 DteTierName, str(data.get("default_dte_tier", base.default_dte_tier))
             ),
+            front_run_intraday_walls_t1=bool(
+                data.get("front_run_intraday_walls_t1", base.front_run_intraday_walls_t1)
+            ),
+            min_wall_t1_room_em_mult=float(
+                data.get("min_wall_t1_room_em_mult", base.min_wall_t1_room_em_mult)
+            ),
+            wall_break_proximity_dollars=float(
+                data.get("wall_break_proximity_dollars", base.wall_break_proximity_dollars)
+            ),
+            tag_wall_magnet_driver=bool(
+                data.get("tag_wall_magnet_driver", base.tag_wall_magnet_driver)
+            ),
+            require_put_gex_wall_magnet=bool(
+                data.get("require_put_gex_wall_magnet", base.require_put_gex_wall_magnet)
+            ),
         )
 
 
@@ -541,6 +605,11 @@ class RiskLimitsConfig:
     hard_0dte_flatten_et: str = "15:30:00"
     allow_selective_trend_window: bool = True
     single_contract_t1_trail_be: bool = False
+    historical_intrabar_bs_reprice: bool = True
+    runner_lock_min_open_interest: int = 500
+    runner_lock_max_spread_dollars: float = 0.15
+    runner_lock_max_spread_pct_of_mid: float = 0.02
+    dead_zone_put_sizing_mult: float = 1.0
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -557,6 +626,26 @@ class RiskLimitsConfig:
             raise ValueError("contract_multiplier must be positive")
         if self.commission_per_contract < 0.0:
             raise ValueError("commission_per_contract must be non-negative")
+        if self.runner_lock_min_open_interest < 0:
+            raise ValueError("runner_lock_min_open_interest must be non-negative")
+        if (
+            not math.isfinite(self.runner_lock_max_spread_dollars)
+            or self.runner_lock_max_spread_dollars < 0.0
+        ):
+            raise ValueError("runner_lock_max_spread_dollars must be non-negative")
+        if (
+            not math.isfinite(self.runner_lock_max_spread_pct_of_mid)
+            or self.runner_lock_max_spread_pct_of_mid < 0.0
+        ):
+            raise ValueError("runner_lock_max_spread_pct_of_mid must be non-negative")
+        if (
+            not math.isfinite(self.dead_zone_put_sizing_mult)
+            or self.dead_zone_put_sizing_mult <= 0.0
+        ):
+            raise ValueError(
+                "dead_zone_put_sizing_mult must be finite and > 0, "
+                f"got {self.dead_zone_put_sizing_mult}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
@@ -748,4 +837,4 @@ class InstitutionalOptionsConfig:
     @classmethod
     def from_json_file(cls, path: Path | str) -> InstitutionalOptionsConfig:
         """Load configuration from a JSON file."""
-        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+        return cls.from_json(Path(path).read_text(encoding="utf-8-sig"))

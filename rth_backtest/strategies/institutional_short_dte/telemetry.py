@@ -17,7 +17,12 @@ from rth_backtest.strategies.institutional_short_dte.config import TelemetryConf
 from rth_backtest.strategies.institutional_short_dte.profile_and_execution import DriverTag
 from rth_backtest.strategies.institutional_short_dte.signals import TradeDirection
 
-ALLOWED_DRIVER_TAGS: tuple[DriverTag, ...] = ("AVWAP_LIQ_LVN", "FIB_ONLY", "INSIDE_HVN")
+ALLOWED_DRIVER_TAGS: tuple[DriverTag, ...] = (
+    "AVWAP_LIQ_LVN",
+    "AVWAP_LIQ_LVN_WALL_MAGNET",
+    "FIB_ONLY",
+    "INSIDE_HVN",
+)
 CALL_EFFICIENCY_WARNING_MSG = (
     "IV crush / Theta drag detected on calls — shift 1–2 strikes deeper ITM "
     "or route to Bull Call Debit Spreads."

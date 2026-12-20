@@ -17,6 +17,7 @@ from rth_backtest.options.pricing import (
     TRADING_DAYS_PER_YEAR,
     add_trading_days,
     to_et_timestamp,
+    trading_session_dte,
 )
 from rth_backtest.strategies.institutional_short_dte.config import (
     InstitutionalOptionsConfig,
@@ -66,6 +67,9 @@ class GexRegimeState:
     regime: GexRegimeLabel
     sizing_multiplier: float
     used_vix_proxy: bool
+    intraday_put_wall: float | None = None
+    intraday_call_wall: float | None = None
+    intraday_max_pain: float | None = None
 
 
 @dataclass(frozen=True)
@@ -267,11 +271,14 @@ def compute_gex_profile(
     scale = 100.0 * (spot * spot) * 0.01
     sign_conv = cfg.dealer_sign_convention
     strike_agg: dict[float, list[float | int]] = defaultdict(lambda: [0.0, 0.0, 0, 0])
+    intraday_strike_agg: dict[float, list[float | int]] = defaultdict(lambda: [0.0, 0.0, 0, 0])
     intraday_total = 0.0
+    as_of_d = as_of_et.date()
 
     for c in active:
         gex_contrib = c.gamma * float(c.open_interest) * scale
-        bucket = strike_agg[float(c.strike)]
+        strike_f = float(c.strike)
+        bucket = strike_agg[strike_f]
         if c.right == "C":
             signed_val = sign_conv * gex_contrib
             bucket[0] = float(bucket[0]) + signed_val
@@ -281,8 +288,15 @@ def compute_gex_profile(
             bucket[1] = float(bucket[1]) + signed_val
             bucket[3] = int(bucket[3]) + int(c.open_interest)
 
-        if c.dte_calendar <= cfg.gex_intraday_dte_max:
+        if 0 <= trading_session_dte(as_of_d, c.expiration) <= cfg.gex_intraday_dte_max:
             intraday_total += signed_val
+            i_bucket = intraday_strike_agg[strike_f]
+            if c.right == "C":
+                i_bucket[0] = float(i_bucket[0]) + signed_val
+                i_bucket[2] = int(i_bucket[2]) + int(c.open_interest)
+            else:
+                i_bucket[1] = float(i_bucket[1]) + signed_val
+                i_bucket[3] = int(i_bucket[3]) + int(c.open_interest)
 
     per_strike = tuple(
         StrikeGex(
@@ -294,6 +308,17 @@ def compute_gex_profile(
             put_oi=int(vals[3]),
         )
         for strike, vals in sorted(strike_agg.items())
+    )
+    intraday_per_strike = tuple(
+        StrikeGex(
+            strike=strike,
+            call_gex=float(vals[0]),
+            put_gex=float(vals[1]),
+            net_gex=float(vals[0]) + float(vals[1]),
+            call_oi=int(vals[2]),
+            put_oi=int(vals[3]),
+        )
+        for strike, vals in sorted(intraday_strike_agg.items())
     )
     total_gex = sum(s.net_gex for s in per_strike)
 
@@ -315,6 +340,36 @@ def compute_gex_profile(
         )
         call_wall = best_call.strike
 
+    intra_put_cands = [s for s in intraday_per_strike if s.strike <= spot and s.put_oi > 0]
+    intraday_put_wall: float | None = None
+    if intra_put_cands:
+        intraday_put_wall = min(
+            intra_put_cands,
+            key=lambda s: (s.net_gex, -s.put_oi, abs(s.strike - spot)),
+        ).strike
+
+    intra_call_cands = [s for s in intraday_per_strike if s.strike >= spot and s.call_oi > 0]
+    intraday_call_wall: float | None = None
+    if intra_call_cands:
+        intraday_call_wall = max(
+            intra_call_cands,
+            key=lambda s: (s.net_gex, s.call_oi, -abs(s.strike - spot)),
+        ).strike
+
+    oi_strikes = [s for s in intraday_per_strike if (s.call_oi + s.put_oi) > 0]
+    intraday_max_pain: float | None = None
+    if len(oi_strikes) >= 3:
+        k_arr = np.asarray([s.strike for s in oi_strikes], dtype=np.float64)
+        c_oi = np.asarray([float(s.call_oi) for s in oi_strikes], dtype=np.float64)
+        p_oi = np.asarray([float(s.put_oi) for s in oi_strikes], dtype=np.float64)
+        diff = k_arr[:, None] - k_arr[None, :]
+        pain = np.maximum(diff, 0.0) @ c_oi + np.maximum(-diff, 0.0) @ p_oi
+        best_idx = min(
+            range(len(oi_strikes)),
+            key=lambda i: (float(pain[i]), abs(float(k_arr[i]) - spot)),
+        )
+        intraday_max_pain = float(k_arr[best_idx])
+
     gamma_flip = _interpolate_gamma_flip(active, spot, cfg)
     is_neg = spot < gamma_flip if gamma_flip is not None else total_gex < 0.0
 
@@ -334,6 +389,9 @@ def compute_gex_profile(
         regime=regime,
         sizing_multiplier=sizing_mult,
         used_vix_proxy=False,
+        intraday_put_wall=intraday_put_wall,
+        intraday_call_wall=intraday_call_wall,
+        intraday_max_pain=intraday_max_pain,
     )
 
 

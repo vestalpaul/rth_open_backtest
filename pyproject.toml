@@ -12,6 +12,7 @@ dependencies = [
     "tzdata",
     "matplotlib",
     "plotly",
+    "pyarrow",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +29,7 @@ py-modules = [
     "walk_forward_sweep",
     "visualize_backtest",
     "backtest_short_dte_options",
+    "download_thetadata_chains",
 ]
 
 [tool.setuptools.packages.find]
@@ -53,6 +55,7 @@ include = [
     "walk_forward_sweep.py",
     "visualize_backtest.py",
     "backtest_short_dte_options.py",
+    "download_thetadata_chains.py",
     "tests",
 ]
 exclude = [".venv", "**/__pycache__"]

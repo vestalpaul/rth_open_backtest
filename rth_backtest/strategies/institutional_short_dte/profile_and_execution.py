@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Literal, cast
 
 import numpy as np
@@ -18,7 +18,7 @@ from rth_backtest.options.chain_store import (
     OptionLeg,
     OptionPositionSpec,
 )
-from rth_backtest.options.pricing import OptionRight, to_et_timestamp
+from rth_backtest.options.pricing import OptionRight, to_et_timestamp, trading_session_dte
 from rth_backtest.strategies.institutional_short_dte.config import (
     DteTierName,
     ExecutionVehicle,
@@ -35,7 +35,7 @@ from rth_backtest.strategies.institutional_short_dte.regime import (
 )
 from rth_backtest.strategies.institutional_short_dte.signals import TradeDirection
 
-DriverTag = Literal["AVWAP_LIQ_LVN", "FIB_ONLY", "INSIDE_HVN"]
+DriverTag = Literal["AVWAP_LIQ_LVN", "AVWAP_LIQ_LVN_WALL_MAGNET", "FIB_ONLY", "INSIDE_HVN"]
 TimeGateWindow = Literal[
     "OBSERVE_ONLY",
     "PRIME_WINDOW_1",
@@ -86,6 +86,7 @@ class TargetLadder:
     inside_hvn: bool
     driver_tag: DriverTag
     fib_confluence_flag: bool
+    has_gex_wall_magnet: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ class SelectedOptionPlan:
     max_risk_per_contract_usd: float
     is_spread_substitution: bool
     selection_reason: str
+    dte_trading_sessions: int = 1
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,8 @@ class OpenOptionPosition:
     locked_short_credit_per_share: float = 0.0
     mfe_pct: float = 0.0
     mae_pct: float = 0.0
+    max_hold_minutes: int | None = None
+    dte_trading_at_entry: int | None = None
 
 
 @dataclass(frozen=True)
@@ -166,6 +170,7 @@ class StopDecision:
         "CHART_STOP",
         "HARD_PREMIUM_STOP",
         "TIME_STOP",
+        "MAX_HOLD_FLATTEN",
         "BREAKEVEN_STOP",
         "EOD_0DTE_FLATTEN",
         "PRE_CATALYST_FLATTEN",
@@ -696,6 +701,7 @@ def build_target_ladder(
     """Map dynamic T1 / T2 / Runner ladder and reject if T1 fails EM z_score <= 1.0."""
     cfg = config or Layer3Config()
     front_run = cfg.vp_front_run_dollars
+    min_wall_room = cfg.min_wall_t1_room_em_mult * em_1sigma
 
     combined_hvns = tuple(sorted(set(prior_profile.hvns + composite_profile.hvns)))
     inside_hvn, _ = check_inside_hvn(
@@ -711,6 +717,16 @@ def build_target_ladder(
         for h in combined_hvns:
             if 0.0 < h < spot - front_run:
                 t1_cands.append(h + front_run)
+        if (
+            cfg.front_run_intraday_walls_t1
+            and gex_state is not None
+            and gex_state.regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+            and gex_state.intraday_put_wall is not None
+        ):
+            wall_t1 = gex_state.intraday_put_wall + front_run
+            if (spot - wall_t1) <= 0.0 or (spot - wall_t1) < min_wall_room:
+                return None
+            t1_cands.append(wall_t1)
         valid_t1 = [c for c in t1_cands if c < spot]
         t1 = max(valid_t1) if valid_t1 else (spot - 0.5 * em_1sigma)
 
@@ -741,6 +757,15 @@ def build_target_ladder(
         for h in combined_hvns:
             if h > spot + front_run:
                 t1_cands.append(h - front_run)
+        if (
+            cfg.front_run_intraday_walls_t1
+            and gex_state is not None
+            and gex_state.intraday_call_wall is not None
+        ):
+            wall_t1 = gex_state.intraday_call_wall - front_run
+            if (wall_t1 - spot) <= 0.0 or (wall_t1 - spot) < min_wall_room:
+                return None
+            t1_cands.append(wall_t1)
         valid_t1 = [c for c in t1_cands if c > spot]
         t1 = min(valid_t1) if valid_t1 else (spot + 0.5 * em_1sigma)
 
@@ -769,7 +794,31 @@ def build_target_ladder(
     if not verdict.passed:
         return None
 
-    driver_tag: DriverTag = "INSIDE_HVN" if (inside_hvn and not traverses_lvn) else "AVWAP_LIQ_LVN"
+    magnet_wall: float | None = None
+    if gex_state is not None and gex_state.regime in ("NEGATIVE_GEX", "NEGATIVE_GEX_PROXY"):
+        if direction == "PUT":
+            magnet_wall = (
+                gex_state.intraday_put_wall
+                if gex_state.intraday_put_wall is not None
+                else gex_state.put_wall
+            )
+        else:
+            magnet_wall = (
+                gex_state.intraday_call_wall
+                if gex_state.intraday_call_wall is not None
+                else gex_state.call_wall
+            )
+    has_gex_wall_magnet = magnet_wall is not None and (
+        abs(spot - magnet_wall) <= cfg.wall_break_proximity_dollars
+        or abs(t1 - magnet_wall) <= cfg.wall_break_proximity_dollars
+    )
+
+    if inside_hvn and not traverses_lvn:
+        driver_tag: DriverTag = "INSIDE_HVN"
+    elif cfg.tag_wall_magnet_driver and has_gex_wall_magnet:
+        driver_tag = "AVWAP_LIQ_LVN_WALL_MAGNET"
+    else:
+        driver_tag = "AVWAP_LIQ_LVN"
     return TargetLadder(
         t1=t1,
         t2=t2,
@@ -779,6 +828,7 @@ def build_target_ladder(
         inside_hvn=inside_hvn,
         driver_tag=driver_tag,
         fib_confluence_flag=fib_confluence_flag,
+        has_gex_wall_magnet=has_gex_wall_magnet,
     )
 
 
@@ -815,7 +865,7 @@ def compute_entry_limit_price(
     return round(max(bid, capped), 4)
 
 
-def select_option_contract(
+def select_option_contract_with_reason(
     *,
     symbol: str,
     direction: TradeDirection,
@@ -826,8 +876,8 @@ def select_option_contract(
     vix_value: float | None = None,
     entry_iv_rank: float | None = None,
     target_t2: float | None = None,
-) -> SelectedOptionPlan | None:
-    """Select an asymmetric single-leg contract or High-IV debit spread."""
+) -> tuple[SelectedOptionPlan | None, str]:
+    """Select an asymmetric single-leg contract or High-IV debit spread with reject reason."""
     l3 = config.layer3
     risk = config.risk
     right: OptionRight = "P" if direction == "PUT" else "C"
@@ -851,11 +901,13 @@ def select_option_contract(
         d_min, d_max = tier_cfg.call_delta_min, tier_cfg.call_delta_max
         max_hold = tier_cfg.max_hold_minutes_call
 
+    right_pool = [c for c in chain.contracts if c.right == right]
+    if not right_pool:
+        return None, "OPTION_CHAIN_EMPTY"
+
     # Apply liquidity filter & OpEx pin filter.
     liquid: list[OptionContract] = []
-    for c in chain.contracts:
-        if c.right != right:
-            continue
+    for c in right_pool:
         if min_allowed_exp is not None and c.expiration < min_allowed_exp:
             continue
         if c.open_interest < l3.min_option_open_interest:
@@ -869,17 +921,23 @@ def select_option_contract(
         liquid.append(c)
 
     if not liquid:
-        return None
+        return None, "OPTION_LIQUIDITY_FILTER"
 
-    # Filter by DTE tier bounds; if OpEx roll pushed expiration further out, pick post-OpEx.
+    # Filter out expired contracts and match by trading-session DTE tier bounds
+    # (so Friday -> Monday is 1 trading DTE); if OpEx roll pushed expiration further out,
+    # pick earliest unexpired post-OpEx expiration.
+    as_of_d = to_et_timestamp(chain.as_of_et).date()
+    unexpired = [c for c in liquid if c.expiration >= as_of_d]
     in_tier_exp = [
-        c for c in liquid if tier_cfg.dte_min <= c.dte_calendar <= tier_cfg.dte_max
+        c
+        for c in unexpired
+        if tier_cfg.dte_min <= trading_session_dte(as_of_d, c.expiration) <= tier_cfg.dte_max
     ]
-    if not in_tier_exp and min_allowed_exp is not None:
-        earliest_post_opex = min(c.expiration for c in liquid)
-        in_tier_exp = [c for c in liquid if c.expiration == earliest_post_opex]
+    if not in_tier_exp and min_allowed_exp is not None and unexpired:
+        earliest_post_opex = min(c.expiration for c in unexpired)
+        in_tier_exp = [c for c in unexpired if c.expiration == earliest_post_opex]
     elif not in_tier_exp:
-        return None
+        return None, "OPTION_DTE_TIER_MISSING"
 
     exec_sym = resolve_execution_symbol(
         symbol,
@@ -976,23 +1034,27 @@ def select_option_contract(
                 entry_iv=long_leg_c.iv,
                 entry_delta=long_leg_c.delta - short_leg_c.delta,
             )
-            return SelectedOptionPlan(
-                execution_symbol=exec_sym,
-                position_spec=spec,
-                dte_tier=tier_name,
-                dte_calendar=long_leg_c.dte_calendar,
-                intended_max_hold_minutes=max_hold,
-                entry_limit_price=limit_px,
-                max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
-                is_spread_substitution=True,
-                selection_reason=(
-                    f"High-IV {direction} debit spread {long_leg_c.strike}/{short_leg_c.strike}"
+            return (
+                SelectedOptionPlan(
+                    execution_symbol=exec_sym,
+                    position_spec=spec,
+                    dte_tier=tier_name,
+                    dte_calendar=long_leg_c.dte_calendar,
+                    intended_max_hold_minutes=max_hold,
+                    entry_limit_price=limit_px,
+                    max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
+                    is_spread_substitution=True,
+                    selection_reason=(
+                        f"High-IV {direction} debit spread {long_leg_c.strike}/{short_leg_c.strike}"
+                    ),
+                    dte_trading_sessions=trading_session_dte(as_of_d, long_leg_c.expiration),
                 ),
+                "",
             )
 
     delta_cands = [c for c in in_tier_exp if d_min <= abs(c.delta) <= d_max]
     if not delta_cands:
-        return None
+        return None, "OPTION_DELTA_BAND_MISSING"
 
     target_d = 0.5 * (d_min + d_max)
     chosen = min(
@@ -1010,20 +1072,51 @@ def select_option_contract(
         entry_iv=chosen.iv,
         entry_delta=chosen.delta,
     )
-    return SelectedOptionPlan(
-        execution_symbol=exec_sym,
-        position_spec=spec,
-        dte_tier=tier_name,
-        dte_calendar=chosen.dte_calendar,
-        intended_max_hold_minutes=max_hold,
-        entry_limit_price=limit_px,
-        max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
-        is_spread_substitution=False,
-        selection_reason=(
-            f"{tier_name} {direction} delta={abs(chosen.delta):.2f} "
-            f"exp={chosen.expiration.isoformat()}"
+    return (
+        SelectedOptionPlan(
+            execution_symbol=exec_sym,
+            position_spec=spec,
+            dte_tier=tier_name,
+            dte_calendar=chosen.dte_calendar,
+            intended_max_hold_minutes=max_hold,
+            entry_limit_price=limit_px,
+            max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
+            is_spread_substitution=False,
+            selection_reason=(
+                f"{tier_name} {direction} delta={abs(chosen.delta):.2f} "
+                f"exp={chosen.expiration.isoformat()}"
+            ),
+            dte_trading_sessions=trading_session_dte(as_of_d, chosen.expiration),
         ),
+        "",
     )
+
+
+def select_option_contract(
+    *,
+    symbol: str,
+    direction: TradeDirection,
+    chain: OptionChainSnapshot,
+    config: InstitutionalOptionsConfig,
+    dte_tier: DteTierName | None = None,
+    calendar_gate: CalendarGateState | None = None,
+    vix_value: float | None = None,
+    entry_iv_rank: float | None = None,
+    target_t2: float | None = None,
+) -> SelectedOptionPlan | None:
+    """Select an asymmetric single-leg contract or High-IV debit spread."""
+    plan, _ = select_option_contract_with_reason(
+        symbol=symbol,
+        direction=direction,
+        chain=chain,
+        config=config,
+        dte_tier=dte_tier,
+        calendar_gate=calendar_gate,
+        vix_value=vix_value,
+        entry_iv_rank=entry_iv_rank,
+        target_t2=target_t2,
+    )
+    return plan
 
 
 def _parse_time_str(raw: str) -> time:
@@ -1035,6 +1128,7 @@ def evaluate_time_gate(
     as_of_et: pd.Timestamp | datetime | str,
     *,
     dte_calendar: int = 1,
+    dte_trading_sessions: int | None = None,
     execution_vehicle: ExecutionVehicle = "ETF",
     is_a_plus_lvn_avwap: bool = False,
     calendar_gate: CalendarGateState | None = None,
@@ -1106,7 +1200,8 @@ def evaluate_time_gate(
             reason="13:30-13:59:59 ET PRE_AFTERNOON_WAIT",
         )
     if t_now >= t_mid:
-        entries_ok = dte_calendar > 2
+        eff_dte = dte_trading_sessions if dte_trading_sessions is not None else dte_calendar
+        entries_ok = eff_dte > 2
         return TimeGateDecision(
             as_of_et=ts_et,
             window="MIDDAY_CHOP_BAN",
@@ -1200,6 +1295,7 @@ def compute_asymmetric_position_size(
     gex_regime: GexRegimeLabel,
     entry_limit_price: float,
     config: InstitutionalOptionsConfig,
+    has_gex_wall_magnet: bool = True,
 ) -> SizingDecision:
     """Compute asymmetric Put/Call integer contract count with Positive-GEX haircut."""
     risk = config.risk
@@ -1209,6 +1305,11 @@ def compute_asymmetric_position_size(
         if gex_regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
         else 1.0
     )
+    if direction == "PUT" and not has_gex_wall_magnet:
+        if gex_regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY"):
+            mult = min(mult, risk.dead_zone_put_sizing_mult)
+        else:
+            mult *= risk.dead_zone_put_sizing_mult
     eff_alloc = base_alloc * mult
     max_debit_usd = float(account_equity) * eff_alloc
     contract_cost = float(entry_limit_price) * float(risk.contract_multiplier)
@@ -1305,6 +1406,49 @@ class SessionRiskTracker:
         return True, "OK"
 
 
+def rth_minutes_between(
+    start_et: pd.Timestamp | datetime | str,
+    end_et: pd.Timestamp | datetime | str,
+) -> float:
+    """Count strictly RTH (09:30:00-16:00:00 ET, Mon-Fri) elapsed minutes between two stamps."""
+    start_ts = to_et_timestamp(start_et)
+    end_ts = to_et_timestamp(end_et)
+    if end_ts <= start_ts:
+        return 0.0
+
+    rth_open_min = 9.5 * 60.0
+    rth_close_min = 16.0 * 60.0
+    rth_day_min = 390.0
+
+    def _mod(ts: pd.Timestamp) -> float:
+        return ts.hour * 60.0 + ts.minute + ts.second / 60.0 + ts.microsecond / 60_000_000.0
+
+    start_d = start_ts.date()
+    end_d = end_ts.date()
+    if start_d == end_d:
+        if start_d.weekday() >= 5:
+            return 0.0
+        lo = max(rth_open_min, _mod(start_ts))
+        hi = min(rth_close_min, _mod(end_ts))
+        return float(max(0.0, hi - lo))
+
+    start_rem = (
+        max(0.0, rth_close_min - max(rth_open_min, _mod(start_ts)))
+        if start_d.weekday() < 5
+        else 0.0
+    )
+    end_elap = (
+        max(0.0, min(rth_close_min, _mod(end_ts)) - rth_open_min)
+        if end_d.weekday() < 5
+        else 0.0
+    )
+    next_d = start_d + timedelta(days=1)
+    mid_bdays = (
+        int(np.busday_count(next_d.isoformat(), end_d.isoformat())) if next_d < end_d else 0
+    )
+    return float(start_rem + float(mid_bdays) * rth_day_min + end_elap)
+
+
 def evaluate_three_layer_stops(
     position: OpenOptionPosition,
     *,
@@ -1316,14 +1460,16 @@ def evaluate_three_layer_stops(
     execution_vehicle: ExecutionVehicle = "ETF",
     calendar_gate: CalendarGateState | None = None,
     config: RiskLimitsConfig | None = None,
+    update_excursions: bool = True,
 ) -> StopDecision:
     """Evaluate Section 6.4 Three-Layer Stop Protocol (first trigger wins)."""
     cfg = config or RiskLimitsConfig()
     ts_et = to_et_timestamp(as_of_et)
     mkt_limit = max(0.01, round(current_bid - cfg.stop_marketable_limit_offset, 4))
     remaining_dte = (position.expiration - ts_et.date()).days
+    remaining_trading_dte = trading_session_dte(ts_et.date(), position.expiration)
 
-    # 0DTE ETF hard 15:30 ET flatten.
+    # 0DTE ETF hard 15:30 ET flatten (calendar 0DTE).
     if (
         remaining_dte <= 0
         and execution_vehicle == "ETF"
@@ -1337,11 +1483,11 @@ def evaluate_three_layer_stops(
             reason="0DTE ETF hard flatten >= 15:30 ET",
         )
 
-    # Pre-catalyst overnight hold block >= 15:45 ET on 0-2 DTE.
+    # Pre-catalyst overnight hold block >= 15:45 ET on 0-2 trading-session DTE.
     if (
         calendar_gate is not None
         and calendar_gate.prohibit_overnight_0_2_dte
-        and remaining_dte <= cfg.pre_catalyst_max_dte
+        and remaining_trading_dte <= cfg.pre_catalyst_max_dte
     ):
         return StopDecision(
             triggered=True,
@@ -1357,8 +1503,9 @@ def evaluate_three_layer_stops(
         if position.entry_fill_price > 0.0
         else 0.0
     )
-    position.mfe_pct = max(position.mfe_pct, unrealized_pct)
-    position.mae_pct = min(position.mae_pct, unrealized_pct)
+    if update_excursions:
+        position.mfe_pct = max(position.mfe_pct, unrealized_pct)
+        position.mae_pct = min(position.mae_pct, unrealized_pct)
     is_zero_risk_locked = (
         position.runner_lock_active
         and (position.entry_fill_price - position.locked_short_credit_per_share) <= 1e-9
@@ -1412,9 +1559,17 @@ def evaluate_three_layer_stops(
                 ),
             )
 
-    # Layer 3: Time Stop (0-1 DTE).
-    if position.dte_at_entry <= cfg.time_stop_max_dte:
-        elapsed_min = (ts_et - position.entry_timestamp_et).total_seconds() / 60.0
+    # Layer 3: Time Stop (0-1 trading-session DTE, strictly RTH elapsed minutes).
+    elapsed_rth_min = rth_minutes_between(position.entry_timestamp_et, ts_et)
+    entry_trading_dte = (
+        position.dte_trading_at_entry
+        if position.dte_trading_at_entry is not None
+        else trading_session_dte(
+            to_et_timestamp(position.entry_timestamp_et).date(),
+            position.expiration,
+        )
+    )
+    if 0 <= entry_trading_dte <= cfg.time_stop_max_dte:
         min_hold = (
             cfg.put_time_stop_minutes
             if position.direction == "PUT"
@@ -1425,17 +1580,34 @@ def evaluate_three_layer_stops(
             if position.direction == "PUT"
             else cfg.call_time_stop_mfe_min_pct
         )
-        if elapsed_min >= min_hold and position.mfe_pct < min_mfe:
+        if elapsed_rth_min >= min_hold and position.mfe_pct < min_mfe:
             return StopDecision(
                 triggered=True,
                 layer="TIME_STOP",
                 exit_limit_price=max(0.01, round(0.5 * (current_bid + current_mark_mid), 4)),
                 is_full_stop=False,
                 reason=(
-                    f"Time stop ({elapsed_min:.1f}m >= {min_hold:.0f}m, "
+                    f"Time stop ({elapsed_rth_min:.1f}m >= {min_hold:.0f}m, "
                     f"MFE {position.mfe_pct * 100.0:.1f}% < {min_mfe * 100.0:.1f}%)"
                 ),
             )
+
+    # Tier intended_max_hold_minutes enforcement for unlocked positions.
+    if (
+        not is_zero_risk_locked
+        and position.max_hold_minutes is not None
+        and elapsed_rth_min >= float(position.max_hold_minutes)
+    ):
+        return StopDecision(
+            triggered=True,
+            layer="MAX_HOLD_FLATTEN",
+            exit_limit_price=mkt_limit,
+            is_full_stop=False,
+            reason=(
+                f"Max hold flatten ({elapsed_rth_min:.1f}m >= "
+                f"{position.max_hold_minutes}m RTH)"
+            ),
+        )
 
     return StopDecision(
         triggered=False,
@@ -1544,6 +1716,16 @@ def evaluate_free_spread_runner_lock(
             else c.strike - position.long_strike
         )
         if not (cfg.runner_lock_min_width <= width <= cfg.runner_lock_max_width):
+            continue
+        if not (math.isfinite(c.bid) and math.isfinite(c.ask) and math.isfinite(c.mid)):
+            continue
+        if c.bid <= 0.0 or c.ask < c.bid or c.mid <= 0.0:
+            continue
+        if c.open_interest < cfg.runner_lock_min_open_interest:
+            continue
+        if c.spread > cfg.runner_lock_max_spread_dollars:
+            continue
+        if (c.spread / c.mid) > cfg.runner_lock_max_spread_pct_of_mid:
             continue
         if c.bid >= position.entry_fill_price:
             candidates.append(c)

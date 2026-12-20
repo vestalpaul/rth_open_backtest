@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Literal, cast
 
 import numpy as np
@@ -359,6 +359,15 @@ def add_trading_days(start_date: date | str, trading_days: int) -> date:
     return cur
 
 
+def trading_session_dte(as_of_date: date, expiration: date) -> int:
+    """Count integer weekday trading sessions from ``as_of_date`` to ``expiration``."""
+    if expiration < as_of_date:
+        return -1
+    if expiration == as_of_date:
+        return 0
+    return int(np.busday_count(as_of_date.isoformat(), expiration.isoformat()))
+
+
 def trading_days_to_expiry(
     as_of_et: pd.Timestamp | datetime | str,
     expiration: date | str,
@@ -408,6 +417,21 @@ def years_to_expiry(
     if trading_days_per_year <= 0.0:
         raise ValueError("trading_days_per_year must be positive")
     return trading_days_to_expiry(as_of_et, expiration) / float(trading_days_per_year)
+
+
+def calendar_years_to_expiry(
+    as_of_et: pd.Timestamp | datetime | str,
+    expiration: date | str,
+) -> float:
+    """Convert remaining calendar time to ``expiration`` 16:00 ET close using 365 days/year."""
+    ts = to_et_timestamp(as_of_et)
+    exp_date = (
+        expiration
+        if isinstance(expiration, date) and not isinstance(expiration, datetime)
+        else cast(pd.Timestamp, pd.Timestamp(expiration)).date()
+    )
+    exp_close = to_et_timestamp(datetime.combine(exp_date, time(16, 0, 0)))
+    return max(0.0, (exp_close - ts).total_seconds() / (365.0 * 86400.0))
 
 
 def compute_causal_daily_hv(

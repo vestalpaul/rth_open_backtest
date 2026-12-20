@@ -24,10 +24,12 @@ from rth_backtest.options.chain_store import (
     CausalSyntheticChainAdapter,
     OptionChainPort,
     OptionChainSnapshot,
+    OptionContract,
 )
 from rth_backtest.options.pricing import (
     OptionRight,
     bs_price,
+    calendar_years_to_expiry,
     compute_causal_daily_hv,
     to_et_timestamp,
     years_to_expiry,
@@ -53,7 +55,8 @@ from rth_backtest.strategies.institutional_short_dte.profile_and_execution impor
     evaluate_profit_scaling,
     evaluate_three_layer_stops,
     evaluate_time_gate,
-    select_option_contract,
+    rth_minutes_between,
+    select_option_contract_with_reason,
 )
 from rth_backtest.strategies.institutional_short_dte.regime import (
     GexRegimeState,
@@ -102,6 +105,10 @@ class _ActiveExecutionState:
     time_to_t1_minutes: float | None = None
     locked_short_credit: float = 0.0
     tranche_events: list[str] = field(default_factory=list)
+    last_valid_iv: float = 0.25
+    last_valid_short_iv: float = 0.25
+    last_valid_iv_date: date = date(1970, 1, 1)
+    last_valid_half_spread: float = 0.01
 
 
 @dataclass
@@ -467,6 +474,89 @@ def _compute_expiration_intrinsic(pos: OpenOptionPosition, spot: float) -> float
     return float(max(0.0, long_int - short_int))
 
 
+def _has_valid_contract_quote(contract: OptionContract | None) -> bool:
+    """Return True iff ``contract`` carries finite, non-zero-ask quotes."""
+    if contract is None:
+        return False
+    if not (
+        math.isfinite(contract.bid)
+        and math.isfinite(contract.ask)
+        and math.isfinite(contract.mid)
+    ):
+        return False
+    if contract.bid < 0.0 or contract.ask <= 0.0 or contract.mid <= 0.0:
+        return False
+    return contract.ask >= contract.bid
+
+
+def _extract_chain_em_inputs(
+    chain: OptionChainSnapshot,
+    spot: float,
+    fallback_iv: float,
+) -> tuple[float, dict[float, float] | None]:
+    """Extract nearest-ATM 1-trading-DTE straddle mid and ATM IV from live chain contracts."""
+    if not chain.contracts or spot <= 0.0:
+        return fallback_iv, None
+
+    as_of_d = to_et_timestamp(chain.as_of_et).date()
+    as_of_iso = as_of_d.isoformat()
+    dte_cache: dict[date, int] = {}
+
+    def _trad_dte(exp: date) -> int:
+        cached = dte_cache.get(exp)
+        if cached is None:
+            cached = (
+                0
+                if exp <= as_of_d
+                else max(0, int(np.busday_count(as_of_iso, exp.isoformat())))
+            )
+            dte_cache[exp] = cached
+        return cached
+
+    valid = [c for c in chain.contracts if _has_valid_contract_quote(c) and c.mid > 0.0]
+    if not valid:
+        return fallback_iv, None
+
+    one_dte = [c for c in valid if _trad_dte(c.expiration) == 1]
+    straddle_map: dict[float, float] | None = None
+    if one_dte:
+        target_exp = min(c.expiration for c in one_dte)
+        exp_pool = [c for c in one_dte if c.expiration == target_exp]
+        calls_by_strike: dict[float, OptionContract] = {}
+        puts_by_strike: dict[float, OptionContract] = {}
+        for c in exp_pool:
+            key = round(c.strike, 4)
+            if c.right == "C" and key not in calls_by_strike:
+                calls_by_strike[key] = c
+            elif c.right == "P" and key not in puts_by_strike:
+                puts_by_strike[key] = c
+        common_strikes = [k for k in calls_by_strike if k in puts_by_strike]
+        if common_strikes:
+            atm_key = min(common_strikes, key=lambda k: (abs(k - spot), k))
+            straddle_mid = calls_by_strike[atm_key].mid + puts_by_strike[atm_key].mid
+            if math.isfinite(straddle_mid) and straddle_mid > 0.0:
+                straddle_map = {1.0: float(straddle_mid)}
+
+    iv_pool = [c for c in one_dte if math.isfinite(c.iv) and c.iv > 0.0]
+    if not iv_pool:
+        iv_pool = [
+            c for c in valid if _trad_dte(c.expiration) >= 1 and math.isfinite(c.iv) and c.iv > 0.0
+        ]
+    if not iv_pool:
+        iv_pool = [c for c in valid if math.isfinite(c.iv) and c.iv > 0.0]
+
+    resolved_iv = fallback_iv
+    if iv_pool:
+        best_strike = min(iv_pool, key=lambda c: (abs(c.strike - spot), c.strike)).strike
+        atm_ivs = [c.iv for c in iv_pool if math.isclose(c.strike, best_strike, abs_tol=1e-4)]
+        if atm_ivs:
+            mean_iv = sum(atm_ivs) / float(len(atm_ivs))
+            if math.isfinite(mean_iv) and mean_iv > 0.0:
+                resolved_iv = float(mean_iv)
+
+    return resolved_iv, straddle_map
+
+
 def _mark_position_quotes(
     pos: OpenOptionPosition,
     chain: OptionChainSnapshot,
@@ -474,13 +564,19 @@ def _mark_position_quotes(
     as_of_et: pd.Timestamp,
     spot_price: float,
     entry_iv: float,
+    short_entry_iv: float | None = None,
     risk_free_rate: float = 0.045,
     dividend_yield: float = 0.0,
     min_half_spread: float = 0.01,
     spread_pct_of_mid: float = 0.002,
+    use_calendar_time: bool = False,
 ) -> tuple[float, float, float]:
     """Return ``(mark_mid, mark_bid, current_iv)`` with causal ``bs_price`` fallback."""
-    t_rem = years_to_expiry(as_of_et, pos.expiration)
+    t_rem = (
+        calendar_years_to_expiry(as_of_et, pos.expiration)
+        if use_calendar_time
+        else years_to_expiry(as_of_et, pos.expiration)
+    )
 
     def _reprice_missing_leg(
         strike: float, iv_fallback: float
@@ -505,8 +601,9 @@ def _mark_position_quotes(
         return mid, bid, ask, iv_use
 
     long_c = chain.find_contract(pos.right, pos.long_strike, pos.expiration)
-    if long_c is not None:
-        long_mid, long_bid, long_iv = long_c.mid, long_c.bid, long_c.iv
+    if long_c is not None and _has_valid_contract_quote(long_c):
+        long_mid, long_bid = long_c.mid, long_c.bid
+        long_iv = long_c.iv if (math.isfinite(long_c.iv) and long_c.iv > 0.0) else entry_iv
     else:
         long_mid, long_bid, _, long_iv = _reprice_missing_leg(pos.long_strike, entry_iv)
 
@@ -514,10 +611,19 @@ def _mark_position_quotes(
         return long_mid, long_bid, long_iv
 
     short_c = chain.find_contract(pos.right, pos.short_strike, pos.expiration)
-    if short_c is not None:
+    if short_c is not None and _has_valid_contract_quote(short_c):
         short_mid, short_ask = short_c.mid, short_c.ask
     else:
-        short_mid, _, short_ask, _ = _reprice_missing_leg(pos.short_strike, long_iv)
+        short_iv_fb = (
+            short_entry_iv
+            if (
+                short_entry_iv is not None
+                and math.isfinite(short_entry_iv)
+                and short_entry_iv > 0.0
+            )
+            else long_iv
+        )
+        short_mid, _, short_ask, _ = _reprice_missing_leg(pos.short_strike, short_iv_fb)
 
     spread_mid = max(0.0, long_mid - short_mid)
     spread_bid = max(0.0, long_bid - short_ask)
@@ -555,6 +661,11 @@ class InstitutionalShortDteRunner:
             spread_pct_of_mid=0.002,
         )
 
+    def _effective_dividend_yield(self, *, use_calendar_time: bool) -> float:
+        if use_calendar_time and self.config.layer1.dividend_yield == 0.0:
+            return self.config.layer1.historical_dividend_yield
+        return self.config.layer1.dividend_yield
+
     def _mark_position_at(
         self,
         act: _ActiveExecutionState,
@@ -564,15 +675,19 @@ class InstitutionalShortDteRunner:
         causal_iv: float,
         chain: OptionChainSnapshot | None = None,
     ) -> tuple[float, float, float]:
+        is_hist = not isinstance(self.chain_port, CausalSyntheticChainAdapter)
+        div_y = self._effective_dividend_yield(use_calendar_time=is_hist)
         if chain is not None:
             return _mark_position_quotes(
                 act.position,
                 chain,
                 as_of_et=as_of_et,
                 spot_price=spot_px,
-                entry_iv=act.entry_iv,
+                entry_iv=act.last_valid_iv if is_hist else act.entry_iv,
+                short_entry_iv=act.last_valid_short_iv if is_hist else None,
                 risk_free_rate=self.config.layer1.risk_free_rate,
-                dividend_yield=self.config.layer1.dividend_yield,
+                dividend_yield=div_y,
+                use_calendar_time=is_hist,
             )
         if isinstance(self.chain_port, CausalSyntheticChainAdapter):
             empty_snap = OptionChainSnapshot(
@@ -591,6 +706,7 @@ class InstitutionalShortDteRunner:
                 dividend_yield=self.chain_port.dividend_yield,
                 min_half_spread=self.chain_port.min_half_spread,
                 spread_pct_of_mid=self.chain_port.spread_pct_of_mid,
+                use_calendar_time=False,
             )
         snap = self.chain_port.get_chain(
             sym,
@@ -605,10 +721,66 @@ class InstitutionalShortDteRunner:
             snap,
             as_of_et=as_of_et,
             spot_price=spot_px,
-            entry_iv=act.entry_iv,
+            entry_iv=act.last_valid_iv,
+            short_entry_iv=act.last_valid_short_iv,
             risk_free_rate=self.config.layer1.risk_free_rate,
-            dividend_yield=self.config.layer1.dividend_yield,
+            dividend_yield=div_y,
+            use_calendar_time=True,
         )
+
+    def _check_intrabar_stop_hit(
+        self,
+        act: _ActiveExecutionState,
+        *,
+        intra_ts: pd.Timestamp,
+        intra_spot: float,
+        i_mid: float,
+        i_bid: float,
+        i_iv: float,
+        hard_pct: float,
+        vix_close: float | None,
+        risk_tracker: SessionRiskTracker,
+    ) -> tuple[TradeRecord, TradeTelemetryRecord] | None:
+        intra_dec = evaluate_three_layer_stops(
+            act.position,
+            as_of_et=intra_ts,
+            current_mark_mid=i_mid,
+            current_bid=i_bid,
+            spot_5m_close=None,
+            is_5m_bar_close=False,
+            execution_vehicle=self.config.execution_vehicle,
+            calendar_gate=None,
+            config=self.config.risk,
+            update_excursions=False,
+        )
+        eff_intra_mark = i_mid + act.position.locked_short_credit_per_share
+        hard_limit = act.position.entry_fill_price * (1.0 + hard_pct) + 1e-9
+        be_protected_hard = (
+            intra_dec.triggered
+            and intra_dec.layer == "BREAKEVEN_STOP"
+            and eff_intra_mark <= hard_limit
+        )
+        if intra_dec.triggered and (
+            intra_dec.layer == "HARD_PREMIUM_STOP" or be_protected_hard
+        ):
+            unrealized_pct = (
+                (eff_intra_mark - act.position.entry_fill_price) / act.position.entry_fill_price
+                if act.position.entry_fill_price > 0.0
+                else 0.0
+            )
+            act.position.mae_pct = min(act.position.mae_pct, unrealized_pct)
+            return self._finalize_position(
+                act,
+                exit_ts_et=intra_ts,
+                exit_price=intra_dec.exit_limit_price,
+                exit_spot=intra_spot,
+                exit_iv=i_iv,
+                vix_exit=vix_close if vix_close is not None else act.vix_entry,
+                exit_reason=intra_dec.layer,
+                is_full_stop=intra_dec.is_full_stop,
+                risk_tracker=risk_tracker,
+            )
+        return None
 
     def _finalize_position(
         self,
@@ -646,8 +818,9 @@ class InstitutionalShortDteRunner:
         realized_pnl_pct = (realized_pnl_usd / entry_cost) if entry_cost > 0.0 else 0.0
         risk_budget = max(1e-6, active.risk_budget_usd)
         r_mult = realized_pnl_usd / risk_budget
+        weighted_exit_num_total = active.weighted_exit_num + (active.locked_short_credit / mult)
         weighted_exit_mid = (
-            active.weighted_exit_num / float(active.weighted_exit_den)
+            weighted_exit_num_total / float(active.weighted_exit_den)
             if active.weighted_exit_den > 0
             else exit_price
         )
@@ -674,12 +847,12 @@ class InstitutionalShortDteRunner:
             else exit_reason
         )
         bars_held = max(
-            1, int(round((exit_ts_et - pos.entry_timestamp_et).total_seconds() / 300.0))
+            1, int(round(rth_minutes_between(pos.entry_timestamp_et, exit_ts_et) / 5.0))
         )
         trade_rec = TradeRecord(
             symbol=pos.symbol,
             direction="long" if pos.direction == "CALL" else "short",
-            session_date=pos.entry_timestamp_et.date().isoformat(),
+            session_date=exit_ts_et.date().isoformat(),
             trigger_time=active.signal.timestamp_et,
             entry_time=pos.entry_timestamp_et,
             exit_time=exit_ts_et,
@@ -1122,73 +1295,220 @@ class InstitutionalShortDteRunner:
                     continue
 
                 # Intrabar HARD_PREMIUM_STOP check on 1m bars or adverse 5m wick before bar close.
-                intra_points: list[tuple[pd.Timestamp, float]] = []
-                if sym in sym_1m_arrays:
-                    m1 = sym_1m_arrays[sym]
-                    lo_i = int(np.searchsorted(m1.ts_ns, bar_ts_ns, side="left"))
-                    hi_i = int(np.searchsorted(m1.ts_ns, bar_close_ns, side="left"))
-                    m1_px = m1.highs if act.position.direction == "PUT" else m1.lows
-                    for j in range(lo_i, hi_i):
-                        intra_points.append((m1.close_ts_et[j], float(m1_px[j])))
-                if not intra_points:
-                    intra_spot = bar_high if act.position.direction == "PUT" else bar_low
-                    intra_points.append(
-                        (
-                            to_et_timestamp(
-                                cast(pd.Timestamp, bar_close_et - pd.Timedelta(seconds=1))
-                            ),
-                            intra_spot,
-                        )
-                    )
-
                 hard_pct = (
                     self.config.risk.put_hard_premium_stop_pct
                     if act.position.direction == "PUT"
                     else self.config.risk.call_hard_premium_stop_pct
                 )
                 closed_intrabar = False
-                for intra_ts, intra_spot in intra_points:
-                    i_mid, i_bid, i_iv = self._mark_position_at(
-                        act, sym, intra_ts, intra_spot, causal_iv
-                    )
-                    intra_dec = evaluate_three_layer_stops(
-                        act.position,
-                        as_of_et=intra_ts,
-                        current_mark_mid=i_mid,
-                        current_bid=i_bid,
-                        spot_5m_close=None,
-                        is_5m_bar_close=False,
-                        execution_vehicle=self.config.execution_vehicle,
-                        calendar_gate=None,
-                        config=self.config.risk,
-                    )
-                    eff_intra_mark = i_mid + act.position.locked_short_credit_per_share
-                    hard_limit = act.position.entry_fill_price * (1.0 + hard_pct) + 1e-9
-                    be_protected_hard = (
-                        intra_dec.triggered
-                        and intra_dec.layer == "BREAKEVEN_STOP"
-                        and eff_intra_mark <= hard_limit
-                    )
-                    if intra_dec.triggered and (
-                        intra_dec.layer == "HARD_PREMIUM_STOP" or be_protected_hard
-                    ):
-                        t_rec, tel_rec = self._finalize_position(
+
+                if isinstance(self.chain_port, CausalSyntheticChainAdapter):
+                    intra_points: list[tuple[pd.Timestamp, float]] = []
+                    if sym in sym_1m_arrays:
+                        m1 = sym_1m_arrays[sym]
+                        lo_i = int(np.searchsorted(m1.ts_ns, bar_ts_ns, side="left"))
+                        hi_i = int(np.searchsorted(m1.ts_ns, bar_close_ns, side="left"))
+                        m1_px = m1.highs if act.position.direction == "PUT" else m1.lows
+                        for j in range(lo_i, hi_i):
+                            intra_points.append((m1.close_ts_et[j], float(m1_px[j])))
+                    if not intra_points:
+                        intra_spot = bar_high if act.position.direction == "PUT" else bar_low
+                        intra_points.append(
+                            (
+                                to_et_timestamp(
+                                    cast(pd.Timestamp, bar_close_et - pd.Timedelta(seconds=1))
+                                ),
+                                intra_spot,
+                            )
+                        )
+                    for intra_ts, intra_spot in intra_points:
+                        i_mid, i_bid, i_iv = self._mark_position_at(
+                            act, sym, intra_ts, intra_spot, causal_iv
+                        )
+                        hit = self._check_intrabar_stop_hit(
                             act,
-                            exit_ts_et=intra_ts,
-                            exit_price=intra_dec.exit_limit_price,
-                            exit_spot=intra_spot,
-                            exit_iv=i_iv,
-                            vix_exit=vix_close if vix_close is not None else act.vix_entry,
-                            exit_reason=intra_dec.layer,
-                            is_full_stop=intra_dec.is_full_stop,
+                            intra_ts=intra_ts,
+                            intra_spot=intra_spot,
+                            i_mid=i_mid,
+                            i_bid=i_bid,
+                            i_iv=i_iv,
+                            hard_pct=hard_pct,
+                            vix_close=vix_close,
                             risk_tracker=risk_tracker,
                         )
+                        if hit is not None:
+                            t_rec, tel_rec = hit
+                            accepted_trades.append(t_rec)
+                            telemetry_records.append(tel_rec)
+                            current_equity += t_rec.net_pnl
+                            del active_positions[sym]
+                            closed_intrabar = True
+                            break
+                elif sym in sym_1m_arrays:
+                    m1 = sym_1m_arrays[sym]
+                    lo_i = int(np.searchsorted(m1.ts_ns, bar_ts_ns, side="left"))
+                    hi_i = int(np.searchsorted(m1.ts_ns, bar_close_ns, side="left"))
+                    if lo_i < hi_i:
+                        m1_px = m1.highs if act.position.direction == "PUT" else m1.lows
+                        for j in range(lo_i, hi_i):
+                            m1_close_ts = m1.close_ts_et[j]
+                            m1_adverse_spot = float(m1_px[j])
+                            snap_1m = self.chain_port.get_chain(
+                                sym,
+                                m1_close_ts,
+                                m1_adverse_spot,
+                                causal_iv=causal_iv,
+                                min_dte=0,
+                                max_dte=14,
+                            )
+                            if snap_1m.contracts and snap_1m.as_of_et == m1_close_ts:
+                                i_mid, i_bid, i_iv = _mark_position_quotes(
+                                    act.position,
+                                    snap_1m,
+                                    as_of_et=m1_close_ts,
+                                    spot_price=m1_adverse_spot,
+                                    entry_iv=act.last_valid_iv,
+                                    short_entry_iv=act.last_valid_short_iv,
+                                    risk_free_rate=self.config.layer1.risk_free_rate,
+                                    dividend_yield=self._effective_dividend_yield(
+                                        use_calendar_time=True
+                                    ),
+                                    min_half_spread=act.last_valid_half_spread,
+                                    use_calendar_time=True,
+                                )
+                            elif (
+                                self.config.risk.historical_intrabar_bs_reprice
+                                and act.last_valid_iv_date == bar_date
+                            ):
+                                empty_snap = OptionChainSnapshot(
+                                    as_of_et=m1_close_ts,
+                                    underlying=sym,
+                                    spot_price=m1_adverse_spot,
+                                    contracts=(),
+                                )
+                                i_mid, i_bid, i_iv = _mark_position_quotes(
+                                    act.position,
+                                    empty_snap,
+                                    as_of_et=m1_close_ts,
+                                    spot_price=m1_adverse_spot,
+                                    entry_iv=act.last_valid_iv,
+                                    short_entry_iv=act.last_valid_short_iv,
+                                    risk_free_rate=self.config.layer1.risk_free_rate,
+                                    dividend_yield=self._effective_dividend_yield(
+                                        use_calendar_time=True
+                                    ),
+                                    min_half_spread=act.last_valid_half_spread,
+                                    use_calendar_time=True,
+                                )
+                            else:
+                                continue
+                            hit = self._check_intrabar_stop_hit(
+                                act,
+                                intra_ts=m1_close_ts,
+                                intra_spot=m1_adverse_spot,
+                                i_mid=i_mid,
+                                i_bid=i_bid,
+                                i_iv=i_iv,
+                                hard_pct=hard_pct,
+                                vix_close=vix_close,
+                                risk_tracker=risk_tracker,
+                            )
+                            if hit is not None:
+                                t_rec, tel_rec = hit
+                                accepted_trades.append(t_rec)
+                                telemetry_records.append(tel_rec)
+                                current_equity += t_rec.net_pnl
+                                del active_positions[sym]
+                                closed_intrabar = True
+                                break
+                    elif (
+                        self.config.risk.historical_intrabar_bs_reprice
+                        and act.last_valid_iv_date == bar_date
+                    ):
+                        intra_ts = to_et_timestamp(
+                            cast(pd.Timestamp, bar_close_et - pd.Timedelta(seconds=1))
+                        )
+                        intra_spot = bar_high if act.position.direction == "PUT" else bar_low
+                        empty_snap = OptionChainSnapshot(
+                            as_of_et=intra_ts,
+                            underlying=sym,
+                            spot_price=intra_spot,
+                            contracts=(),
+                        )
+                        i_mid, i_bid, i_iv = _mark_position_quotes(
+                            act.position,
+                            empty_snap,
+                            as_of_et=intra_ts,
+                            spot_price=intra_spot,
+                            entry_iv=act.last_valid_iv,
+                            short_entry_iv=act.last_valid_short_iv,
+                            risk_free_rate=self.config.layer1.risk_free_rate,
+                            dividend_yield=self._effective_dividend_yield(use_calendar_time=True),
+                            min_half_spread=act.last_valid_half_spread,
+                            use_calendar_time=True,
+                        )
+                        hit = self._check_intrabar_stop_hit(
+                            act,
+                            intra_ts=intra_ts,
+                            intra_spot=intra_spot,
+                            i_mid=i_mid,
+                            i_bid=i_bid,
+                            i_iv=i_iv,
+                            hard_pct=hard_pct,
+                            vix_close=vix_close,
+                            risk_tracker=risk_tracker,
+                        )
+                        if hit is not None:
+                            t_rec, tel_rec = hit
+                            accepted_trades.append(t_rec)
+                            telemetry_records.append(tel_rec)
+                            current_equity += t_rec.net_pnl
+                            del active_positions[sym]
+                            closed_intrabar = True
+                elif (
+                    self.config.risk.historical_intrabar_bs_reprice
+                    and act.last_valid_iv_date == bar_date
+                ):
+                    intra_ts = to_et_timestamp(
+                        cast(pd.Timestamp, bar_close_et - pd.Timedelta(seconds=1))
+                    )
+                    intra_spot = bar_high if act.position.direction == "PUT" else bar_low
+                    empty_snap = OptionChainSnapshot(
+                        as_of_et=intra_ts,
+                        underlying=sym,
+                        spot_price=intra_spot,
+                        contracts=(),
+                    )
+                    i_mid, i_bid, i_iv = _mark_position_quotes(
+                        act.position,
+                        empty_snap,
+                        as_of_et=intra_ts,
+                        spot_price=intra_spot,
+                        entry_iv=act.last_valid_iv,
+                        short_entry_iv=act.last_valid_short_iv,
+                        risk_free_rate=self.config.layer1.risk_free_rate,
+                        dividend_yield=self._effective_dividend_yield(use_calendar_time=True),
+                        min_half_spread=act.last_valid_half_spread,
+                        use_calendar_time=True,
+                    )
+                    hit = self._check_intrabar_stop_hit(
+                        act,
+                        intra_ts=intra_ts,
+                        intra_spot=intra_spot,
+                        i_mid=i_mid,
+                        i_bid=i_bid,
+                        i_iv=i_iv,
+                        hard_pct=hard_pct,
+                        vix_close=vix_close,
+                        risk_tracker=risk_tracker,
+                    )
+                    if hit is not None:
+                        t_rec, tel_rec = hit
                         accepted_trades.append(t_rec)
                         telemetry_records.append(tel_rec)
                         current_equity += t_rec.net_pnl
                         del active_positions[sym]
                         closed_intrabar = True
-                        break
                 if closed_intrabar:
                     continue
 
@@ -1203,6 +1523,25 @@ class InstitutionalShortDteRunner:
                 mark_mid, mark_bid, mark_iv = self._mark_position_at(
                     act, sym, bar_close_et, spot, causal_iv, chain=chain
                 )
+                long_q = chain.find_contract(
+                    act.position.right, act.position.long_strike, act.position.expiration
+                )
+                if long_q is not None and _has_valid_contract_quote(long_q):
+                    if math.isfinite(mark_iv) and mark_iv > 0.0:
+                        act.last_valid_iv = mark_iv
+                    act.last_valid_iv_date = bar_date
+                    half_sp = max(0.01, long_q.half_spread)
+                    if act.position.short_strike is not None:
+                        short_q = chain.find_contract(
+                            act.position.right,
+                            act.position.short_strike,
+                            act.position.expiration,
+                        )
+                        if short_q is not None and _has_valid_contract_quote(short_q):
+                            half_sp = max(half_sp, short_q.half_spread)
+                            if math.isfinite(short_q.iv) and short_q.iv > 0.0:
+                                act.last_valid_short_iv = short_q.iv
+                    act.last_valid_half_spread = half_sp
                 stop_dec = evaluate_three_layer_stops(
                     act.position,
                     as_of_et=bar_close_et,
@@ -1254,9 +1593,9 @@ class InstitutionalShortDteRunner:
                             act.tranche_events.append("T1_BE")
                         if scale.tranche == "T1":
                             act.position.t1_done = True
-                            act.time_to_t1_minutes = (
-                                bar_close_et - act.position.entry_timestamp_et
-                            ).total_seconds() / 60.0
+                            act.time_to_t1_minutes = rth_minutes_between(
+                                act.position.entry_timestamp_et, bar_close_et
+                            )
                         else:
                             act.position.t2_done = True
                         if scale.move_stop_to_breakeven:
@@ -1291,6 +1630,17 @@ class InstitutionalShortDteRunner:
                         act.position.runner_lock_active = True
                         act.position.short_strike = lock_order.short_strike
                         act.position.locked_short_credit_per_share = lock_order.short_leg_bid
+                        locked_short_c = chain.find_contract(
+                            act.position.right,
+                            lock_order.short_strike,
+                            act.position.expiration,
+                        )
+                        if (
+                            locked_short_c is not None
+                            and math.isfinite(locked_short_c.iv)
+                            and locked_short_c.iv > 0.0
+                        ):
+                            act.last_valid_short_iv = locked_short_c.iv
                         credit_usd = (
                             lock_order.short_leg_bid
                             * float(lock_order.contracts)
@@ -1379,10 +1729,12 @@ class InstitutionalShortDteRunner:
                 chain, config=self.config.layer1, vix_value=vix_close
             )
             prior_close = prior_close_by_sym_date.get((sym, sess_str), spot)
+            em_iv, em_straddle_map = _extract_chain_em_inputs(chain, spot, causal_iv)
             em_envs = compute_expected_move_envelopes(
                 prior_close,
-                causal_iv,
+                em_iv,
                 horizons=(1.0, 2.0),
+                atm_straddle_mid_by_horizon=em_straddle_map,
                 config=self.config.layer1,
             )
             em_1d = em_envs[1.0].em_1sigma
@@ -1442,6 +1794,23 @@ class InstitutionalShortDteRunner:
                     or vix_close > self.config.layer1.max_vix_entry
                 ):
                     l1_reject_reason = "VIX_ABOVE_MAX"
+                elif (
+                    self.config.layer1.require_positive_gex_pin_alignment
+                    and gex_state.regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+                ):
+                    pin_center = (
+                        gex_state.intraday_max_pain
+                        if gex_state.intraday_max_pain is not None
+                        else gex_state.gamma_flip
+                    )
+                    if pin_center is not None and math.isfinite(pin_center):
+                        deadband = self.config.layer1.pin_alignment_deadband_dollars
+                        against_pin = (
+                            (sig.direction == "PUT" and spot < pin_center - deadband)
+                            or (sig.direction == "CALL" and spot > pin_center + deadband)
+                        )
+                        if against_pin:
+                            l1_reject_reason = "POSITIVE_GEX_AGAINST_PIN"
                 if l1_reject_reason is not None:
                     rejected_trades.append(
                         RejectedTradeRecord(
@@ -1499,8 +1868,29 @@ class InstitutionalShortDteRunner:
                     continue
                 if ladder.driver_tag == "INSIDE_HVN" and not self.config.shadow_mode_log_inside_hvn:
                     continue
+                if (
+                    sig.direction == "PUT"
+                    and self.config.layer3.require_put_gex_wall_magnet
+                    and not ladder.has_gex_wall_magnet
+                ):
+                    rejected_trades.append(
+                        RejectedTradeRecord(
+                            symbol=sym,
+                            direction="short",
+                            session_date=sess_str,
+                            entry_time=bar_close_et,
+                            exit_time=bar_close_et,
+                            session_rvol=sig.rvol_5m,
+                            vwap_dist_atr=0.0,
+                            hypothetical_r=0.0,
+                            hypothetical_net_pnl=0.0,
+                            entry_notional=0.0,
+                            reject_reason="NO_GEX_WALL_MAGNET",
+                        )
+                    )
+                    continue
 
-                plan = select_option_contract(
+                plan, plan_reason = select_option_contract_with_reason(
                     symbol=sym,
                     direction=sig.direction,
                     chain=chain,
@@ -1510,14 +1900,31 @@ class InstitutionalShortDteRunner:
                     target_t2=ladder.t2,
                 )
                 if plan is None:
+                    rejected_trades.append(
+                        RejectedTradeRecord(
+                            symbol=sym,
+                            direction="long" if sig.direction == "CALL" else "short",
+                            session_date=sess_str,
+                            entry_time=bar_close_et,
+                            exit_time=bar_close_et,
+                            session_rvol=sig.rvol_5m,
+                            vwap_dist_atr=0.0,
+                            hypothetical_r=0.0,
+                            hypothetical_net_pnl=0.0,
+                            entry_notional=0.0,
+                            reject_reason=plan_reason,
+                        )
+                    )
                     continue
 
                 t_gate = evaluate_time_gate(
                     bar_close_et,
                     dte_calendar=plan.dte_calendar,
+                    dte_trading_sessions=plan.dte_trading_sessions,
                     execution_vehicle=self.config.execution_vehicle,
                     is_a_plus_lvn_avwap=(
-                        ladder.driver_tag == "AVWAP_LIQ_LVN" and ladder.traverses_lvn
+                        ladder.driver_tag in ("AVWAP_LIQ_LVN", "AVWAP_LIQ_LVN_WALL_MAGNET")
+                        and ladder.traverses_lvn
                     ),
                     calendar_gate=cal_gate,
                     config=self.config.risk,
@@ -1612,6 +2019,7 @@ class InstitutionalShortDteRunner:
                     gex_regime=gex_state.regime,
                     entry_limit_price=plan.entry_limit_price,
                     config=self.config,
+                    has_gex_wall_magnet=ladder.has_gex_wall_magnet,
                 )
                 if not sizing.accepted:
                     rejected_trades.append(
@@ -1651,11 +2059,36 @@ class InstitutionalShortDteRunner:
                     chart_invalidation_level=sig.chart_invalidation_level,
                     t1_price=ladder.t1,
                     t2_price=ladder.t2,
+                    max_hold_minutes=plan.intended_max_hold_minutes,
+                    dte_trading_at_entry=plan.dte_trading_sessions,
                 )
                 legs_mult = 2 if plan.position_spec.short_strike is not None else 1
                 entry_comm = (
                     float(sizing.contracts * legs_mult) * self.config.risk.commission_per_contract
                 )
+                entry_half_spreads = [
+                    leg.contract.half_spread
+                    for leg in plan.position_spec.legs
+                    if math.isfinite(leg.contract.half_spread)
+                ]
+                init_half_spread = max(0.01, max(entry_half_spreads, default=0.01))
+                init_iv = (
+                    plan.position_spec.entry_iv
+                    if (
+                        math.isfinite(plan.position_spec.entry_iv)
+                        and plan.position_spec.entry_iv > 0.0
+                    )
+                    else causal_iv
+                )
+                init_short_iv = init_iv
+                for leg in plan.position_spec.legs:
+                    if (
+                        leg.side == "sell"
+                        and math.isfinite(leg.contract.iv)
+                        and leg.contract.iv > 0.0
+                    ):
+                        init_short_iv = leg.contract.iv
+                        break
                 active_positions[sym] = _ActiveExecutionState(
                     position=pos,
                     signal=sig,
@@ -1669,6 +2102,10 @@ class InstitutionalShortDteRunner:
                     risk_budget_usd=sizing.max_debit_usd,
                     spot_entry=spot,
                     total_commission_usd=entry_comm,
+                    last_valid_iv=init_iv,
+                    last_valid_short_iv=init_short_iv,
+                    last_valid_iv_date=bar_close_et.date(),
+                    last_valid_half_spread=init_half_spread,
                 )
                 peak_concurrent = max(peak_concurrent, len(active_positions))
                 break

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
 
 import backtest_rth_reversal
+import download_thetadata_chains
 import walk_forward_sweep
 from rth_backtest.analytics import PortfolioConfig
 from rth_backtest.bar_store import ET_TZ, RthBarStore
@@ -636,4 +639,484 @@ def test_historical_chain_naive_et_no_lookahead_and_bs_finite_validation(tmp_pat
             bs_price(100.0, 100.0, 0.05, bad_val, 0.25, "C")
         with pytest.raises(ValueError, match="dividend_yield"):
             bs_price(100.0, 100.0, 0.05, 0.045, 0.25, "C", dividend_yield=bad_val)
+
+
+def test_historical_chain_quote_hygiene_ratio_and_same_session_guard(tmp_path: Path) -> None:
+    """Drop NaN/non-positive-ask rows, preserve bid=0/ask=0.01, enforce valid ratio & same-day."""
+    d1 = date(2025, 5, 1)
+    d2 = date(2025, 5, 2)
+    exp = date(2025, 5, 9)
+
+    def _row(
+        ts_str: str,
+        strike: float,
+        *,
+        bid: float | None,
+        ask: float | None,
+        mid: float | None = None,
+        iv: float | None = 0.22,
+        delta: float | None = -0.35,
+        gamma: float | None = 0.03,
+        theta: float | None = -0.10,
+        vega: float | None = 0.20,
+        oi: float | None = 1200.0,
+        vol: float | None = 250.0,
+    ) -> dict[str, Any]:
+        return {
+            "as_of_et": ts_str,
+            "underlying": "SPY",
+            "spot_price": 500.0,
+            "expiration": exp.isoformat(),
+            "right": "P",
+            "strike": strike,
+            "bid": bid,
+            "ask": ask,
+            "mid": mid,
+            "iv": iv,
+            "delta": delta,
+            "gamma": gamma,
+            "theta": theta,
+            "vega": vega,
+            "open_interest": oi,
+            "volume": vol,
+        }
+
+    rows: list[dict[str, Any]] = [
+        # Day 1 16:00:00 valid close snapshot (also tests ask=max(bid, ask) and NaN Greeks/OI)
+        _row(
+            f"{d1.isoformat()} 16:00:00",
+            500.0,
+            bid=2.40,
+            ask=2.30,  # crossed ask clamped to 2.40
+            mid=float("nan"),  # falls back to 0.5*(bid+ask) = 2.40
+            iv=float("nan"),
+            delta=float("inf"),
+            gamma=float("-inf"),
+            theta=float("nan"),
+            vega=float("nan"),
+            oi=float("nan"),
+            vol=float("nan"),
+        ),
+        # Day 2 09:30:00: 70% NaN/bad rows (7 bad out of 10 -> 0.30 < min_valid_quote_ratio=0.5)
+        *[
+            _row(f"{d2.isoformat()} 09:30:00", 490.0 + k, bid=float("nan"), ask=0.50)
+            for k in range(4)
+        ],
+        *[_row(f"{d2.isoformat()} 09:30:00", 495.0 + k, bid=0.0, ask=0.0) for k in range(3)],
+        *[_row(f"{d2.isoformat()} 09:30:00", 500.0 + k, bid=1.95, ask=2.05) for k in range(3)],
+        # Day 2 09:35:00: 100% valid, includes deep-OTM bid=0.0, ask=0.01 AND dropped bad rows
+        _row(f"{d2.isoformat()} 09:35:00", 470.0, bid=0.0, ask=0.01, mid=0.0),
+        _row(f"{d2.isoformat()} 09:35:00", 500.0, bid=2.10, ask=2.20, mid=2.15),
+        _row(f"{d2.isoformat()} 09:35:00", 505.0, bid=3.10, ask=3.20, mid=3.15),
+    ]
+    pd.DataFrame(rows).to_csv(tmp_path / "SPY_chains.csv", index=False)
+
+    # Default min_valid_quote_ratio=0.5, same_session_only=True
+    hist = HistoricalChainFileAdapter(tmp_path)
+
+    # Day 1 16:00 sanitized cleanly
+    snap_d1 = hist.get_chain("SPY", to_et_timestamp(f"{d1.isoformat()} 16:00:00"), 500.0)
+    assert len(snap_d1.contracts) == 1
+    c_d1 = snap_d1.contracts[0]
+    assert c_d1.bid == pytest.approx(2.40)
+    assert c_d1.ask == pytest.approx(2.40)
+    assert c_d1.mid == pytest.approx(2.40)
+    assert c_d1.iv == pytest.approx(0.0)
+    assert c_d1.delta == pytest.approx(0.0)
+    assert c_d1.open_interest == 0
+    assert c_d1.volume == 0
+
+    # Day 2 09:30:00 was dropped (30% valid < 50%) AND same_session_only blocks Day 1 16:00 fallback
+    snap_d2_0930 = hist.get_chain("SPY", to_et_timestamp(f"{d2.isoformat()} 09:30:00"), 500.0)
+    assert snap_d2_0930.contracts == ()
+
+    # With same_session_only=False and no staleness cap, Day 2 09:30 falls back to Day 1 16:00
+    hist_cross = HistoricalChainFileAdapter(tmp_path, same_session_only=False)
+    snap_d2_cross = hist_cross.get_chain(
+        "SPY", to_et_timestamp(f"{d2.isoformat()} 09:30:00"), 500.0
+    )
+    assert snap_d2_cross.as_of_et == to_et_timestamp(f"{d1.isoformat()} 16:00:00")
+    assert len(snap_d2_cross.contracts) == 1
+
+    # Day 2 09:35:00 preserves deep-OTM bid=0.0, ask=0.01 (mid falls back from 0.0 -> 0.005)
+    snap_d2_0935 = hist.get_chain("SPY", to_et_timestamp(f"{d2.isoformat()} 09:35:00"), 500.0)
+    assert len(snap_d2_0935.contracts) == 3
+    deep_otm = snap_d2_0935.find_contract("P", 470.0, exp)
+    assert deep_otm is not None
+    assert deep_otm.bid == pytest.approx(0.0)
+    assert deep_otm.ask == pytest.approx(0.01)
+    assert deep_otm.mid == pytest.approx(0.005)
+
+
+def test_parquet_mmap_cache_bit_identical_and_invalidation(tmp_path: Path) -> None:
+    """Parquet cold compile vs warm mmap reload is bit-identical and auto-invalidates on change."""
+    d1 = date(2026, 6, 15)
+    d2 = date(2026, 6, 16)
+    exp1 = date(2026, 6, 16)
+    exp2 = date(2026, 6, 18)
+
+    def _make_rows(put_bid: float, put_ask: float, extra_strike: float | None = None) -> list[dict]:
+        rows: list[dict] = [
+            {
+                "as_of_et": to_et_timestamp(f"{d1.isoformat()} 09:35:00"),
+                "underlying": "SPY",
+                "spot_price": 500.0,
+                "expiration": exp1,
+                "right": "P",
+                "strike": 470.0,
+                "bid": 0.0,
+                "ask": 0.01,
+                "mid": 0.0,
+                "iv": 0.28,
+                "delta": -0.02,
+                "gamma": 0.001,
+                "theta": -0.05,
+                "vega": 0.02,
+                "open_interest": 2500,
+                "volume": 120,
+            },
+            {
+                "as_of_et": to_et_timestamp(f"{d1.isoformat()} 09:35:00"),
+                "underlying": "SPY",
+                "spot_price": 500.0,
+                "expiration": exp1,
+                "right": "P",
+                "strike": 500.0,
+                "bid": put_bid,
+                "ask": put_ask,
+                "mid": 0.5 * (put_bid + put_ask),
+                "iv": 0.21,
+                "delta": -0.49,
+                "gamma": 0.042,
+                "theta": -0.35,
+                "vega": 0.14,
+                "open_interest": 9000,
+                "volume": 1400,
+            },
+            {
+                "as_of_et": to_et_timestamp(f"{d2.isoformat()} 10:00:00"),
+                "underlying": "SPY",
+                "spot_price": 498.5,
+                "expiration": exp2,
+                "right": "C",
+                "strike": 500.0,
+                "bid": 2.40,
+                "ask": 2.50,
+                "mid": 2.45,
+                "iv": 0.195,
+                "delta": 0.46,
+                "gamma": 0.031,
+                "theta": -0.22,
+                "vega": 0.18,
+                "open_interest": 7500,
+                "volume": 950,
+            },
+        ]
+        if extra_strike is not None:
+            rows.append(
+                {
+                    "as_of_et": to_et_timestamp(f"{d1.isoformat()} 09:35:00"),
+                    "underlying": "SPY",
+                    "spot_price": 500.0,
+                    "expiration": exp1,
+                    "right": "C",
+                    "strike": extra_strike,
+                    "bid": 1.10,
+                    "ask": 1.20,
+                    "mid": 1.15,
+                    "iv": 0.20,
+                    "delta": 0.30,
+                    "gamma": 0.025,
+                    "theta": -0.18,
+                    "vega": 0.11,
+                    "open_interest": 4100,
+                    "volume": 300,
+                }
+            )
+        return rows
+
+    pq_path = tmp_path / "SPY_chains.parquet"
+    pd.DataFrame(_make_rows(2.10, 2.20)).to_parquet(pq_path, index=False)
+
+    # 1. Cold compile with mmap cache enabled.
+    ts_d1 = to_et_timestamp(f"{d1.isoformat()} 09:35:00")
+    ts_d2 = to_et_timestamp(f"{d2.isoformat()} 10:00:00")
+    cold_adapter = HistoricalChainFileAdapter(tmp_path, enable_mmap_cache=True)
+    snap_d1_cold = cold_adapter.get_chain("SPY", ts_d1, 500.0)
+    snap_d2_cold = cold_adapter.get_chain("SPY", ts_d2, 498.5)
+
+    cache_dir = tmp_path / ".chain_mmap_cache" / "SPY"
+    assert (cache_dir / "meta.json").is_file()
+    assert (cache_dir / "ts_ns.npy").is_file()
+    assert (cache_dir / "strike.npy").is_file()
+
+    # 2. Warm mmap reload in a new adapter instance is bit-identical.
+    warm_adapter = HistoricalChainFileAdapter(tmp_path, enable_mmap_cache=True)
+    snap_d1_warm = warm_adapter.get_chain("SPY", ts_d1, 500.0)
+    snap_d2_warm = warm_adapter.get_chain("SPY", ts_d2, 498.5)
+    assert snap_d1_warm == snap_d1_cold
+    assert snap_d2_warm == snap_d2_cold
+
+    # Deep-OTM quote preserved (bid=0.0, ask=0.01 -> mid=0.005) and O(1) find_contract works.
+    deep_otm = snap_d1_warm.find_contract("P", 470.0, exp1)
+    assert deep_otm is not None
+    assert deep_otm.bid == 0.0
+    assert deep_otm.ask == 0.01
+    assert deep_otm.mid == 0.005
+
+    atm_put = snap_d1_warm.find_contract("P", 500.0, exp1)
+    assert atm_put is not None
+    assert atm_put.bid == 2.10
+    assert atm_put.ask == 2.20
+    assert atm_put.iv == 0.21
+    assert atm_put.delta == -0.49
+    assert atm_put.gamma == 0.042
+    assert atm_put.theta == -0.35
+    assert atm_put.vega == 0.14
+
+    # 3. Modify Parquet file -> cache auto-invalidates and rebuilds with updated quotes.
+    pd.DataFrame(_make_rows(2.55, 2.65, extra_strike=505.0)).to_parquet(pq_path, index=False)
+    rebuilt_adapter = HistoricalChainFileAdapter(tmp_path, enable_mmap_cache=True)
+    snap_d1_new = rebuilt_adapter.get_chain(
+        "SPY", to_et_timestamp(f"{d1.isoformat()} 09:35:00"), 500.0
+    )
+    assert len(snap_d1_new.contracts) == 3
+    atm_put_new = snap_d1_new.find_contract("P", 500.0, exp1)
+    assert atm_put_new is not None
+    assert atm_put_new.bid == pytest.approx(2.55)
+    assert atm_put_new.ask == pytest.approx(2.65)
+    assert snap_d1_new.find_contract("C", 505.0, exp1) is not None
+
+
+def test_parquet_mmap_preserves_custom_dte_and_survives_triple_concurrent_ratio_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custom DTE survives mmap round-trip; 3 concurrent ratio locks & OSError meta writes pass."""
+    d1 = date(2026, 6, 15)
+    exp1 = date(2026, 6, 16)
+    ts_d1 = to_et_timestamp(f"{d1.isoformat()} 09:35:00")
+    rows = [
+        {
+            "as_of_et": ts_d1,
+            "underlying": "SPY",
+            "spot_price": 500.0,
+            "expiration": exp1,
+            "right": "P",
+            "strike": 500.0,
+            "bid": 2.10,
+            "ask": 2.20,
+            "mid": 2.15,
+            "iv": 0.21,
+            "delta": -0.49,
+            "gamma": 0.042,
+            "theta": -0.35,
+            "vega": 0.14,
+            "open_interest": 9000,
+            "volume": 1400,
+            "dte_calendar": 7,
+            "dte_trading": 4.5,
+        },
+        {
+            "as_of_et": ts_d1,
+            "underlying": "SPY",
+            "spot_price": 500.0,
+            "expiration": exp1,
+            "right": "C",
+            "strike": 505.0,
+            "bid": 0.0,
+            "ask": 0.05,
+            "mid": 0.025,
+            "iv": 0.20,
+            "delta": 0.30,
+            "gamma": 0.025,
+            "theta": -0.18,
+            "vega": 0.11,
+            "open_interest": 4100,
+            "volume": 300,
+            "dte_calendar": 7,
+            "dte_trading": 4.5,
+        },
+    ]
+    pq_path = tmp_path / "SPY_chains.parquet"
+    pd.DataFrame(rows).to_parquet(pq_path, index=False)
+
+    # 1. Cold compile writes schema v2 + custom DTE sidecar arrays.
+    a1 = HistoricalChainFileAdapter(tmp_path, min_valid_quote_ratio=0.0, enable_mmap_cache=True)
+    snap1_cold = a1.get_chain("SPY", ts_d1, 500.0, min_dte=0, max_dte=30)
+    assert len(snap1_cold.contracts) == 2
+    assert all(c.dte_calendar == 7 for c in snap1_cold.contracts)
+    assert all(c.dte_trading == pytest.approx(4.5) for c in snap1_cold.contracts)
+
+    cache_dir = tmp_path / ".chain_mmap_cache" / "SPY"
+    meta1 = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta1["schema_version"] == 2
+    assert meta1["has_custom_dte_calendar"] is True
+    assert meta1["has_custom_dte_trading"] is True
+    assert (cache_dir / "custom_dte_calendar.npy").is_file()
+    assert (cache_dir / "custom_dte_trading.npy").is_file()
+
+    # 2. Warm mmap reload preserves custom DTE bit-for-bit.
+    a1_warm = HistoricalChainFileAdapter(
+        tmp_path, min_valid_quote_ratio=0.0, enable_mmap_cache=True
+    )
+    snap1_warm = a1_warm.get_chain("SPY", ts_d1, 500.0, min_dte=0, max_dte=30)
+    assert snap1_warm == snap1_cold
+
+    # 3. Three distinct min_valid_quote_ratio adapters open simultaneously (simulated lock nonce).
+    orig_save = download_thetadata_chains.pd.DataFrame.to_parquet
+    del orig_save
+    import numpy as np
+
+    orig_np_save = np.save
+    lock_state = {"calls": 0}
+
+    def _fail_first_root_save(file: Any, arr: Any, allow_pickle: bool = True) -> None:
+        target = Path(str(file))
+        if target.parent == cache_dir and lock_state["calls"] < 2:
+            lock_state["calls"] += 1
+            raise OSError("Simulated Windows locked memmap")
+        orig_np_save(file, arr, allow_pickle=allow_pickle)
+
+    monkeypatch.setattr(np, "save", _fail_first_root_save)
+    a2 = HistoricalChainFileAdapter(tmp_path, min_valid_quote_ratio=0.25, enable_mmap_cache=True)
+    snap2 = a2.get_chain("SPY", ts_d1, 500.0, min_dte=0, max_dte=30)
+    meta2 = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
+    subdir2 = str(meta2["arrays_subdir"])
+    assert subdir2.startswith("rev_")
+    assert "0p250000" in subdir2
+    assert len(subdir2.rsplit("_", 1)[-1]) == 8
+
+    a3 = HistoricalChainFileAdapter(tmp_path, min_valid_quote_ratio=0.50, enable_mmap_cache=True)
+    snap3 = a3.get_chain("SPY", ts_d1, 500.0, min_dte=0, max_dte=30)
+    meta3 = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
+    subdir3 = str(meta3["arrays_subdir"])
+    assert subdir3.startswith("rev_")
+    assert "0p500000" in subdir3
+    assert subdir3 != subdir2
+    assert all(c.dte_calendar == 7 for c in snap2.contracts)
+    assert all(c.dte_calendar == 7 for c in snap3.contracts)
+
+    # 4. Graceful swallow if fallback write itself raises OSError.
+    def _always_oserror(file: Any, arr: Any, allow_pickle: bool = True) -> None:
+        del file, arr, allow_pickle
+        raise OSError("Disk read-only")
+
+    monkeypatch.setattr(np, "save", _always_oserror)
+    a4 = HistoricalChainFileAdapter(tmp_path, min_valid_quote_ratio=0.75, enable_mmap_cache=True)
+    snap4 = a4.get_chain("SPY", ts_d1, 500.0, min_dte=0, max_dte=30)
+    assert len(snap4.contracts) == 2
+
+
+def test_thetadata_downloader_redacts_api_key_in_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Downloader must never leak api_key in per-expiration or main() CLI errors."""
+    import sys
+    import types
+
+    secret = "THETA_SUPER_SECRET_TOKEN_XYZ"
+
+    class _FailingClient:
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            raise RuntimeError(f"401 Unauthorized for api_key={secret}")
+
+    _, row_cnt, err = download_thetadata_chains._download_single_expiration(
+        client=_FailingClient(),
+        symbol="SPY",
+        expiration=date(2026, 6, 16),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 16),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=False,
+        cache_path=tmp_path / "exp.parquet",
+        api_key=secret,
+    )
+    assert row_cnt == 0
+    assert err is not None
+    assert secret not in err
+    assert "<REDACTED>" in err
+
+    # Case 1: ThetaClient(...) init failure containing secret escapes main() redacted with rc=1.
+    class _InitFailClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            raise RuntimeError(f"Auth handshake failed for key={secret}")
+
+    fake_pkg = types.ModuleType("thetadata")
+    fake_client_mod = types.ModuleType("thetadata.client")
+    monkeypatch.setattr(fake_client_mod, "ThetaClient", _InitFailClient, raising=False)
+    monkeypatch.setattr(fake_pkg, "client", fake_client_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "thetadata", fake_pkg)
+    monkeypatch.setitem(sys.modules, "thetadata.client", fake_client_mod)
+    monkeypatch.setattr(download_thetadata_chains.pytime, "sleep", lambda _: None)
+
+    rc_init = download_thetadata_chains.main(
+        ["--symbols", "SPY", "--api-key", secret, "--out-dir", str(tmp_path)]
+    )
+    captured_init = capsys.readouterr()
+    combined_init = captured_init.out + captured_init.err
+    assert rc_init == 1
+    assert "<REDACTED>" in combined_init
+    assert secret not in combined_init
+
+    # Case 2: option_list_expirations(...) failure containing secret is redacted with rc=1.
+    class _ExpFailClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def option_list_expirations(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            raise RuntimeError(f"Expiration list denied for api_key={secret}")
+
+    monkeypatch.setattr(fake_client_mod, "ThetaClient", _ExpFailClient, raising=False)
+    rc_exp = download_thetadata_chains.main(
+        ["--symbols", "SPY", "--api-key", secret, "--out-dir", str(tmp_path)]
+    )
+    captured_exp = capsys.readouterr()
+    combined_exp = captured_exp.out + captured_exp.err
+    assert rc_exp == 1
+    assert "<REDACTED>" in combined_exp
+    assert secret not in combined_exp
+
+
+def test_vectorized_trading_days_to_expiry_matches_scalar_mon_to_sun_no_warnings() -> None:
+    """_vectorized_trading_days_to_expiry matches scalar across Mon-Sun with zero warnings."""
+    import warnings
+
+    import numpy as np
+
+    from rth_backtest.options.chain_store import _vectorized_trading_days_to_expiry
+
+    # Monday 2026-06-15 through Sunday 2026-06-21 across pre-market, RTH, and post-close.
+    timestamps: list[pd.Timestamp] = []
+    expirations: list[date] = []
+    for day_offset in range(7):
+        day = date(2026, 6, 15 + day_offset)
+        for hh, mm in ((9, 0), (10, 15), (15, 30), (16, 30)):
+            ts = pd.Timestamp(day.year, day.month, day.day, hh, mm, tz=ET_TZ)
+            assert isinstance(ts, pd.Timestamp)
+            for exp_offset in (0, 1, 4):
+                timestamps.append(ts)
+                expirations.append(date(2026, 6, 15 + day_offset + exp_offset))
+
+    ts_ns = np.asarray(
+        [int(ts.tz_convert("UTC").value) for ts in timestamps],
+        dtype=np.int64,
+    )
+    exp_ord = np.asarray([d.toordinal() for d in expirations], dtype=np.int64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vec_dte = _vectorized_trading_days_to_expiry(ts_ns, exp_ord)
+
+    assert len(caught) == 0, f"Unexpected warnings: {[str(w.message) for w in caught]}"
+    for idx, (ts, exp_d) in enumerate(zip(timestamps, expirations, strict=True)):
+        scalar_dte = trading_days_to_expiry(ts, exp_d)
+        assert vec_dte[idx] == pytest.approx(scalar_dte, abs=1e-12)
+
+
 

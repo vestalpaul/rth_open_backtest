@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -13,11 +14,20 @@ import pytest
 from backtest_short_dte_options import main as cli_main
 from rth_backtest.bar_store import ET_TZ, RthBarStore
 from rth_backtest.options.chain_store import (
+    HistoricalChainFileAdapter,
     OptionChainSnapshot,
     OptionContract,
 )
-from rth_backtest.options.pricing import OptionRight, bs_greeks, to_et_timestamp
+from rth_backtest.options.pricing import (
+    OptionRight,
+    bs_greeks,
+    bs_price,
+    calendar_years_to_expiry,
+    to_et_timestamp,
+    years_to_expiry,
+)
 from rth_backtest.strategies.institutional_short_dte import (
+    ALLOWED_DRIVER_TAGS,
     CALL_EFFICIENCY_WARNING_MSG,
     ClosedBarContext,
     InstitutionalOptionsConfig,
@@ -25,6 +35,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     Layer1Config,
     Layer2Config,
     Layer3Config,
+    MacroCatalyst,
     OpenOptionPosition,
     RiskLimitsConfig,
     SessionLiquidityLevels,
@@ -36,6 +47,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     TradeTelemetryRecord,
     VolumeProfile,
     build_ab_comparison_table,
+    build_target_ladder,
     check_anti_chase_cancel,
     check_overextension_guard,
     compute_anchored_vwap,
@@ -60,6 +72,8 @@ from rth_backtest.strategies.institutional_short_dte import (
     evaluate_time_gate,
     resolve_execution_symbol,
     select_option_contract,
+    select_option_contract_with_reason,
+    trading_session_dte,
 )
 from rth_backtest.strategies.institutional_short_dte import (
     runner as runner_mod,
@@ -67,6 +81,7 @@ from rth_backtest.strategies.institutional_short_dte import (
 from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
     IncrementalVolumeProfile,
     evaluate_profit_scaling,
+    rth_minutes_between,
 )
 from rth_backtest.strategies.institutional_short_dte.regime import GexRegimeState
 from rth_backtest.strategies.institutional_short_dte.runner import (
@@ -1421,10 +1436,23 @@ def test_c2_expiration_settlement_and_missing_quote_bs_reprice() -> None:
                 ),
             )
 
+    tiers_hold = Layer3Config().contract_tiers.copy()
+    z_tier = tiers_hold["0_DTE"]
+    tiers_hold["0_DTE"] = type(z_tier)(
+        name=z_tier.name,
+        dte_min=z_tier.dte_min,
+        dte_max=z_tier.dte_max,
+        put_delta_min=z_tier.put_delta_min,
+        put_delta_max=z_tier.put_delta_max,
+        call_delta_min=z_tier.call_delta_min,
+        call_delta_max=z_tier.call_delta_max,
+        max_hold_minutes_put=600,
+        max_hold_minutes_call=600,
+    )
     cfg = InstitutionalOptionsConfig(
         execution_vehicle="INDEX_CASH_SETTLED",
         macro_catalysts_et=(),
-        layer3=Layer3Config(default_dte_tier="0_DTE"),
+        layer3=Layer3Config(default_dte_tier="0_DTE", contract_tiers=tiers_hold),
         risk=RiskLimitsConfig(
             put_hard_premium_stop_pct=-2.0,
             time_stop_max_dte=-1,
@@ -2502,5 +2530,1455 @@ def test_causal_start_end_date_windowing_hide_the_future_and_warmup(
     assert rc == 0
     eq_csv = pd.read_csv(out_dir / "portfolio_equity_curve.csv")
     assert eq_csv["session_date"].tolist() == [d_in.isoformat()]
+
+
+def test_mark_position_quotes_treats_zero_and_nan_as_missing_and_preserves_deep_otm() -> None:
+    """_mark_position_quotes treats bid=0/ask=0 and NaN as missing; keeps bid=0/ask=0.01."""
+    as_of = _ts("2026-12-16 11:00:00")
+    exp = date(2026, 12, 18)
+    pos = OpenOptionPosition(
+        trade_id="MARK_HYGIENE",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        entry_timestamp_et=_ts("2026-12-16 10:00:00"),
+        dte_at_entry=2,
+        right="P",
+        long_strike=685.0,
+        expiration=exp,
+        entry_fill_price=2.50,
+        initial_contracts=1,
+        remaining_contracts=1,
+        chart_invalidation_level=692.0,
+        t1_price=682.0,
+        t2_price=679.0,
+    )
+    expected_bs = bs_price(685.0, 685.0, years_to_expiry(as_of, exp), 0.045, 0.24, "P")
+
+    # 1. Zero quote (bid=0, ask=0, mid=0) -> repriced via causal BS
+    zero_snap = OptionChainSnapshot(
+        as_of_et=as_of,
+        underlying="SPY",
+        spot_price=685.0,
+        contracts=(
+            OptionContract(
+                as_of_et=as_of,
+                underlying="SPY",
+                spot_price=685.0,
+                option_symbol="SPY_ZERO",
+                expiration=exp,
+                dte_calendar=2,
+                dte_trading=2.0,
+                right="P",
+                strike=685.0,
+                bid=0.0,
+                ask=0.0,
+                mid=0.0,
+                iv=0.0,
+                delta=-0.5,
+                gamma=0.02,
+                theta=-0.10,
+                vega=0.10,
+                open_interest=500,
+                volume=10,
+            ),
+        ),
+    )
+    z_mid, z_bid, z_iv = _mark_position_quotes(
+        pos, zero_snap, as_of_et=as_of, spot_price=685.0, entry_iv=0.24
+    )
+    assert z_mid > 0.0
+    assert z_mid == pytest.approx(expected_bs, rel=0.10)
+    assert 0.0 <= z_bid <= z_mid
+    assert z_iv == pytest.approx(0.24)
+
+    # 2. NaN bid quote -> repriced via causal BS
+    nan_snap = OptionChainSnapshot(
+        as_of_et=as_of,
+        underlying="SPY",
+        spot_price=685.0,
+        contracts=(
+            OptionContract(
+                as_of_et=as_of,
+                underlying="SPY",
+                spot_price=685.0,
+                option_symbol="SPY_NAN",
+                expiration=exp,
+                dte_calendar=2,
+                dte_trading=2.0,
+                right="P",
+                strike=685.0,
+                bid=float("nan"),
+                ask=2.10,
+                mid=2.00,
+                iv=0.24,
+                delta=-0.5,
+                gamma=0.02,
+                theta=-0.10,
+                vega=0.10,
+                open_interest=500,
+                volume=10,
+            ),
+        ),
+    )
+    n_mid, n_bid, n_iv = _mark_position_quotes(
+        pos, nan_snap, as_of_et=as_of, spot_price=685.0, entry_iv=0.24
+    )
+    assert math.isfinite(n_mid) and n_mid > 0.0
+    assert math.isfinite(n_bid) and 0.0 <= n_bid <= n_mid
+    assert n_iv == pytest.approx(0.24)
+
+    # 3. Valid deep-OTM quote (bid=0.0, ask=0.01, mid=0.005) with iv=0.0 -> keeps quote, entry_iv
+    deep_snap = OptionChainSnapshot(
+        as_of_et=as_of,
+        underlying="SPY",
+        spot_price=685.0,
+        contracts=(
+            OptionContract(
+                as_of_et=as_of,
+                underlying="SPY",
+                spot_price=685.0,
+                option_symbol="SPY_OTM",
+                expiration=exp,
+                dte_calendar=2,
+                dte_trading=2.0,
+                right="P",
+                strike=685.0,
+                bid=0.0,
+                ask=0.01,
+                mid=0.005,
+                iv=0.0,
+                delta=-0.01,
+                gamma=0.001,
+                theta=-0.01,
+                vega=0.01,
+                open_interest=500,
+                volume=10,
+            ),
+        ),
+    )
+    d_mid, d_bid, d_iv = _mark_position_quotes(
+        pos, deep_snap, as_of_et=as_of, spot_price=685.0, entry_iv=0.24
+    )
+    assert d_mid == pytest.approx(0.005)
+    assert d_bid == pytest.approx(0.0)
+    assert d_iv == pytest.approx(0.24)
+
+
+def test_historical_overnight_gap_in_favor_no_phantom_exit_and_same_session_wick(
+    tmp_path: Path,
+) -> None:
+    """2-day HistoricalChainFileAdapter: no 09:34:59 $0.01 exit; same-session BS wick stop."""
+    d1 = date(2026, 12, 14)
+    d2 = date(2026, 12, 15)
+    exp = date(2026, 12, 18)
+
+    spy_d1 = _make_rth_bars([d1], base_price=690.0, step_per_bar=-0.03, volume=150_000.0)
+    spy_d2 = _make_rth_bars([d2], base_price=684.5, step_per_bar=-0.02, volume=150_000.0)
+    # Bar 1 of Day 2 (09:30..09:35, close 09:35:00): high wick 708.0 must NOT trigger synthetic
+    # cross-session intrabar stop because last_valid_iv_date is still Day 1.
+    spy_d2.iloc[0, spy_d2.columns.get_loc("high")] = 708.0
+    # Bar 2 of Day 2 (09:35..09:40, close 09:40:00): same-session high wick 708.0 triggers BS
+    # intrabar stop ONLY when historical_intrabar_bs_reprice=True.
+    spy_d2.iloc[1, spy_d2.columns.get_loc("high")] = 708.0
+    spy_5m = pd.concat([spy_d1, spy_d2])
+
+    qqq_d1 = _make_rth_bars([d1], base_price=626.0, step_per_bar=-0.03, volume=140_000.0)
+    qqq_d2 = _make_rth_bars([d2], base_price=620.0, step_per_bar=-0.02, volume=140_000.0)
+    qqq_5m = pd.concat([qqq_d1, qqq_d2])
+
+    vix_5m = _make_rth_bars([d1, d2], base_price=21.5, step_per_bar=0.01, volume=0.0)
+
+    chain_rows: list[dict[str, Any]] = []
+    # Day 1 5m closes: steady $3.00 PUT quote so Day 1 position holds overnight cleanly.
+    for bar_open_ts in spy_d1.index:
+        bar_close = to_et_timestamp(cast(pd.Timestamp, bar_open_ts + pd.Timedelta(minutes=5)))
+        chain_rows.append(
+            {
+                "as_of_et": bar_close.isoformat(),
+                "underlying": "SPY",
+                "spot_price": float(spy_d1.loc[bar_open_ts, "close"]),
+                "expiration": exp.isoformat(),
+                "right": "P",
+                "strike": 688.0,
+                "bid": 2.98,
+                "ask": 3.02,
+                "mid": 3.00,
+                "iv": 0.22,
+                "delta": -0.55,
+                "gamma": 0.03,
+                "theta": -0.10,
+                "vega": 0.15,
+                "open_interest": 5000,
+                "volume": 500,
+            }
+        )
+    # Day 2 09:30:00: 70% NaN quotes -> dropped by min_valid_quote_ratio=0.5.
+    ts_d2_0930 = _ts("2026-12-15 09:30:00").isoformat()
+    for k in range(7):
+        chain_rows.append(
+            {
+                "as_of_et": ts_d2_0930,
+                "underlying": "SPY",
+                "spot_price": 683.0,
+                "expiration": exp.isoformat(),
+                "right": "P",
+                "strike": 680.0 + k,
+                "bid": float("nan"),
+                "ask": float("nan"),
+                "mid": float("nan"),
+                "iv": float("nan"),
+                "delta": float("nan"),
+                "gamma": float("nan"),
+                "theta": float("nan"),
+                "vega": float("nan"),
+                "open_interest": 5000,
+                "volume": 0,
+            }
+        )
+    for k in range(3):
+        chain_rows.append(
+            {
+                "as_of_et": ts_d2_0930,
+                "underlying": "SPY",
+                "spot_price": 683.0,
+                "expiration": exp.isoformat(),
+                "right": "P",
+                "strike": 688.0 + k,
+                "bid": 3.53,
+                "ask": 3.57,
+                "mid": 3.55,
+                "iv": 0.23,
+                "delta": -0.60,
+                "gamma": 0.03,
+                "theta": -0.10,
+                "vega": 0.15,
+                "open_interest": 5000,
+                "volume": 200,
+            }
+        )
+    # Day 2 09:35:00..16:00:00: real profitable OPRA quotes ($3.55, +18.3% < +25% T1).
+    for bar_open_ts in spy_d2.index:
+        bar_close = to_et_timestamp(cast(pd.Timestamp, bar_open_ts + pd.Timedelta(minutes=5)))
+        chain_rows.append(
+            {
+                "as_of_et": bar_close.isoformat(),
+                "underlying": "SPY",
+                "spot_price": float(spy_d2.loc[bar_open_ts, "close"]),
+                "expiration": exp.isoformat(),
+                "right": "P",
+                "strike": 688.0,
+                "bid": 3.53,
+                "ask": 3.57,
+                "mid": 3.55,
+                "iv": 0.23,
+                "delta": -0.60,
+                "gamma": 0.03,
+                "theta": -0.10,
+                "vega": 0.15,
+                "open_interest": 5000,
+                "volume": 500,
+            }
+        )
+    pd.DataFrame(chain_rows).to_csv(tmp_path / "SPY_chains.csv", index=False)
+
+    adapter = HistoricalChainFileAdapter(tmp_path, max_staleness_minutes=10.0)
+
+    def _run_case(bs_reprice: bool) -> tuple[list[Any], list[TradeTelemetryRecord]]:
+        cfg = InstitutionalOptionsConfig(
+            account_equity=150_000.0,
+            primary_symbols=("SPY",),
+            macro_catalysts_et=(),
+            layer3=Layer3Config(default_dte_tier="3_5_DTE"),
+            risk=RiskLimitsConfig(
+                put_alloc_pct=0.015,
+                time_stop_max_dte=-1,
+                historical_intrabar_bs_reprice=bs_reprice,
+            ),
+        )
+        res = InstitutionalShortDteRunner(cfg, chain_port=adapter).run(
+            {"SPY": spy_5m, "QQQ": qqq_5m},
+            vix_5m=vix_5m,
+        )
+        return res.portfolio.trades, res.telemetry_records
+
+    trades_true, tels_true = _run_case(True)
+    assert len(trades_true) >= 1
+    d1_trade_true = trades_true[0]
+    d1_tel_true = tels_true[0]
+    # Never exits at 09:34:59 for $0.01 phantom quote
+    assert d1_trade_true.exit_time != _ts("2026-12-15 09:34:59")
+    assert d1_tel_true.weighted_exit_mid > 0.02
+    # Same-session Bar 2 wick at 09:39:59 triggers causal BS HARD_PREMIUM_STOP
+    assert d1_trade_true.exit_time == _ts("2026-12-15 09:39:59")
+    assert d1_trade_true.exit_reason == "HARD_PREMIUM_STOP"
+
+    trades_false, tels_false = _run_case(False)
+    assert len(trades_false) >= 1
+    d1_trade_false = trades_false[0]
+    d1_tel_false = tels_false[0]
+    # Bar-close-only mode ignores Bar 2 wick and governs by real 09:40:00 OPRA quote
+    assert d1_trade_false.exit_time > _ts("2026-12-15 09:40:00")
+    assert d1_tel_false.weighted_exit_mid > 0.02
+    assert d1_trade_false.exit_reason != "HARD_PREMIUM_STOP"
+    assert d1_trade_false.net_pnl > 0.0
+
+
+def test_runner_lock_liquidity_and_quote_guards() -> None:
+    """Runner lock rejects low-OI, wide-$ / wide-% / zero-or-NaN bid; accepts tight ITM."""
+    as_of = _ts("2026-12-16 11:30:00")
+    exp = date(2026, 12, 18)
+    pos = OpenOptionPosition(
+        trade_id="RL_LIQ",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        entry_timestamp_et=_ts("2026-12-16 10:00:00"),
+        dte_at_entry=2,
+        right="P",
+        long_strike=690.0,
+        expiration=exp,
+        entry_fill_price=3.00,
+        initial_contracts=2,
+        remaining_contracts=1,
+        chart_invalidation_level=695.0,
+        t1_price=686.0,
+        t2_price=682.0,
+        t1_done=True,
+    )
+    risk_cfg = RiskLimitsConfig(
+        runner_lock_min_open_interest=500,
+        runner_lock_max_spread_dollars=0.15,
+        runner_lock_max_spread_pct_of_mid=0.02,
+    )
+
+    def _raw_c(strike: float, bid: float, ask: float, oi: int) -> OptionContract:
+        return OptionContract(
+            as_of_et=as_of,
+            underlying="SPY",
+            spot_price=675.0,
+            option_symbol=f"SPY_{strike}",
+            expiration=exp,
+            dte_calendar=2,
+            dte_trading=2.0,
+            right="P",
+            strike=strike,
+            bid=bid,
+            ask=ask,
+            mid=0.5 * (bid + ask),
+            iv=0.22,
+            delta=-0.70,
+            gamma=0.02,
+            theta=-0.10,
+            vega=0.12,
+            open_interest=oi,
+            volume=100,
+        )
+
+    bad_snap = OptionChainSnapshot(
+        as_of_et=as_of,
+        underlying="SPY",
+        spot_price=675.0,
+        contracts=(
+            _raw_c(686.0, bid=10.76, ask=10.84, oi=499),  # low OI (< 500)
+            _raw_c(686.0, bid=10.70, ask=10.86, oi=1000),  # wide $ ($0.16 > $0.15)
+            _raw_c(687.0, bid=4.44, ask=4.56, oi=1000),  # wide % ($0.12 / $4.50 = 2.67% > 2%)
+            _raw_c(685.0, bid=0.0, ask=0.05, oi=1000),  # zero bid
+            _raw_c(685.0, bid=float("nan"), ask=4.50, oi=1000),  # NaN bid
+        ),
+    )
+    assert (
+        evaluate_free_spread_runner_lock(
+            pos, current_long_mark=14.0, chain=bad_snap, config=risk_cfg
+        )
+        is None
+    )
+
+    good_snap = OptionChainSnapshot(
+        as_of_et=as_of,
+        underlying="SPY",
+        spot_price=675.0,
+        contracts=(
+            _raw_c(686.0, bid=10.76, ask=10.84, oi=500),  # $0.08 on $10.80 = 0.74% <= 2%
+        ),
+    )
+    ok_lock = evaluate_free_spread_runner_lock(
+        pos, current_long_mark=14.0, chain=good_snap, config=risk_cfg
+    )
+    assert ok_lock is not None
+    assert ok_lock.short_strike == pytest.approx(686.0)
+    assert ok_lock.short_leg_bid == pytest.approx(10.76)
+
+
+def test_runner_logs_option_selection_rejection_reasons() -> None:
+    """select_option_contract_with_reason & runner log OPTION_* rejection reasons."""
+    d_day = date(2026, 12, 15)
+    spy_5m = _make_rth_bars([d_day], base_price=690.0, step_per_bar=-0.03, volume=150_000.0)
+    qqq_5m = _make_rth_bars([d_day], base_price=626.0, step_per_bar=-0.03, volume=140_000.0)
+    vix_5m = _make_rth_bars([d_day], base_price=21.5, step_per_bar=0.01, volume=0.0)
+
+    class _ModePort:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            if self.mode == "OPTION_CHAIN_EMPTY":
+                return OptionChainSnapshot(
+                    as_of_et=ts, underlying=underlying, spot_price=spot_price, contracts=()
+                )
+            if self.mode == "OPTION_LIQUIDITY_FILTER":
+                c = _make_contract(
+                    as_of_et=ts,
+                    underlying=underlying,
+                    spot=spot_price,
+                    expiration=d_day + timedelta(days=2),
+                    right="P",
+                    strike=688.0,
+                    bid=2.00,
+                    ask=2.04,
+                    delta=-0.45,
+                    oi=1,  # fails min_option_open_interest
+                )
+                return OptionChainSnapshot(
+                    as_of_et=ts, underlying=underlying, spot_price=spot_price, contracts=(c,)
+                )
+            if self.mode == "OPTION_DTE_TIER_MISSING":
+                c = _make_contract(
+                    as_of_et=ts,
+                    underlying=underlying,
+                    spot=spot_price,
+                    expiration=d_day + timedelta(days=10),  # outside 1_2_DTE
+                    right="P",
+                    strike=688.0,
+                    bid=3.00,
+                    ask=3.04,
+                    delta=-0.45,
+                    oi=5000,
+                )
+                return OptionChainSnapshot(
+                    as_of_et=ts, underlying=underlying, spot_price=spot_price, contracts=(c,)
+                )
+            # OPTION_DELTA_BAND_MISSING
+            c = _make_contract(
+                as_of_et=ts,
+                underlying=underlying,
+                spot=spot_price,
+                expiration=d_day + timedelta(days=1),
+                right="P",
+                strike=620.0,
+                bid=1.00,
+                ask=1.02,
+                delta=-0.05,  # outside put delta band
+                oi=5000,
+            )
+            return OptionChainSnapshot(
+                as_of_et=ts, underlying=underlying, spot_price=spot_price, contracts=(c,)
+            )
+
+    cfg = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+    )
+    for expected_reason in (
+        "OPTION_CHAIN_EMPTY",
+        "OPTION_LIQUIDITY_FILTER",
+        "OPTION_DTE_TIER_MISSING",
+        "OPTION_DELTA_BAND_MISSING",
+    ):
+        port = _ModePort(expected_reason)
+        snap = port.get_chain("SPY", _ts("2026-12-15 10:00:00"), 689.0)
+        plan, reason = select_option_contract_with_reason(
+            symbol="SPY", direction="PUT", chain=snap, config=cfg
+        )
+        assert plan is None
+        assert reason == expected_reason
+
+        res = InstitutionalShortDteRunner(cfg, chain_port=port).run(
+            {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+        )
+        assert res.portfolio.summary.trades == 0
+        reasons = {r.reject_reason for r in res.portfolio.rejected_trades}
+        assert expected_reason in reasons
+
+
+def test_historical_1dte_intrabar_bs365_does_not_inflate_mfe_or_suppress_time_stop() -> None:
+    """Stalled 1-DTE PUT with intrabar BS365 repricing keeps mfe_pct==0 and TIME_STOPs."""
+    d_day = date(2026, 6, 15)  # Monday
+    exp_1dte = date(2026, 6, 16)  # Tuesday (1 trading DTE, 1 calendar DTE)
+
+    # Confirm 365d calendar basis < 252d trading basis for a 1-DTE contract.
+    ts_entry = _ts("2026-06-15 09:50:00")
+    t_cal = calendar_years_to_expiry(ts_entry, exp_1dte)
+    t_trad = years_to_expiry(ts_entry, exp_1dte)
+    assert t_cal < t_trad
+
+    # Build a flat/stalled session after entry with adverse high wicks every 5m bar.
+    spy_5m = _make_rth_bars([d_day], base_price=690.0, step_per_bar=-0.03, volume=150_000.0)
+    qqq_5m = _make_rth_bars([d_day], base_price=626.0, step_per_bar=-0.03, volume=140_000.0)
+    vix_5m = _make_rth_bars([d_day], base_price=21.5, step_per_bar=0.01, volume=0.0)
+
+    # Flatten SPY close after 09:50 ET while adding adverse upward wicks (+$1.20 high).
+    idx_et = pd.DatetimeIndex(spy_5m.index)
+    after_entry = idx_et >= _ts("2026-06-15 09:50:00")
+    flat_px = float(spy_5m.loc[_ts("2026-06-15 09:45:00"), "close"])
+    spy_5m.loc[after_entry, "open"] = flat_px
+    spy_5m.loc[after_entry, "close"] = flat_px
+    spy_5m.loc[after_entry, "low"] = flat_px - 0.05
+    spy_5m.loc[after_entry, "high"] = flat_px + 1.20
+
+    class _HistoricalStalledPutPort:
+        """Non-synthetic chain port serving flat 1-DTE PUT quotes calibrated on 365d BS IV."""
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            strike = round(flat_px)
+            iv = 0.22
+            # Keep quote flat at entry price so position is strictly stalled (mfe==0, mae==0).
+            entry_t_365 = calendar_years_to_expiry(_ts("2026-06-15 09:50:00"), exp_1dte)
+            mid_use = round(
+                bs_price(flat_px, strike, entry_t_365, 0.045, iv, "P", dividend_yield=0.013), 2
+            )
+            put_c = _make_contract(
+                as_of_et=ts,
+                underlying=underlying,
+                spot=spot_price,
+                expiration=exp_1dte,
+                right="P",
+                strike=strike,
+                bid=round(mid_use - 0.01, 2),
+                ask=round(mid_use + 0.01, 2),
+                iv=iv,
+                delta=-0.50,
+                oi=5000,
+            )
+            call_c = _make_contract(
+                as_of_et=ts,
+                underlying=underlying,
+                spot=spot_price,
+                expiration=exp_1dte,
+                right="C",
+                strike=strike,
+                bid=round(mid_use - 0.01, 2),
+                ask=round(mid_use + 0.01, 2),
+                iv=iv,
+                delta=0.50,
+                oi=5000,
+            )
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(put_c, call_c),
+            )
+
+    cfg = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+        layer3=Layer3Config(default_dte_tier="1_2_DTE"),
+        risk=RiskLimitsConfig(
+            entry_limit_mid_offset=0.0,
+            time_stop_max_dte=1,
+            put_time_stop_minutes=35.0,
+            put_time_stop_mfe_min_pct=0.12,
+            put_hard_premium_stop_pct=-0.50,
+            historical_intrabar_bs_reprice=True,
+        ),
+    )
+    res = InstitutionalShortDteRunner(cfg, chain_port=_HistoricalStalledPutPort()).run(
+        {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+    )
+    assert len(res.telemetry_records) >= 1
+    first_tel = res.telemetry_records[0]
+    assert first_tel.exit_reason == "TIME_STOP"
+    assert first_tel.mfe_pct == pytest.approx(0.0, abs=1e-9)
+    assert first_tel.mae_pct == pytest.approx(0.0, abs=1e-9)
+    elapsed_rth = rth_minutes_between(first_tel.entry_timestamp_et, first_tel.exit_timestamp_et)
+    assert elapsed_rth == pytest.approx(35.0, abs=1e-6)
+
+    # Mut1: Direct _check_intrabar_stop_hit favorable (+15%) and adverse (-15%) non-trigger probes
+    # must leave both mfe_pct == 0.0 and mae_pct == 0.0 unchanged.
+    probe_pos = OpenOptionPosition(
+        trade_id="PROBE_MUT1",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        entry_timestamp_et=ts_entry,
+        dte_at_entry=1,
+        dte_trading_at_entry=1,
+        right="P",
+        long_strike=round(flat_px),
+        expiration=exp_1dte,
+        entry_fill_price=4.00,
+        initial_contracts=2,
+        remaining_contracts=2,
+        chart_invalidation_level=round(flat_px) + 5.0,
+        t1_price=round(flat_px) - 3.0,
+        t2_price=round(flat_px) - 6.0,
+    )
+    probe_sig = SetupSignal(
+        symbol="SPY",
+        timestamp_et=ts_entry,
+        direction="PUT",
+        setup_type="PUT_SETUP_A",
+        reference_level_name="VWAP",
+        reference_level_price=flat_px,
+        chart_invalidation_level=round(flat_px) + 5.0,
+        signal_close=flat_px,
+        rvol_5m=1.5,
+        reason="probe",
+    )
+    probe_ladder = TargetLadder(
+        t1=round(flat_px) - 3.0,
+        t2=round(flat_px) - 6.0,
+        runner=round(flat_px) - 9.0,
+        t1_z_score=0.5,
+        traverses_lvn=True,
+        inside_hvn=False,
+        driver_tag="AVWAP_LIQ_LVN",
+        fib_confluence_flag=False,
+    )
+    probe_gex = compute_gex_profile(
+        OptionChainSnapshot(as_of_et=ts_entry, underlying="SPY", spot_price=flat_px, contracts=()),
+        vix_value=21.0,
+    )
+    probe_act = _ActiveExecutionState(
+        position=probe_pos,
+        signal=probe_sig,
+        ladder=probe_ladder,
+        gex_state=probe_gex,
+        vix_entry=21.0,
+        tick_at_entry=-400.0,
+        em_1d_dollars=6.0,
+        entry_iv=0.22,
+        entry_delta=-0.50,
+        risk_budget_usd=400.0,
+        spot_entry=flat_px,
+        last_valid_iv=0.22,
+        last_valid_short_iv=0.22,
+        last_valid_iv_date=d_day,
+    )
+    probe_runner = InstitutionalShortDteRunner(cfg, chain_port=_HistoricalStalledPutPort())
+    probe_tracker = SessionRiskTracker(start_of_day_equity=150_000.0)
+    assert (
+        probe_runner._check_intrabar_stop_hit(
+            probe_act,
+            intra_ts=_ts("2026-06-15 10:00:00"),
+            intra_spot=flat_px - 1.0,
+            i_mid=4.60,
+            i_bid=4.58,
+            i_iv=0.22,
+            hard_pct=-0.25,
+            vix_close=21.0,
+            risk_tracker=probe_tracker,
+        )
+        is None
+    )
+    assert (
+        probe_runner._check_intrabar_stop_hit(
+            probe_act,
+            intra_ts=_ts("2026-06-15 10:05:00"),
+            intra_spot=flat_px + 1.0,
+            i_mid=3.40,
+            i_bid=3.38,
+            i_iv=0.22,
+            hard_pct=-0.25,
+            vix_close=21.0,
+            risk_tracker=probe_tracker,
+        )
+        is None
+    )
+    assert probe_pos.mfe_pct == pytest.approx(0.0, abs=1e-9)
+    assert probe_pos.mae_pct == pytest.approx(0.0, abs=1e-9)
+
+    # Mut2A: Direct historical _mark_position_at uses 365d calendar BS + dividend_yield=0.013.
+    ts_probe = _ts("2026-06-15 10:05:00")
+    spot_probe = flat_px + 0.50
+    empty_snap = OptionChainSnapshot(
+        as_of_et=ts_probe, underlying="SPY", spot_price=spot_probe, contracts=()
+    )
+    m_mid, _, _ = probe_runner._mark_position_at(
+        probe_act, "SPY", ts_probe, spot_probe, causal_iv=0.22, chain=empty_snap
+    )
+    expected_365 = bs_price(
+        spot_probe,
+        probe_pos.long_strike,
+        calendar_years_to_expiry(ts_probe, exp_1dte),
+        0.045,
+        0.22,
+        "P",
+        dividend_yield=0.013,
+    )
+    wrong_252 = bs_price(
+        spot_probe,
+        probe_pos.long_strike,
+        years_to_expiry(ts_probe, exp_1dte),
+        0.045,
+        0.22,
+        "P",
+        dividend_yield=0.0,
+    )
+    assert m_mid == pytest.approx(expected_365, abs=1e-9)
+    assert abs(m_mid - wrong_252) > 0.15
+
+    # Mut2A full-runner: find a bar_high strictly between BS-365 (<= -25%) and BS-252 (> -25%).
+    wick_cfg = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+        layer3=Layer3Config(default_dte_tier="1_2_DTE"),
+        risk=RiskLimitsConfig(
+            entry_limit_mid_offset=0.0,
+            time_stop_max_dte=1,
+            put_time_stop_minutes=35.0,
+            put_time_stop_mfe_min_pct=0.12,
+            put_hard_premium_stop_pct=-0.25,
+            historical_intrabar_bs_reprice=True,
+        ),
+    )
+    entry_t_365 = calendar_years_to_expiry(_ts("2026-06-15 09:50:00"), exp_1dte)
+    entry_px_365 = round(
+        bs_price(flat_px, round(flat_px), entry_t_365, 0.045, 0.22, "P", dividend_yield=0.013), 2
+    )
+    stop_ts = _ts("2026-06-15 09:54:59")
+    t_365_s = calendar_years_to_expiry(stop_ts, exp_1dte)
+    t_252_s = years_to_expiry(stop_ts, exp_1dte)
+    chosen_high: float | None = None
+    for cents in range(50, 800, 5):
+        cand_s = flat_px + cents / 100.0
+        p365 = bs_price(cand_s, round(flat_px), t_365_s, 0.045, 0.22, "P", dividend_yield=0.013)
+        p252 = bs_price(cand_s, round(flat_px), t_252_s, 0.045, 0.22, "P", dividend_yield=0.0)
+        if p365 <= entry_px_365 * 0.75 and p252 > entry_px_365 * 0.76:
+            chosen_high = cand_s
+            break
+    assert chosen_high is not None
+    spy_wick = spy_5m.copy()
+    spy_wick.loc[_ts("2026-06-15 09:50:00"), "high"] = chosen_high
+    res_wick = InstitutionalShortDteRunner(
+        wick_cfg, chain_port=_HistoricalStalledPutPort()
+    ).run({"SPY": spy_wick, "QQQ": qqq_5m}, vix_5m=vix_5m)
+    assert len(res_wick.telemetry_records) >= 1
+    assert res_wick.telemetry_records[0].exit_reason == "HARD_PREMIUM_STOP"
+
+
+def test_friday_selects_monday_expiration_in_1_2_dte_tier() -> None:
+    """Friday 10:00 ET signal selects Monday expiration (dte_calendar=3, trading DTE=1)."""
+    friday_ts = _ts("2026-06-19 10:00:00")
+    monday_exp = date(2026, 6, 22)
+    assert friday_ts.weekday() == 4
+    assert (monday_exp - friday_ts.date()).days == 3
+
+    mon_put = _make_contract(
+        as_of_et=friday_ts,
+        underlying="SPY",
+        spot=689.0,
+        expiration=monday_exp,
+        right="P",
+        strike=689.0,
+        bid=3.20,
+        ask=3.24,
+        iv=0.20,
+        delta=-0.50,
+        oi=5000,
+    )
+    assert mon_put.dte_calendar == 3
+    chain = OptionChainSnapshot(
+        as_of_et=friday_ts,
+        underlying="SPY",
+        spot_price=689.0,
+        contracts=(mon_put,),
+    )
+    cfg = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        macro_catalysts_et=(),
+        opex_dates=(),
+        layer3=Layer3Config(default_dte_tier="1_2_DTE"),
+    )
+    plan, reason = select_option_contract_with_reason(
+        symbol="SPY", direction="PUT", chain=chain, config=cfg
+    )
+    assert reason == ""
+    assert plan is not None
+    assert plan.position_spec.expiration == monday_exp
+    assert plan.dte_tier == "1_2_DTE"
+
+
+def test_rth_minutes_max_hold_flatten_runner_lock_exit_mid_and_exit_session_date() -> None:
+    """Verify RTH-only duration, MAX_HOLD_FLATTEN, RUNNER_LOCK weighted_exit_mid, and exit date."""
+    # 1. rth_minutes_between excludes 16:00-09:30 overnight and Sat-Sun weekends.
+    assert rth_minutes_between(
+        _ts("2026-06-18 15:50:00"), _ts("2026-06-19 09:40:00")
+    ) == pytest.approx(20.0)
+    assert rth_minutes_between(
+        _ts("2026-06-19 15:45:00"), _ts("2026-06-22 09:45:00")
+    ) == pytest.approx(30.0)
+    assert rth_minutes_between(
+        _ts("2026-06-15 10:00:00"), _ts("2026-06-17 10:00:00")
+    ) == pytest.approx(780.0)
+
+    # 2. MAX_HOLD_FLATTEN closes unlocked positions at intended_max_hold_minutes (RTH only).
+    pos = OpenOptionPosition(
+        trade_id="MAX_HOLD_TEST",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        entry_timestamp_et=_ts("2026-06-15 15:00:00"),
+        dte_at_entry=2,
+        right="P",
+        long_strike=688.0,
+        expiration=date(2026, 6, 17),
+        entry_fill_price=3.00,
+        initial_contracts=2,
+        remaining_contracts=2,
+        chart_invalidation_level=695.0,
+        t1_price=684.0,
+        t2_price=680.0,
+        max_hold_minutes=90,
+    )
+    # Next day 09:55 ET = 60m (Mon 15:00-16:00) + 25m (Tue 09:30-09:55) = 85 RTH min < 90.
+    before_max = evaluate_three_layer_stops(
+        pos,
+        as_of_et=_ts("2026-06-16 09:55:00"),
+        current_mark_mid=3.40,
+        current_bid=3.38,
+    )
+    assert before_max.triggered is False
+
+    # Next day 10:00 ET = 60m + 30m = 90 RTH min >= 90 -> MAX_HOLD_FLATTEN.
+    at_max = evaluate_three_layer_stops(
+        pos,
+        as_of_et=_ts("2026-06-16 10:00:00"),
+        current_mark_mid=3.40,
+        current_bid=3.38,
+    )
+    assert at_max.triggered is True
+    assert at_max.layer == "MAX_HOLD_FLATTEN"
+
+    # Zero-risk locked runner is exempt from MAX_HOLD_FLATTEN.
+    pos.runner_lock_active = True
+    pos.locked_short_credit_per_share = 3.10
+    locked_res = evaluate_three_layer_stops(
+        pos,
+        as_of_et=_ts("2026-06-16 10:00:00"),
+        current_mark_mid=3.40,
+        current_bid=3.38,
+    )
+    assert locked_res.triggered is False
+
+    # 3. RUNNER_LOCK weighted_exit_mid reconciles with realized_pnl_usd & session_date == exit_date.
+    runner = InstitutionalShortDteRunner(InstitutionalOptionsConfig())
+    lock_pos = OpenOptionPosition(
+        trade_id="LOCK_RECON",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        entry_timestamp_et=_ts("2026-06-15 15:30:00"),
+        dte_at_entry=2,
+        right="P",
+        long_strike=688.0,
+        short_strike=684.0,
+        expiration=date(2026, 6, 17),
+        entry_fill_price=2.00,
+        initial_contracts=2,
+        remaining_contracts=1,
+        chart_invalidation_level=695.0,
+        t1_price=684.0,
+        t2_price=680.0,
+        t1_done=True,
+        runner_lock_active=True,
+        locked_short_credit_per_share=1.50,
+    )
+    dummy_sig = SetupSignal(
+        symbol="SPY",
+        timestamp_et=_ts("2026-06-15 15:30:00"),
+        direction="PUT",
+        setup_type="PUT_SETUP_A",
+        reference_level_name="VWAP",
+        reference_level_price=689.0,
+        chart_invalidation_level=695.0,
+        signal_close=688.0,
+        rvol_5m=1.5,
+        reason="unit test",
+    )
+    dummy_ladder = TargetLadder(
+        t1=684.0,
+        t2=680.0,
+        runner=676.0,
+        t1_z_score=0.5,
+        traverses_lvn=True,
+        inside_hvn=False,
+        driver_tag="AVWAP_LIQ_LVN",
+        fib_confluence_flag=False,
+    )
+    dummy_gex = compute_gex_profile(
+        OptionChainSnapshot(
+            as_of_et=_ts("2026-06-15 15:30:00"),
+            underlying="SPY",
+            spot_price=688.0,
+            contracts=(),
+        ),
+        vix_value=21.0,
+    )
+    # T1 closed 1 ct @ 2.50 ($250), RUNNER_LOCK sold 1 short leg @ 1.50 ($150 credit).
+    act = _ActiveExecutionState(
+        position=lock_pos,
+        signal=dummy_sig,
+        ladder=dummy_ladder,
+        gex_state=dummy_gex,
+        vix_entry=21.0,
+        tick_at_entry=-400.0,
+        em_1d_dollars=6.0,
+        entry_iv=0.22,
+        entry_delta=-0.50,
+        risk_budget_usd=400.0,
+        spot_entry=688.0,
+        realized_cash_usd=250.0,
+        total_commission_usd=2.60,
+        weighted_exit_num=2.50,
+        weighted_exit_den=1,
+        locked_short_credit=150.0,
+        tranche_events=["T1", "RUNNER_LOCK"],
+    )
+    tracker = SessionRiskTracker(start_of_day_equity=50_000.0)
+    exit_ts = _ts("2026-06-16 09:45:00")
+    t_rec, tel_rec = runner._finalize_position(
+        act,
+        exit_ts_et=exit_ts,
+        exit_price=1.00,
+        exit_spot=683.0,
+        exit_iv=0.21,
+        vix_exit=20.5,
+        exit_reason="EOD_0DTE_FLATTEN",
+        is_full_stop=False,
+        risk_tracker=tracker,
+    )
+    # Gross exit proceeds = 250 + 100 + 150 = $500 across 2 cts -> weighted_exit_mid == $2.50.
+    assert tel_rec.weighted_exit_mid == pytest.approx(2.50)
+    reconciled_pnl = (
+        (tel_rec.weighted_exit_mid - tel_rec.entry_fill_mid)
+        * float(tel_rec.contracts)
+        * 100.0
+        - t_rec.commission
+    )
+    assert tel_rec.realized_pnl_usd == pytest.approx(reconciled_pnl)
+    assert t_rec.session_date == "2026-06-16"
+    # Overnight RTH bars held: Mon 15:30-16:00 (30m) + Tue 09:30-09:45 (15m) = 45m / 5m = 9 bars.
+    assert t_rec.bars_held == 9
+
+
+def test_friday_1dte_monday_enforces_time_stop_pre_catalyst_midday_ban_and_blocks_expired_0dte(
+) -> None:
+    """M-3 & L-1: trading_session_dte governs Fri->Mon stops/gates; expired 0DTE rejected."""
+    fri_d = date(2026, 6, 19)
+    assert trading_session_dte(fri_d, date(2026, 6, 18)) == -1
+    assert trading_session_dte(fri_d, date(2026, 6, 19)) == 0
+    assert trading_session_dte(fri_d, date(2026, 6, 22)) == 1
+    assert trading_session_dte(fri_d, date(2026, 6, 23)) == 2
+    assert trading_session_dte(fri_d, date(2026, 6, 24)) == 3
+
+    # L-1: Expired contract (expiration < as_of_date) must be rejected.
+    fri_ts = _ts("2026-06-19 10:00:00")
+    expired_put = _make_contract(
+        as_of_et=fri_ts,
+        underlying="SPY",
+        spot=689.0,
+        expiration=date(2026, 6, 18),
+        right="P",
+        strike=689.0,
+        bid=3.20,
+        ask=3.24,
+        iv=0.20,
+        delta=-0.50,
+        oi=5000,
+    )
+    cfg_0dte = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        macro_catalysts_et=(),
+        opex_dates=(),
+        layer3=Layer3Config(default_dte_tier="0_DTE"),
+    )
+    exp_plan, exp_reason = select_option_contract_with_reason(
+        symbol="SPY",
+        direction="PUT",
+        chain=OptionChainSnapshot(
+            as_of_et=fri_ts, underlying="SPY", spot_price=689.0, contracts=(expired_put,)
+        ),
+        config=cfg_0dte,
+    )
+    assert exp_plan is None
+    assert exp_reason == "OPTION_DTE_TIER_MISSING"
+
+    # M-3: MIDDAY_CHOP_BAN blocks Fri->Mon (calendar DTE=3, trading DTE=1).
+    midday_mon = evaluate_time_gate(
+        _ts("2026-06-19 12:15:00"),
+        dte_calendar=3,
+        dte_trading_sessions=1,
+        execution_vehicle="ETF",
+    )
+    assert midday_mon.window == "MIDDAY_CHOP_BAN"
+    assert midday_mon.entries_allowed is False
+
+    # M-3: TIME_STOP fires on Fri->Mon 1-trading-DTE even though calendar dte_at_entry==3.
+    fri_mon_pos = OpenOptionPosition(
+        trade_id="FRI_MON",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        entry_timestamp_et=fri_ts,
+        dte_at_entry=3,
+        dte_trading_at_entry=1,
+        right="P",
+        long_strike=689.0,
+        expiration=date(2026, 6, 22),
+        entry_fill_price=3.00,
+        initial_contracts=2,
+        remaining_contracts=2,
+        chart_invalidation_level=695.0,
+        t1_price=685.0,
+        t2_price=681.0,
+    )
+    ts_stop = evaluate_three_layer_stops(
+        fri_mon_pos,
+        as_of_et=_ts("2026-06-19 10:35:00"),
+        current_mark_mid=3.00,
+        current_bid=2.98,
+    )
+    assert ts_stop.triggered is True
+    assert ts_stop.layer == "TIME_STOP"
+
+    # M-3: Fri 15:45 ET before Mon 08:30 catalyst triggers PRE_CATALYST_FLATTEN (not EOD_0DTE).
+    cfg_cat = InstitutionalOptionsConfig(
+        macro_catalysts_et=(
+            MacroCatalyst(
+                timestamp_et="2026-06-22T08:30:00-04:00",
+                name="Monday Catalyst",
+                block_overnight_holds=True,
+            ),
+        ),
+        opex_dates=(),
+    )
+    fri_close_ts = _ts("2026-06-19 15:45:00")
+    cat_gate = evaluate_calendar_gates(fri_close_ts, cfg_cat)
+    assert cat_gate.prohibit_overnight_0_2_dte is True
+    pre_cat = evaluate_three_layer_stops(
+        fri_mon_pos,
+        as_of_et=fri_close_ts,
+        current_mark_mid=3.50,
+        current_bid=3.48,
+        calendar_gate=cat_gate,
+    )
+    assert pre_cat.triggered is True
+    assert pre_cat.layer == "PRE_CATALYST_FLATTEN"
+
+    # Without catalyst, Fri->Mon does NOT EOD_0DTE_FLATTEN at Friday 15:30 ET; true 0DTE does.
+    no_cat = evaluate_three_layer_stops(
+        fri_mon_pos,
+        as_of_et=_ts("2026-06-19 15:30:00"),
+        current_mark_mid=3.50,
+        current_bid=3.48,
+        calendar_gate=None,
+        config=RiskLimitsConfig(time_stop_max_dte=-1),
+    )
+    assert no_cat.triggered is False
+
+    true_0dte = OpenOptionPosition(
+        trade_id="FRI_0DTE",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        entry_timestamp_et=fri_ts,
+        dte_at_entry=0,
+        dte_trading_at_entry=0,
+        right="P",
+        long_strike=689.0,
+        expiration=fri_d,
+        entry_fill_price=3.00,
+        initial_contracts=2,
+        remaining_contracts=2,
+        chart_invalidation_level=695.0,
+        t1_price=685.0,
+        t2_price=681.0,
+    )
+    eod_0 = evaluate_three_layer_stops(
+        true_0dte,
+        as_of_et=_ts("2026-06-19 15:30:00"),
+        current_mark_mid=3.50,
+        current_bid=3.48,
+    )
+    assert eod_0.triggered is True
+    assert eod_0.layer == "EOD_0DTE_FLATTEN"
+
+
+def test_intraday_walls_front_run_t1_wall_magnet_driver_and_positive_gex_pin_gate() -> None:
+    """Verify Part B intraday GEX walls/max pain, Rules 1-3, and Negative-GEX non-interference."""
+    fri_ts = _ts("2026-06-19 10:00:00")
+    mon_exp = date(2026, 6, 22)
+    spot = 500.0
+
+    # 3+ intraday strikes on Friday->Monday (dte_calendar=3, trading DTE=1 <= 2).
+    contracts = (
+        _make_contract(
+            as_of_et=fri_ts, underlying="SPY", spot=spot, expiration=mon_exp,
+            right="P", strike=495.0, bid=1.50, ask=1.54, iv=0.20, delta=-0.30, oi=8000,
+        ),
+        _make_contract(
+            as_of_et=fri_ts, underlying="SPY", spot=spot, expiration=mon_exp,
+            right="C", strike=495.0, bid=6.50, ask=6.54, iv=0.20, delta=0.70, oi=500,
+        ),
+        _make_contract(
+            as_of_et=fri_ts, underlying="SPY", spot=spot, expiration=mon_exp,
+            right="P", strike=500.0, bid=3.00, ask=3.04, iv=0.20, delta=-0.50, oi=6000,
+        ),
+        _make_contract(
+            as_of_et=fri_ts, underlying="SPY", spot=spot, expiration=mon_exp,
+            right="C", strike=500.0, bid=3.00, ask=3.04, iv=0.20, delta=0.50, oi=6000,
+        ),
+        _make_contract(
+            as_of_et=fri_ts, underlying="SPY", spot=spot, expiration=mon_exp,
+            right="C", strike=503.0, bid=1.40, ask=1.44, iv=0.20, delta=0.35, oi=9000,
+        ),
+        _make_contract(
+            as_of_et=fri_ts, underlying="SPY", spot=spot, expiration=mon_exp,
+            right="P", strike=503.0, bid=4.40, ask=4.44, iv=0.20, delta=-0.65, oi=400,
+        ),
+    )
+    gex_pos = compute_gex_profile(
+        OptionChainSnapshot(
+            as_of_et=fri_ts, underlying="SPY", spot_price=spot, contracts=contracts
+        ),
+        config=Layer1Config(gex_intraday_dte_max=2),
+    )
+    assert gex_pos.intraday_total_gex != 0.0
+    assert gex_pos.intraday_put_wall == 495.0
+    assert gex_pos.intraday_call_wall == 503.0
+    assert gex_pos.intraday_max_pain == 500.0
+
+    # Fewer than 3 OI strikes -> intraday_max_pain is None.
+    gex_two = compute_gex_profile(
+        OptionChainSnapshot(
+            as_of_et=fri_ts,
+            underlying="SPY",
+            spot_price=spot,
+            contracts=contracts[:4],
+        ),
+        config=Layer1Config(gex_intraday_dte_max=2),
+    )
+    assert gex_two.intraday_max_pain is None
+
+    empty_vp = VolumeProfile(
+        buckets=(), volumes=(), poc=0.0, vah=0.0, val=0.0,
+        hvns=(), lvns=(), total_volume=0.0, mean_volume=0.0, std_volume=0.0,
+    )
+    l3_rules = Layer3Config(
+        front_run_intraday_walls_t1=True,
+        min_wall_t1_room_em_mult=0.15,
+        wall_break_proximity_dollars=1.50,
+        tag_wall_magnet_driver=True,
+        vp_front_run_dollars=0.35,
+    )
+    pos_state = replace_gex(gex_pos, regime="POSITIVE_GEX", put_wall=498.0, call_wall=502.0)
+    neg_state = replace_gex(gex_pos, regime="NEGATIVE_GEX", put_wall=498.0, call_wall=502.0)
+
+    # Rule 1: CALL front-runs intraday_call_wall - 0.35 = 501.65 (closer than 500 + 0.5*6 = 503).
+    call_ladder = build_target_ladder(
+        "CALL", 500.0, 6.0, empty_vp, empty_vp, pos_state, None, config=l3_rules
+    )
+    assert call_ladder is not None
+    assert call_ladder.t1 == pytest.approx(501.65)
+    # CALL rejected when room < 0.15 * 6.0 = 0.90.
+    assert (
+        build_target_ladder(
+            "CALL", 501.0, 6.0, empty_vp, empty_vp, pos_state, None, config=l3_rules
+        )
+        is None
+    )
+
+    # Rule 1: Positive-GEX PUT front-runs intraday_put_wall + 0.35 = 498.35 & rejects tight room.
+    put_pos = build_target_ladder(
+        "PUT", 500.0, 6.0, empty_vp, empty_vp, pos_state, None, config=l3_rules
+    )
+    assert put_pos is not None
+    assert put_pos.t1 == pytest.approx(498.35)
+    assert (
+        build_target_ladder(
+            "PUT", 499.0, 6.0, empty_vp, empty_vp, pos_state, None, config=l3_rules
+        )
+        is None
+    )
+
+    # Rule 1: Negative-GEX PUT is NEVER capped or rejected by intraday_put_wall.
+    put_neg = build_target_ladder(
+        "PUT", 499.0, 6.0, empty_vp, empty_vp, neg_state, None, config=l3_rules
+    )
+    assert put_neg is not None
+    assert put_neg.t1 == pytest.approx(496.0)
+
+    # Rule 1 (L-3): Zero-room wall_t1 must be rejected even when min_wall_t1_room_em_mult == 0.0.
+    l3_zero_room = Layer3Config(
+        front_run_intraday_walls_t1=True,
+        min_wall_t1_room_em_mult=0.0,
+        vp_front_run_dollars=0.35,
+    )
+    pos_zero_put = replace_gex(gex_pos, regime="POSITIVE_GEX", put_wall=499.65, call_wall=505.0)
+    neg_zero_put = replace_gex(gex_pos, regime="NEGATIVE_GEX", put_wall=499.65, call_wall=505.0)
+    pos_zero_call = replace_gex(gex_pos, regime="POSITIVE_GEX", put_wall=495.0, call_wall=500.35)
+    assert (
+        build_target_ladder(
+            "PUT", 500.0, 6.0, empty_vp, empty_vp, pos_zero_put, None, config=l3_zero_room
+        )
+        is None
+    )
+    put_pos_tiny_room = build_target_ladder(
+        "PUT", 500.01, 6.0, empty_vp, empty_vp, pos_zero_put, None, config=l3_zero_room
+    )
+    assert put_pos_tiny_room is not None
+    assert put_pos_tiny_room.t1 == pytest.approx(500.0)
+    put_neg_zero_room = build_target_ladder(
+        "PUT", 500.0, 6.0, empty_vp, empty_vp, neg_zero_put, None, config=l3_zero_room
+    )
+    assert put_neg_zero_room is not None
+    assert (
+        build_target_ladder(
+            "CALL", 500.0, 6.0, empty_vp, empty_vp, pos_zero_call, None, config=l3_zero_room
+        )
+        is None
+    )
+    call_tiny_room = build_target_ladder(
+        "CALL", 499.99, 6.0, empty_vp, empty_vp, pos_zero_call, None, config=l3_zero_room
+    )
+    assert call_tiny_room is not None
+    assert call_tiny_room.t1 == pytest.approx(500.0)
+
+    # Rule 2: Wall-magnet driver tag, 34-column schema unchanged, A/B table, and sizing haircut.
+    assert "AVWAP_LIQ_LVN_WALL_MAGNET" in ALLOWED_DRIVER_TAGS
+    from dataclasses import fields
+
+    assert len(fields(TradeTelemetryRecord)) == 34
+    assert put_neg.has_gex_wall_magnet is True
+    assert put_neg.driver_tag == "AVWAP_LIQ_LVN_WALL_MAGNET"
+    put_neg_default = build_target_ladder(
+        "PUT",
+        499.0,
+        6.0,
+        empty_vp,
+        empty_vp,
+        neg_state,
+        None,
+        config=Layer3Config(tag_wall_magnet_driver=False),
+    )
+    assert put_neg_default is not None
+    assert put_neg_default.driver_tag == "AVWAP_LIQ_LVN"
+    assert put_neg_default.has_gex_wall_magnet is True
+
+    put_far = build_target_ladder(
+        "PUT",
+        510.0,
+        6.0,
+        empty_vp,
+        empty_vp,
+        neg_state,
+        None,
+        config=l3_rules,
+    )
+    assert put_far is not None
+    assert put_far.has_gex_wall_magnet is False
+    assert put_far.driver_tag == "AVWAP_LIQ_LVN"
+
+    sz_cfg = InstitutionalOptionsConfig(
+        account_equity=100_000.0,
+        risk=RiskLimitsConfig(put_alloc_pct=0.02, dead_zone_put_sizing_mult=0.5),
+    )
+    sz_mag = compute_asymmetric_position_size(
+        account_equity=100_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=2.00,
+        config=sz_cfg,
+        has_gex_wall_magnet=True,
+    )
+    sz_dead = compute_asymmetric_position_size(
+        account_equity=100_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=2.00,
+        config=sz_cfg,
+        has_gex_wall_magnet=False,
+    )
+    assert sz_dead.contracts == sz_mag.contracts // 2
+    sz_call = compute_asymmetric_position_size(
+        account_equity=100_000.0,
+        direction="CALL",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=2.00,
+        config=sz_cfg,
+        has_gex_wall_magnet=False,
+    )
+    assert sz_call.alloc_pct == pytest.approx(sz_cfg.risk.call_alloc_pct)
+
+    # build_ab_comparison_table includes AVWAP_LIQ_LVN_WALL_MAGNET row.
+    sample_tel = TradeTelemetryRecord(
+        trade_id="WM1",
+        symbol="SPY",
+        vehicle="SPY",
+        direction="PUT",
+        setup_type="PUT_SETUP_A",
+        driver_tag="AVWAP_LIQ_LVN_WALL_MAGNET",
+        fib_confluence_flag=False,
+        gex_regime="NEGATIVE_GEX",
+        dte_at_entry=1,
+        entry_timestamp_et=fri_ts.isoformat(),
+        exit_timestamp_et=fri_ts.isoformat(),
+        spot_entry=499.0,
+        spot_exit=496.0,
+        vix_entry=22.0,
+        vix_exit=23.0,
+        tick_at_entry=-500.0,
+        rvol_5m_at_entry=1.5,
+        em_1d_dollars=6.0,
+        target_t1_em_multiple=0.5,
+        entry_delta=-0.50,
+        entry_iv=0.22,
+        exit_iv=0.23,
+        entry_fill_mid=2.00,
+        weighted_exit_mid=2.60,
+        contracts=2,
+        realized_pnl_usd=120.0,
+        realized_pnl_pct=0.30,
+        risk_budget_usd=400.0,
+        r_multiple=0.30,
+        time_to_t1_minutes=20.0,
+        mae_pct=-0.05,
+        mfe_pct=0.35,
+        exit_reason="T1+BE",
+        vega_theta_efficiency=0.90,
+    )
+    ab_df = build_ab_comparison_table([sample_tel])
+    assert "AVWAP_LIQ_LVN_WALL_MAGNET" in set(ab_df["driver_tag"])
+
+    # Rule 3: Positive-GEX pin alignment rejects trades away from pin_center beyond deadband.
+    d_day = date(2026, 6, 15)
+    spy_5m = _make_rth_bars([d_day], base_price=690.0, step_per_bar=-0.03, volume=150_000.0)
+    qqq_5m = _make_rth_bars([d_day], base_price=626.0, step_per_bar=-0.03, volume=140_000.0)
+    vix_5m = _make_rth_bars([d_day], base_price=21.5, step_per_bar=0.01, volume=0.0)
+
+    class _FixedWallPort:
+        def __init__(self, neg: bool) -> None:
+            self._neg = neg
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            exp = date(2026, 6, 16)
+            pin = round(spot_price) + 10.0  # PUT at spot < pin - 0.25 -> against pin in +GEX
+            c_oi = 1000 if self._neg else 10000
+            p_oi = 10000 if self._neg else 1000
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp,
+                        right="P", strike=round(spot_price), bid=2.98, ask=3.02,
+                        iv=0.22, delta=-0.50, oi=p_oi,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp,
+                        right="P", strike=pin, bid=9.98, ask=10.02,
+                        iv=0.22, delta=-0.90, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp,
+                        right="C", strike=pin, bid=0.50, ask=0.54,
+                        iv=0.22, delta=0.10, oi=c_oi,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp,
+                        right="C", strike=pin + 5.0, bid=0.10, ask=0.14,
+                        iv=0.22, delta=0.05, oi=c_oi,
+                    ),
+                ),
+            )
+
+    pin_cfg = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+        layer1=Layer1Config(
+            require_positive_gex_pin_alignment=True,
+            pin_alignment_deadband_dollars=0.25,
+        ),
+    )
+    res_pos_pin = InstitutionalShortDteRunner(pin_cfg, chain_port=_FixedWallPort(neg=False)).run(
+        {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+    )
+    assert "POSITIVE_GEX_AGAINST_PIN" in {
+        r.reject_reason for r in res_pos_pin.portfolio.rejected_trades
+    }
+    res_neg_pin = InstitutionalShortDteRunner(pin_cfg, chain_port=_FixedWallPort(neg=True)).run(
+        {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+    )
+    assert "POSITIVE_GEX_AGAINST_PIN" not in {
+        r.reject_reason for r in res_neg_pin.portfolio.rejected_trades
+    }
+
+
+def replace_gex(
+    base: Any,
+    *,
+    regime: str,
+    put_wall: float,
+    call_wall: float,
+) -> Any:
+    """Return a copy of GexRegimeState with overridden regime and intraday walls."""
+    from dataclasses import replace
+
+    return replace(
+        base,
+        regime=regime,
+        intraday_put_wall=put_wall,
+        intraday_call_wall=call_wall,
+    )
+
+
+def test_config_from_json_file_accepts_utf8_bom(tmp_path: Path) -> None:
+    """InstitutionalOptionsConfig.from_json_file() loads UTF-8 BOM JSON without error."""
+    cfg = InstitutionalOptionsConfig()
+    bom_path = tmp_path / "bom.json"
+    bom_path.write_bytes(b"\xef\xbb\xbf" + cfg.to_json().encode("utf-8"))
+    assert InstitutionalOptionsConfig.from_json_file(bom_path) == cfg
+
+
 
 

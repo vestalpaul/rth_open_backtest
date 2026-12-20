@@ -32,6 +32,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, default=Path("./outputs/institutional_short_dte"))
     parser.add_argument("--config-json", type=Path, default=None)
     parser.add_argument("--chain-dir", type=Path, default=None)
+    parser.add_argument("--max-chain-staleness-min", type=float, default=10.0)
     parser.add_argument("--account-equity", type=float, default=None)
     parser.add_argument(
         "--vehicle",
@@ -111,7 +112,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "(checked 1m and 5m stores); CALL TICK gate will reject entries."
                 )
 
-    chain_port = HistoricalChainFileAdapter(args.chain_dir) if args.chain_dir is not None else None
+    chain_port = (
+        HistoricalChainFileAdapter(
+            args.chain_dir,
+            max_staleness_minutes=args.max_chain_staleness_min,
+        )
+        if args.chain_dir is not None
+        else None
+    )
     runner = InstitutionalShortDteRunner(cfg, chain_port=chain_port)
     result = runner.run(
         bars_5m,
