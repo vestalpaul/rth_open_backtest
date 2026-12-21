@@ -6,9 +6,9 @@
 .\.venv\Scripts\ruff.exe check .
 .\.venv\Scripts\basedpyright.exe
 ```
-- `pytest` (`9.2.0`, `testpaths = ["tests"]`, `pythonpath = ["."]`): **17/17 PASS** (3 upstream deprecation warnings in `authlib`/`websockets`/`schwab-py`).
+- `pytest` (`9.2.0`, `testpaths = ["tests"]`, `pythonpath = ["."]`): **88/88 PASS** (3 upstream deprecation warnings in `authlib`/`websockets`/`schwab-py`).
 - `ruff` (`0.17.6`, `target-version = "py311"`, `line-length = 100`, rules `E, F, W, I, UP, B, SIM`): **All checks passed** (0 errors).
-- `basedpyright` (`1.40.2`, `typeCheckingMode = "standard"`, 4 root scripts + `tests/`): **0 errors, 0 warnings, 0 notes**.
+- `basedpyright` (`1.40.2`, `typeCheckingMode = "standard"`, 33 `.py` files, `0` inline suppressions): **0 errors, 0 warnings, 0 notes**.
 
 ## Zero-Lookahead & Execution Redlines
 - **Daily ATR(14):** Wilder RMA True Range on daily RTH bars shifted forward 1 session (`shift(1)`).

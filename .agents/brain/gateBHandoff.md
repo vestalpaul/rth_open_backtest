@@ -1,16 +1,23 @@
-# Gate B Handoff — Tier 1–3 Mutation Test Hardening (Mode B Delta Re-Audit)
+# Gate B Audit Handoff — ThetaData `L-6` & `L-7` Remediation
 
-- **Gate B Mode:** `Mode B: Delta Mutation Re-Audit` (`quant-safety-auditor`, read-only verification)
-- **Scope Guard:** `rth_backtest/` untouched (identical to pre-remediation Gate B-passed state); only `tests/test_institutional_short_dte.py` and `.agents/brain/gateBHandoff.md` edited; `./schwab_token.json` and `.env` untouched; no `git commit` or `git push`.
-- **Gate A Stamp:** PASS (`33` `.py` files scanned, `0` suppressions; `ruff check --no-cache .`: `0` errors; `basedpyright`: `0` errors, `0` warnings, `0` notes; `pytest -v`: **77/77 PASS** in `174.75s`, 3 known upstream `authlib`/`websockets`/`schwab-py` warnings)
-- **Closed Findings & Exact Line Ranges (`tests/test_institutional_short_dte.py`):**
-  1. **`M-1` (`M17` — Causal `entry_iv_rank` Rollover & True Hide-the-Future):** `test_tier2_causal_iv_rank_atm_iv_spread_and_spread_hard_stop` (replay & Hide-the-Future block) — tightened short put quote (`bid=2.09, ask=2.11`), `iv_by_day` `[0.16, 0.18, 0.20, 0.16, 0.25]`, positive `long_option` (`d0..d1`), `debit_spread` (`d2`, `entry_iv_rank=100.0`), `long_option` (`d3`, `entry_iv_rank=0.0`) assertions with `end_date=None`, plus `OHLC*10`, `vol*100`, `iv=0.99` corruption on `d3..d4` proving bit-identical pre-`d3` executed and rejected trades.
-  2. **`L-1` (`M16` — Negative Single-Leg & `RUNNER_LOCK` Isolation):** `test_tier2_causal_iv_rank_atm_iv_spread_and_spread_hard_stop` — under `debit_spread_hard_stop_pct=-0.38, put_hard_premium_stop_pct=-0.25`, single-leg (`short_strike=None`) at `-26%` triggers `HARD_PREMIUM_STOP` in both `evaluate_three_layer_stops()` and intrabar `InstitutionalShortDteRunner` replay (`profile_and_execution.py:1574` & `runner.py:1357`), while zero-risk `RUNNER_LOCK` (`locked_short_credit_per_share=2.05`, mark `0.05`) does not trigger.
-  3. **`M-2` (`M06`, `M11`, `M12`, `M19` — Four End-to-End `InstitutionalShortDteRunner.run()` Gates):**
-     - `M06` (next-bar `profit_ratchet_active` arming + 1m intrabar `PROFIT_RATCHET_STOP` at `bid - 0.02`): `test_tier1_stop_geometry_ratchet_eod_flatten_and_entry_gates` (section 8).
-     - `M12` (`min_vix_entry_call` directional VIX gating) & `M11` (`setup_sm.mark_signal_accepted` deferred VWAP pullback latch: `0` trades off vs `1` trade on at `10:05 ET`): `test_tier1_stop_geometry_ratchet_eod_flatten_and_entry_gates` (section 9).
-     - `M19` (`rolling_anchor_lookback_sessions=5` runner wiring across 6 June 2026 sessions vs `None` yielding `None`, finite AVWAPs matching `compute_rolling_multi_anchor_avwaps()`, and `climax_low_B_price` equal to prior 5-session low not static `686.75`): `test_tier3_rolling_multi_anchor_avwaps_context_wiring_and_default_invariance`.
-  4. **`M-2b` (`M11` — Closed):** `L4631-4632` & `L4755-4759` — moved Bar C from `pb_i=57` (`14:20 ET`) to `pb_i=13` (`10:35->10:40 ET` in `PRIME_WINDOW_1`, 10m after Bar B's `10:30 ET` `TIME_STOP` exit) and asserted `len(res_m11_on.portfolio.rejected_trades) == 1` (proving Bar A at `09:40 ET` is the sole rejection and Bar C is suppressed by `mark_signal_accepted`).
-  5. **`L-3` (Closed):** `L4925-4954` — partial-credit `RUNNER_LOCK` (`short_strike=497.0, runner_lock_active=True, entry_fill_price=2.00, locked_short_credit_per_share=1.00`, `current_mark_mid=0.48, current_bid=0.46`) asserts `evaluate_three_layer_stops(...)` triggers `HARD_PREMIUM_STOP` (pinning `and not position.runner_lock_active` in `profile_and_execution.py:1576`).
-  6. **`L-2` (Closed):** `L5042-5116` — 2-lot single-leg `m16` runner check (`debit_spread_hard_stop_pct=-0.38, put_hard_premium_stop_pct=-0.25, intrabar_breakeven_stop=False, put_t1_gain_pct=0.20`) hitting `T1` (`+25%`) then dipping to `-26%` (`mid=1.48`) at `+6m` while 5m close rebounds to `2.05`, asserting exit at `m16_entry_ts + 6m` with `T1+BREAKEVEN_STOP` (pinning `runner.py:1357`).
-- **Ready for Re-Audit:** Run Gate B `Mode B` delta mutation probes to confirm `M-2b` (`M11`), `L-2`, and `L-3` killed (`rth_backtest/` untouched).
+- **Gate B Mode:** `Mode B: Fast Micro-Audit` (Protected Critical-Path File: `download_thetadata_chains.py`)
+- **Prior IDs Remediated:** `L-6`, `L-7` (from `.agents/brain/handoff.md`)
+- **Gate A Stamp (Python 3.14.9, `.venv`):**
+  - `.py` files scanned: `33` | Inline suppressions (`noqa`/`type: ignore`/`pyright: ignore`): `0`
+  - `ruff check --no-cache .`: **0 errors** (`exit 0`)
+  - `basedpyright`: **0 errors, 0 warnings, 0 notes** (`exit 0`)
+  - `pytest -v`: **88/88 PASSED** (`exit 0`, 3 upstream deprecation warnings)
+
+## Modified Ranges
+- `download_thetadata_chains.py:12` — Added `import re`.
+- `download_thetadata_chains.py:331-358` — Updated `_is_non_retryable_message()` to match `({NAME}):` prefixes; added `_format_exception_error()` preserving non-retryable MRO base and gRPC `code()` token `[<TOKEN>]`.
+- `download_thetadata_chains.py:405-443` — Added `_percent_encoded_pattern()` (case-insensitive `%XX` hex classes, exact-case `re.escape` literals, zero quantifiers/backtracking); updated `_redact_secret()` for raw + deduplicated `quote()` / `quote_plus()` variants.
+- `download_thetadata_chains.py:769` — `_download_single_expiration()` formats errors via `_redact_secret(_format_exception_error(exc), api_key)` (3-tuple return unchanged).
+- `download_thetadata_chains.py:1285` — `_execute_symbol_jobs()` formats errors via `_redact_secret(_format_exception_error(exc), api_key)` (`_run_process_job()` 4-tuple unchanged).
+- `tests/test_options_core.py:2370-2467` — Added `test_thetadata_l6_l7_defense_in_depth`.
+
+## Key Audit Focus
+- Verify `_percent_encoded_pattern()` has no catastrophic backtracking, keeps non-encoded literals exact-case, and does not over-redact different-case text.
+- Verify `_redact_secret()` covers raw, uppercase/lowercase/mixed-case percent-encoded `quote()`, and `quote_plus()` (`+` spaces) without altering secret-free output.
+- Verify `_format_exception_error()` + `_is_non_retryable_message()` fast-fail non-retryable subclasses (`ThetaAuthError(AuthenticationError)`) and gRPC `code()` tokens (`[PERMISSION_DENIED]`) with `attempts == 1`, while keeping transient `RuntimeError` retryable.
+- Verify return tuple signatures of `_download_single_expiration()` (3-tuple) and `_run_process_job()` (4-tuple) remain unchanged.

@@ -1119,4 +1119,1349 @@ def test_vectorized_trading_days_to_expiry_matches_scalar_mon_to_sun_no_warnings
         assert vec_dte[idx] == pytest.approx(scalar_dte, abs=1e-12)
 
 
+def _make_sample_thetadata_frames(
+    *,
+    timestamps: list[str],
+    expirations: list[str],
+    strikes: list[float],
+    rights: list[str],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build synthetic ThetaData Greeks, OI, and OHLC frames for ground-truth parity tests."""
+    greeks_rows: list[dict[str, Any]] = []
+    oi_rows: list[dict[str, Any]] = []
+    ohlc_rows: list[dict[str, Any]] = []
+    for ts_s, exp_s, strike, right in zip(timestamps, expirations, strikes, rights, strict=True):
+        greeks_rows.append(
+            {
+                "timestamp": ts_s,
+                "expiration": exp_s,
+                "strike": strike,
+                "right": right,
+                "bid": 2.10,
+                "ask": 2.30,
+                "underlying_price": 550.25,
+                "implied_vol": 0.22,
+                "delta": 0.45 if right.upper().startswith("C") else -0.45,
+                "theta": -0.12,
+                "vega": 14.5,
+            }
+        )
+        day_s = ts_s.split(" ")[0]
+        oi_rows.append(
+            {
+                "timestamp": f"{day_s} 00:00:00",
+                "strike": strike,
+                "right": right,
+                "open_interest": int(strike * 10),
+            }
+        )
+        ohlc_rows.append(
+            {
+                "timestamp": ts_s,
+                "strike": strike,
+                "right": right,
+                "volume": int(strike),
+            }
+        )
+    return pd.DataFrame(greeks_rows), pd.DataFrame(oi_rows), pd.DataFrame(ohlc_rows)
+
+
+def test_normalize_thetadata_frame_vectorized_parity_single_and_multi_exp() -> None:
+    """Vectorized normalizer matches BS greeks, OCC formatting, and joins on 1 & N expirations."""
+    expected_cols = [
+        "as_of_et",
+        "underlying",
+        "spot_price",
+        "option_symbol",
+        "expiration",
+        "right",
+        "strike",
+        "bid",
+        "ask",
+        "mid",
+        "iv",
+        "delta",
+        "gamma",
+        "theta",
+        "vega",
+        "open_interest",
+        "volume",
+    ]
+
+    # Single-expiration fast path
+    g1, oi1, ohlc1 = _make_sample_thetadata_frames(
+        timestamps=[
+            "2026-06-15 10:00:00",
+            "2026-06-15 09:35:00",
+            "2026-06-15 09:35:00",
+        ],
+        expirations=["2026-06-19", "2026-06-19", "2026-06-19"],
+        strikes=[555.0, 550.0, 550.0],
+        rights=["CALL", "PUT", "CALL"],
+    )
+    # Duplicate OI row verifies keep="last"
+    oi1_dup = pd.concat(
+        [
+            oi1,
+            pd.DataFrame(
+                [
+                    {
+                        "timestamp": "2026-06-15 00:00:00",
+                        "strike": 550.0,
+                        "right": "CALL",
+                        "open_interest": 9999,
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    norm1 = download_thetadata_chains.normalize_thetadata_frame(
+        g1, symbol="spy", oi_df=oi1_dup, ohlc_df=ohlc1
+    )
+    assert list(norm1.columns) == expected_cols
+    assert len(norm1) == 3
+    assert norm1["underlying"].tolist() == ["SPY", "SPY", "SPY"]
+    # Sorted by [as_of_et, expiration, strike, right]
+    assert norm1["option_symbol"].tolist() == [
+        "SPY   260619C00550000",
+        "SPY   260619P00550000",
+        "SPY   260619C00555000",
+    ]
+    assert norm1["open_interest"].tolist() == [9999, 5500, 5550]
+    assert norm1["volume"].tolist() == [550, 550, 555]
+    assert norm1["vega"].iloc[0] == pytest.approx(0.145, abs=1e-12)
+
+    # Independent ground-truth gamma check against rth_backtest.options.pricing.bs_greeks
+    for row in norm1.to_dict(orient="records"):
+        exp_close = pd.Timestamp(f"{row['expiration']} 16:00:00", tz=ET_TZ)
+        t_yr = max(0.0, (exp_close - row["as_of_et"]).total_seconds() / (365.0 * 86400.0))
+        right_val: OptionRight = "C" if row["right"] == "C" else "P"
+        ref_greeks = bs_greeks(
+            spot=float(row["spot_price"]),
+            strike=float(row["strike"]),
+            time_to_expiry=t_yr,
+            rate=0.045,
+            volatility=float(row["iv"]),
+            right=right_val,
+            dividend_yield=0.013,
+        )
+        assert float(row["gamma"]) == pytest.approx(ref_greeks.gamma, rel=1e-11, abs=1e-12)
+
+    # Multi-expiration fallback path (2 distinct expirations)
+    g2, oi2, ohlc2 = _make_sample_thetadata_frames(
+        timestamps=["2026-06-15 10:00:00", "2026-06-15 10:00:00"],
+        expirations=["2026-06-26", "2026-06-19"],
+        strikes=[560.0, 550.0],
+        rights=["PUT", "CALL"],
+    )
+    norm2 = download_thetadata_chains.normalize_thetadata_frame(
+        g2, symbol="SPY", oi_df=oi2, ohlc_df=ohlc2
+    )
+    assert list(norm2.columns) == expected_cols
+    assert norm2["expiration"].tolist() == ["2026-06-19", "2026-06-26"]
+    assert norm2["option_symbol"].tolist() == [
+        "SPY   260619C00550000",
+        "SPY   260626P00560000",
+    ]
+    for row in norm2.to_dict(orient="records"):
+        exp_close = pd.Timestamp(f"{row['expiration']} 16:00:00", tz=ET_TZ)
+        t_yr = max(0.0, (exp_close - row["as_of_et"]).total_seconds() / (365.0 * 86400.0))
+        right_val2: OptionRight = "C" if row["right"] == "C" else "P"
+        ref_greeks = bs_greeks(
+            spot=float(row["spot_price"]),
+            strike=float(row["strike"]),
+            time_to_expiry=t_yr,
+            rate=0.045,
+            volatility=float(row["iv"]),
+            right=right_val2,
+            dividend_yield=0.013,
+        )
+        assert float(row["gamma"]) == pytest.approx(ref_greeks.gamma, rel=1e-11, abs=1e-12)
+
+
+def test_thetadata_no_data_fast_fail_and_graceful_oi_ohlc_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NoDataFoundError & auth/arg errors do 0 retries; OI/OHLC NoData keeps valid Greeks."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(download_thetadata_chains.pytime, "sleep", sleeps.append)
+
+    class NoDataFoundError(Exception):
+        pass
+
+    class AuthenticationError(Exception):
+        pass
+
+    class _GrpcInvalidArgError(Exception):
+        def code(self) -> str:
+            return "StatusCode.INVALID_ARGUMENT"
+
+    for exc_cls in (NoDataFoundError, AuthenticationError, _GrpcInvalidArgError):
+        calls = 0
+
+        def _failing(cls: type[Exception] = exc_cls) -> None:
+            nonlocal calls
+            calls += 1
+            raise cls("non-retryable")
+
+        with pytest.raises(exc_cls):
+            download_thetadata_chains._with_retry(_failing, retries=4, base_delay=1.0)
+        assert calls == 1
+    assert sleeps == []
+
+    # Case 1: Greeks raises NoDataFoundError -> returns (exp, 0, None) with 0 sleeps
+    class _NoGreeksClient:
+        def __init__(self) -> None:
+            self.greeks_calls = 0
+
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            self.greeks_calls += 1
+            raise NoDataFoundError("no greeks")
+
+    c1 = _NoGreeksClient()
+    cache1 = tmp_path / "no_greeks.parquet"
+    _, rows1, err1 = download_thetadata_chains._download_single_expiration(
+        client=c1,
+        symbol="SPY",
+        expiration=date(2026, 6, 19),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=True,
+        cache_path=cache1,
+    )
+    assert rows1 == 0
+    assert err1 is None
+    assert c1.greeks_calls == 1
+    assert not cache1.exists()
+    assert sleeps == []
+
+    # Case 2: Greeks succeeds, OI and OHLC raise NoDataFoundError -> valid Greeks saved with 0s
+    g_df, _, _ = _make_sample_thetadata_frames(
+        timestamps=["2026-06-15 10:00:00"],
+        expirations=["2026-06-19"],
+        strikes=[550.0],
+        rights=["CALL"],
+    )
+
+    class _AuxNoDataClient:
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return g_df
+
+        def option_history_open_interest(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            raise NoDataFoundError("no oi")
+
+        def option_history_ohlc(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            raise NoDataFoundError("no ohlc")
+
+    cache2 = tmp_path / "greeks_only.parquet"
+    _, rows2, err2 = download_thetadata_chains._download_single_expiration(
+        client=_AuxNoDataClient(),
+        symbol="SPY",
+        expiration=date(2026, 6, 19),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=True,
+        cache_path=cache2,
+    )
+    assert err2 is None
+    assert rows2 == 1
+    assert cache2.exists()
+    saved = pd.read_parquet(cache2)
+    assert saved["open_interest"].tolist() == [0]
+    assert saved["volume"].tolist() == [0]
+    assert float(saved["gamma"].iloc[0]) > 0.0
+    assert sleeps == []
+
+
+def test_thetadata_strike_range_rth_time_and_chunking_gt_30_days(tmp_path: Path) -> None:
+    """Downloader forwards strike_range & RTH times and splits >30-day windows cleanly."""
+    from datetime import time
+
+    greeks_calls: list[dict[str, Any]] = []
+    oi_calls: list[dict[str, Any]] = []
+    ohlc_calls: list[dict[str, Any]] = []
+
+    class _RecordingClient:
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            greeks_calls.append(dict(kwargs))
+            ts = f"{kwargs['start_date'].isoformat()} 10:00:00"
+            g_df, _, _ = _make_sample_thetadata_frames(
+                timestamps=[ts],
+                expirations=["2026-07-17"],
+                strikes=[550.0],
+                rights=["CALL"],
+            )
+            return g_df
+
+        def option_history_open_interest(self, **kwargs: Any) -> pd.DataFrame:
+            oi_calls.append(dict(kwargs))
+            ts = f"{kwargs['start_date'].isoformat()} 10:00:00"
+            _, oi_df, _ = _make_sample_thetadata_frames(
+                timestamps=[ts],
+                expirations=["2026-07-17"],
+                strikes=[550.0],
+                rights=["CALL"],
+            )
+            return oi_df
+
+        def option_history_ohlc(self, **kwargs: Any) -> pd.DataFrame:
+            ohlc_calls.append(dict(kwargs))
+            ts = f"{kwargs['start_date'].isoformat()} 10:00:00"
+            _, _, ohlc_df = _make_sample_thetadata_frames(
+                timestamps=[ts],
+                expirations=["2026-07-17"],
+                strikes=[550.0],
+                rights=["CALL"],
+            )
+            return ohlc_df
+
+    cache_path = tmp_path / "chunked.parquet"
+    _, row_cnt, err = download_thetadata_chains._download_single_expiration(
+        client=_RecordingClient(),
+        symbol="SPY",
+        expiration=date(2026, 7, 17),
+        win_start=date(2026, 6, 1),
+        win_end=date(2026, 7, 16),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=True,
+        cache_path=cache_path,
+    )
+    assert err is None
+    assert row_cnt == 2
+
+    expected_chunks = [
+        (date(2026, 6, 1), date(2026, 7, 1)),
+        (date(2026, 7, 2), date(2026, 7, 16)),
+    ]
+    assert [(c["start_date"], c["end_date"]) for c in greeks_calls] == expected_chunks
+    assert [(c["start_date"], c["end_date"]) for c in oi_calls] == expected_chunks
+    assert [(c["start_date"], c["end_date"]) for c in ohlc_calls] == expected_chunks
+
+    for call in greeks_calls:
+        assert call["strike_range"] == 60
+        assert call["start_time"] == time(9, 30, 0)
+        assert call["end_time"] == time(16, 0, 0)
+    for call in oi_calls:
+        assert call["strike_range"] == 60
+    for call in ohlc_calls:
+        assert call["strike_range"] == 60
+        assert call["start_time"] == time(9, 30, 0)
+        assert call["end_time"] == time(16, 0, 0)
+
+
+def test_thetadata_atomic_write_corrupt_cache_and_metadata_invalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Atomic writes clean .tmp on failure; corrupt & narrower-meta caches re-download."""
+    g_df, oi_df, ohlc_df = _make_sample_thetadata_frames(
+        timestamps=["2026-06-15 10:00:00"],
+        expirations=["2026-06-19"],
+        strikes=[550.0],
+        rights=["CALL"],
+    )
+    norm = download_thetadata_chains.normalize_thetadata_frame(
+        g_df, symbol="SPY", oi_df=oi_df, ohlc_df=ohlc_df
+    )
+
+    # 1. Atomic write failure cleans up sibling .tmp file
+    fail_target = tmp_path / "atomic_fail.parquet"
+
+    def _boom_replace(src: Any, dst: Any) -> None:
+        del src, dst
+        raise OSError("simulated replace failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(download_thetadata_chains.os, "replace", _boom_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            download_thetadata_chains._write_parquet_atomic(norm, fail_target)
+    assert not fail_target.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 2. Corrupt/truncated cache file is detected and re-downloaded
+    corrupt_path = tmp_path / "corrupt.parquet"
+    corrupt_path.write_bytes(b"TRUNCATED_NOT_PARQUET")
+    assert not download_thetadata_chains._is_valid_cache_file(
+        corrupt_path,
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=20,
+        include_ohlc=False,
+    )
+
+    class _GoodClient:
+        def __init__(self) -> None:
+            self.downloads = 0
+
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            self.downloads += 1
+            return g_df
+
+        def option_history_open_interest(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return oi_df
+
+        def option_history_ohlc(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return ohlc_df
+
+    client = _GoodClient()
+    _, rows_repaired, err = download_thetadata_chains._download_single_expiration(
+        client=client,
+        symbol="SPY",
+        expiration=date(2026, 6, 19),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=20,
+        include_ohlc=False,
+        cache_path=corrupt_path,
+    )
+    assert err is None
+    assert rows_repaired == 1
+    assert client.downloads == 1
+
+    # Matching request -> cache hit (-1), no new download
+    _, rows_hit, err_hit = download_thetadata_chains._download_single_expiration(
+        client=client,
+        symbol="SPY",
+        expiration=date(2026, 6, 19),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=20,
+        include_ohlc=False,
+        cache_path=corrupt_path,
+    )
+    assert err_hit is None
+    assert rows_hit == -1
+    assert client.downloads == 1
+
+    # Wider strike_range=60 invalidates strike_range=20 cache
+    _, rows_wide, err_wide = download_thetadata_chains._download_single_expiration(
+        client=client,
+        symbol="SPY",
+        expiration=date(2026, 6, 19),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=False,
+        cache_path=corrupt_path,
+    )
+    assert err_wide is None
+    assert rows_wide == 1
+    assert client.downloads == 2
+
+    # Requiring include_ohlc=True invalidates include_ohlc=False cache
+    _, rows_ohlc, err_ohlc = download_thetadata_chains._download_single_expiration(
+        client=client,
+        symbol="SPY",
+        expiration=date(2026, 6, 19),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=True,
+        cache_path=corrupt_path,
+    )
+    assert err_ohlc is None
+    assert rows_ohlc == 1
+    assert client.downloads == 3
+
+    # 3. Legacy Parquet without custom metadata passes default check, fails strict_cache_meta
+    legacy_path = tmp_path / "legacy.parquet"
+    norm.to_parquet(legacy_path, index=False)
+    assert download_thetadata_chains._is_valid_cache_file(
+        legacy_path,
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=True,
+        strict_cache_meta=False,
+    )
+    assert not download_thetadata_chains._is_valid_cache_file(
+        legacy_path,
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 19),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=True,
+        strict_cache_meta=True,
+    )
+
+
+def test_thetadata_aimd_controller_and_jitter_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AIMD scales down on 429 + cooldown, scales up on gain, holds on plateau/blip/no_data."""
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def _fake_clock() -> float:
+        return now[0]
+
+    def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    ctrl = download_thetadata_chains.AdaptiveConcurrencyController(
+        start_workers=12,
+        min_workers=2,
+        max_workers=16,
+        window_size=4,
+        window_seconds=60.0,
+        cooldown_seconds=3.0,
+        blip_threshold=3,
+        plateau_gain_ratio=0.05,
+        clock=_fake_clock,
+        sleep_fn=_fake_sleep,
+    )
+
+    # 1. Rate-limit -> multiplicative decrease 12 -> int(12 * 0.7) == 8 + cooldown gate
+    ctrl.record_retry(RuntimeError("HTTP 429 RESOURCE_EXHAUSTED"), attempt=0, delay=2.0)
+    assert ctrl.current_workers == 8
+    assert ctrl.cooldown_remaining() == pytest.approx(3.0)
+    # Concurrent 429 inside cooldown does not double-collapse workers
+    ctrl.record_retry(RuntimeError("429 throttle"), attempt=0, delay=2.0)
+    assert ctrl.current_workers == 8
+    ctrl.wait_if_cooling_down()
+    assert sleeps == [pytest.approx(3.0)]
+    assert ctrl.cooldown_remaining() == 0.0
+
+    # Drain window with the rate-limit event present -> holds at 8
+    action: str | None = None
+    for _ in range(4):
+        now[0] += 1.0
+        _, action = ctrl.record_completion(ok=True)
+    assert ctrl.current_workers == 8
+    assert action is not None and "HOLD" in action
+
+    # 2. Clean window 1 (4 completions in 4.0s = 60 exp/min) -> AI 8 -> 9
+    for _ in range(4):
+        now[0] += 1.0
+        _, action = ctrl.record_completion(ok=True)
+    assert ctrl.current_workers == 9
+    assert action is not None and "AI 8->9" in action
+
+    # 3. Clean window 2 with throughput gain (4 completions in 2.0s = 120 exp/min) -> AI 9 -> 10
+    for _ in range(4):
+        now[0] += 0.5
+        _, action = ctrl.record_completion(ok=True)
+    assert ctrl.current_workers == 10
+    assert action is not None and "AI 9->10" in action
+
+    # 4. Clean window 3 with throughput plateau (4 completions in 2.0s = 120 exp/min) -> HOLD 10
+    for _ in range(4):
+        now[0] += 0.5
+        _, action = ctrl.record_completion(ok=True)
+    assert ctrl.current_workers == 10
+    assert action is not None and "plateau" in action
+
+    # 5. Isolated non-429 blip below threshold (1 timeout < 3) -> HOLD 10
+    ctrl.record_retry(RuntimeError("read timed out"), attempt=0, delay=1.0)
+    for _ in range(4):
+        now[0] += 0.5
+        _, action = ctrl.record_completion(ok=True)
+    assert ctrl.current_workers == 10
+    assert action is not None and "blip=1" in action
+
+    # 6. NoDataFoundError never penalizes workers
+    class NoDataFoundError(Exception):
+        pass
+
+    ctrl.record_retry(NoDataFoundError("empty"), attempt=0, delay=0.0)
+    for _ in range(4):
+        now[0] += 0.5
+        _, action = ctrl.record_completion(ok=True, no_data=True)
+    assert ctrl.current_workers == 10
+    assert action is not None and "no_data" in action
+
+    # 7. Jittered exponential backoff bounds in _with_retry
+    retry_sleeps: list[float] = []
+    monkeypatch.setattr(download_thetadata_chains.pytime, "sleep", retry_sleeps.append)
+    seen_callbacks: list[tuple[int, float]] = []
+    calls = 0
+
+    def _flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 4:
+            raise RuntimeError("transient 503")
+        return "ok"
+
+    res = download_thetadata_chains._with_retry(
+        _flaky,
+        retries=4,
+        base_delay=2.0,
+        on_retry=lambda _exc, att, dly: seen_callbacks.append((att, dly)),
+    )
+    assert res == "ok"
+    assert len(retry_sleeps) == 3
+    assert len(seen_callbacks) == 3
+    for attempt_idx, delay_val in enumerate(retry_sleeps):
+        raw = 2.0 * (2**attempt_idx)
+        assert 0.5 * raw <= delay_val <= 1.5 * raw
+        assert seen_callbacks[attempt_idx] == (attempt_idx, delay_val)
+
+
+def test_thetadata_streaming_merge_parity_and_adapter_compatibility(tmp_path: Path) -> None:
+    """Streaming month-by-month ParquetWriter merge is bit-identical to in-memory concat+sort."""
+    # Expiration 1 spans May 29 -> June 2 (crosses May/June boundary)
+    g1, oi1, ohlc1 = _make_sample_thetadata_frames(
+        timestamps=[
+            "2026-05-29 15:55:00",
+            "2026-06-01 09:35:00",
+            "2026-06-02 10:00:00",
+        ],
+        expirations=["2026-06-05", "2026-06-05", "2026-06-05"],
+        strikes=[540.0, 545.0, 540.0],
+        rights=["CALL", "PUT", "CALL"],
+    )
+    # Expiration 2 spans June 1 -> July 2 (crosses June/July boundary, overlaps Exp 1)
+    g2, oi2, ohlc2 = _make_sample_thetadata_frames(
+        timestamps=[
+            "2026-06-01 09:35:00",
+            "2026-06-30 15:55:00",
+            "2026-07-01 09:35:00",
+            "2026-07-02 10:05:00",
+        ],
+        expirations=["2026-07-03", "2026-07-03", "2026-07-03", "2026-07-03"],
+        strikes=[545.0, 550.0, 555.0, 560.0],
+        rights=["CALL", "PUT", "CALL", "PUT"],
+    )
+    # Expiration 3 purely in July with earlier timestamp than Exp 2's last bar
+    g3, oi3, ohlc3 = _make_sample_thetadata_frames(
+        timestamps=["2026-07-01 09:35:00"],
+        expirations=["2026-07-10"],
+        strikes=[550.0],
+        rights=["PUT"],
+    )
+
+    norm_fn = download_thetadata_chains.normalize_thetadata_frame
+    frames = [
+        norm_fn(g1, symbol="SPY", oi_df=oi1, ohlc_df=ohlc1),
+        norm_fn(g2, symbol="SPY", oi_df=oi2, ohlc_df=ohlc2),
+        norm_fn(g3, symbol="SPY", oi_df=oi3, ohlc_df=ohlc3),
+    ]
+    cache_paths: list[Path] = []
+    for idx, frame in enumerate(frames):
+        p = tmp_path / f"exp_{idx}.parquet"
+        download_thetadata_chains._write_parquet_atomic(frame, p)
+        cache_paths.append(p)
+
+    # Pass cache_paths out of chronological order to verify strict global sort
+    streamed_path = tmp_path / "SPY_chains.parquet"
+    written_rows = download_thetadata_chains.merge_cached_parquets_streaming(
+        [cache_paths[2], cache_paths[0], cache_paths[1]],
+        streamed_path,
+    )
+
+    ref_df = (
+        pd.concat([pd.read_parquet(p) for p in cache_paths], ignore_index=True)
+        .sort_values(by=["as_of_et", "expiration", "strike", "right"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+    streamed_df = pd.read_parquet(streamed_path)
+    assert written_rows == len(ref_df)
+    pd.testing.assert_frame_equal(streamed_df, ref_df, check_exact=True)
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Verify HistoricalChainFileAdapter loads streamed Parquet cleanly with America/New_York tz
+    adapter = HistoricalChainFileAdapter(tmp_path)
+    target_ts = to_et_timestamp("2026-06-01T09:35:00-04:00")
+    snap = adapter.get_chain("SPY", target_ts, 550.25)
+    assert len(snap.contracts) == 2
+    assert snap.as_of_et == target_ts
+
+
+def test_thetadata_permanent_failure_writes_redacted_json_and_exits_nonzero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Permanent expiration failures write redacted *_failed_expirations.json and return 1."""
+    import sys
+    import types
+
+    secret = "THETA_FAIL_JSON_SECRET_999"
+    good_exp = date(2026, 6, 16)
+    bad_exp = date(2026, 6, 17)
+
+    g_good, oi_good, _ = _make_sample_thetadata_frames(
+        timestamps=["2026-06-15 10:00:00"],
+        expirations=["2026-06-16"],
+        strikes=[550.0],
+        rights=["CALL"],
+    )
+
+    class _PartialFailClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def option_list_expirations(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return pd.DataFrame({"expiration": ["2026-06-16", "2026-06-17"]})
+
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            if kwargs["expiration"] == bad_exp:
+                raise RuntimeError(f"500 Server Error for api_key={secret}")
+            return g_good
+
+        def option_history_open_interest(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return oi_good
+
+    fake_pkg = types.ModuleType("thetadata")
+    fake_client_mod = types.ModuleType("thetadata.client")
+    monkeypatch.setattr(fake_client_mod, "ThetaClient", _PartialFailClient, raising=False)
+    monkeypatch.setattr(fake_pkg, "client", fake_client_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "thetadata", fake_pkg)
+    monkeypatch.setitem(sys.modules, "thetadata.client", fake_client_mod)
+    monkeypatch.setattr(download_thetadata_chains.pytime, "sleep", lambda _: None)
+
+    rc = download_thetadata_chains.main(
+        [
+            "--symbols",
+            "SPY",
+            "--start-date",
+            "2026-06-15",
+            "--end-date",
+            "2026-06-18",
+            "--max-dte",
+            "5",
+            "--skip-ohlc",
+            "--max-requeue",
+            "1",
+            "--api-key",
+            secret,
+            "--out-dir",
+            str(tmp_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert rc == 1
+    assert secret not in combined
+    assert "<REDACTED>" in combined
+
+    failed_json = tmp_path / "SPY_failed_expirations.json"
+    assert failed_json.exists()
+    raw_text = failed_json.read_text(encoding="utf-8")
+    assert secret not in raw_text
+    assert "<REDACTED>" in raw_text
+    payload = json.loads(raw_text)
+    assert payload["symbol"] == "SPY"
+    assert payload["failed_count"] == 1
+    assert payload["failures"][0]["expiration"] == bad_exp.isoformat()
+    assert payload["failures"][0]["attempts"] == 2
+
+    # Successful expiration was still cached and merged
+    merged_path = tmp_path / "SPY_chains.parquet"
+    assert merged_path.exists()
+    merged_df = pd.read_parquet(merged_path)
+    assert len(merged_df) == 1
+    assert merged_df["expiration"].tolist() == [good_exp.isoformat()]
+
+
+def test_thetadata_corrupt_cache_survives_nodata_and_streaming_merge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Corrupt cache files are unlinked on empty re-download and skipped by streaming merge."""
+    import sys
+    import types
+
+    good_exp = date(2026, 6, 16)
+    bad_exp = date(2026, 6, 17)
+    cache_dir = tmp_path / "_cache" / "SPY"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    corrupt_path = cache_dir / f"{bad_exp.isoformat()}.parquet"
+    corrupt_path.write_bytes(b"TRUNCATED_CORRUPT_FILE")
+
+    g_good, oi_good, _ = _make_sample_thetadata_frames(
+        timestamps=["2026-06-15 10:00:00"],
+        expirations=["2026-06-16"],
+        strikes=[550.0],
+        rights=["CALL"],
+    )
+
+    class NoDataFoundError(Exception):
+        pass
+
+    class _NoDataClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def option_list_expirations(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return pd.DataFrame({"expiration": [good_exp.isoformat(), bad_exp.isoformat()]})
+
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            if kwargs["expiration"] == bad_exp:
+                raise NoDataFoundError("No data for expiration")
+            return g_good
+
+        def option_history_open_interest(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return oi_good
+
+    fake_pkg = types.ModuleType("thetadata")
+    fake_client_mod = types.ModuleType("thetadata.client")
+    monkeypatch.setattr(fake_client_mod, "ThetaClient", _NoDataClient, raising=False)
+    monkeypatch.setattr(fake_pkg, "client", fake_client_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "thetadata", fake_pkg)
+    monkeypatch.setitem(sys.modules, "thetadata.client", fake_client_mod)
+
+    rc = download_thetadata_chains.main(
+        [
+            "--symbols",
+            "SPY",
+            "--start-date",
+            "2026-06-15",
+            "--end-date",
+            "2026-06-18",
+            "--max-dte",
+            "5",
+            "--skip-ohlc",
+            "--api-key",
+            "DUMMY_KEY",
+            "--out-dir",
+            str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    assert not corrupt_path.exists()
+    merged_path = tmp_path / "SPY_chains.parquet"
+    assert merged_path.exists()
+    merged_df = pd.read_parquet(merged_path)
+    assert len(merged_df) == 1
+    assert merged_df["expiration"].tolist() == [good_exp.isoformat()]
+
+    # Direct streaming merge skips corrupt file with warning and merges healthy rows
+    corrupt_direct = tmp_path / "corrupt_direct.parquet"
+    corrupt_direct.write_bytes(b"TRUNCATED_CORRUPT_FILE")
+    valid_path = cache_dir / f"{good_exp.isoformat()}.parquet"
+    direct_out = tmp_path / "direct_merged.parquet"
+    capsys.readouterr()
+    merged_rows = download_thetadata_chains.merge_cached_parquets_streaming(
+        [valid_path, corrupt_direct], direct_out
+    )
+    captured = capsys.readouterr()
+    assert merged_rows == 1
+    assert "[MERGE] WARNING:" in captured.out
+    assert "corrupt_direct.parquet" in captured.out
+    assert pd.read_parquet(direct_out)["expiration"].tolist() == [good_exp.isoformat()]
+
+
+def test_thetadata_broken_process_pool_records_redacted_failures_and_exits_nonzero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """BrokenProcessPool aborts cleanly on submit/result, redacts secrets, and exits 1."""
+    import sys
+    import types
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+
+    secret = "THETA_POOL_SECRET_+/=%99"
+    cached_exp = date(2026, 6, 16)
+    exp1 = date(2026, 6, 17)
+    exp2 = date(2026, 6, 18)
+    exp3 = date(2026, 6, 19)
+
+    g_cached, oi_cached, _ = _make_sample_thetadata_frames(
+        timestamps=["2026-06-15 10:00:00"],
+        expirations=[cached_exp.isoformat()],
+        strikes=[550.0],
+        rights=["CALL"],
+    )
+    cache_dir = tmp_path / "_cache" / "SPY"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_df = download_thetadata_chains.normalize_thetadata_frame(
+        g_cached, symbol="SPY", oi_df=oi_cached
+    )
+    cached_meta = download_thetadata_chains._build_cache_meta(
+        symbol="SPY",
+        expiration=cached_exp,
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 16),
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+    )
+    download_thetadata_chains._write_parquet_atomic(
+        cached_df, cache_dir / f"{cached_exp.isoformat()}.parquet", meta=cached_meta
+    )
+
+    # 1. Direct _init_worker_process secret-redaction check
+    class _BrokenInitClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            raise RuntimeError(f"auth failed for key={secret}")
+
+    fake_pkg = types.ModuleType("thetadata")
+    fake_client_mod = types.ModuleType("thetadata.client")
+    monkeypatch.setattr(fake_client_mod, "ThetaClient", _BrokenInitClient, raising=False)
+    monkeypatch.setattr(fake_pkg, "client", fake_client_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "thetadata", fake_pkg)
+    monkeypatch.setitem(sys.modules, "thetadata.client", fake_client_mod)
+
+    with pytest.raises(RuntimeError) as init_exc:
+        download_thetadata_chains._init_worker_process(secret)
+    assert secret not in str(init_exc.value)
+    assert "<REDACTED>" in str(init_exc.value)
+
+    # 2. Direct _run_process_job check
+    class _StubWorkerClient:
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return g_cached
+
+        def option_history_open_interest(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return oi_cached
+
+    monkeypatch.setattr(download_thetadata_chains, "_WORKER_CLIENT", _StubWorkerClient())
+    monkeypatch.setattr(download_thetadata_chains, "_WORKER_API_KEY", secret)
+    pjob_ok = download_thetadata_chains._ProcessJob(
+        symbol="SPY",
+        expiration=cached_exp,
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 16),
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+        cache_path=tmp_path / "run_job_ok.parquet",
+        strict_cache_meta=False,
+    )
+    j_exp, j_rows, j_err, j_retries = download_thetadata_chains._run_process_job(pjob_ok)
+    assert j_exp == cached_exp
+    assert j_rows == 1
+    assert j_err is None
+    assert j_retries == []
+
+    # 3. main() with BrokenProcessPool raised from fut.result()
+    class _ListOnlyClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def option_list_expirations(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            return pd.DataFrame(
+                {
+                    "expiration": [
+                        cached_exp.isoformat(),
+                        exp1.isoformat(),
+                        exp2.isoformat(),
+                        exp3.isoformat(),
+                    ]
+                }
+            )
+
+    monkeypatch.setattr(fake_client_mod, "ThetaClient", _ListOnlyClient, raising=False)
+
+    shutdown_calls: list[tuple[bool, bool]] = []
+
+    class _FakeBrokenOnResultPool:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+            del fn, args, kwargs
+            fut: Future[Any] = Future()
+            fut.set_exception(BrokenProcessPool(f"worker died for api_key={secret}"))
+            return fut
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append((wait, cancel_futures))
+
+    monkeypatch.setattr(
+        download_thetadata_chains, "ProcessPoolExecutor", _FakeBrokenOnResultPool
+    )
+
+    rc = download_thetadata_chains.main(
+        [
+            "--symbols",
+            "SPY",
+            "--start-date",
+            "2026-06-15",
+            "--end-date",
+            "2026-06-20",
+            "--max-dte",
+            "5",
+            "--strike-range",
+            "40",
+            "--skip-ohlc",
+            "--processes",
+            "2",
+            "--workers",
+            "2",
+            "--api-key",
+            secret,
+            "--out-dir",
+            str(tmp_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert secret not in (captured.out + captured.err)
+    assert "<REDACTED>" in (captured.out + captured.err)
+    assert shutdown_calls == [(True, True)]
+
+    failed_json = tmp_path / "SPY_failed_expirations.json"
+    assert failed_json.exists()
+    raw_json = failed_json.read_text(encoding="utf-8")
+    assert secret not in raw_json
+    assert "<REDACTED>" in raw_json
+    payload = json.loads(raw_json)
+    failed_exps = {item["expiration"] for item in payload["failures"]}
+    assert failed_exps == {exp1.isoformat(), exp2.isoformat(), exp3.isoformat()}
+
+    merged_path = tmp_path / "SPY_chains.parquet"
+    assert merged_path.exists()
+    assert pd.read_parquet(merged_path)["expiration"].tolist() == [cached_exp.isoformat()]
+
+    # 4. BrokenProcessPool raised directly from executor.submit()
+    class _FakeBrokenOnSubmitPool:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+            del fn, args, kwargs
+            raise BrokenProcessPool(f"submit died for key={secret}")
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append((wait, cancel_futures))
+
+    monkeypatch.setattr(
+        download_thetadata_chains, "ProcessPoolExecutor", _FakeBrokenOnSubmitPool
+    )
+    _, submit_failures = download_thetadata_chains._execute_symbol_jobs(
+        sym="SPY",
+        pending_jobs=[
+            (exp1, date(2026, 6, 15), exp1, tmp_path / "e1.parquet"),
+            (exp2, date(2026, 6, 15), exp2, tmp_path / "e2.parquet"),
+        ],
+        total_jobs=2,
+        cached_count=0,
+        client=None,
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+        api_key=secret,
+        strict_cache_meta=False,
+        adaptive=False,
+        start_workers=2,
+        min_workers=1,
+        max_workers=2,
+        processes=2,
+        max_requeue=2,
+    )
+    assert set(submit_failures.keys()) == {exp1, exp2}
+    for _, _, tries, msg in submit_failures.values():
+        assert tries == 1
+        assert secret not in msg
+        assert "<REDACTED>" in msg
+
+
+def test_thetadata_remediation_polish_low_items(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify L-1 AIMD cap re-read, L-2 URL redaction, L-3 class fast-fail, and L-4 strike=0."""
+    import urllib.parse
+    from concurrent.futures import Future
+
+    # L-1: no submission overshoot when current_workers drops during wait_if_cooling_down()
+    submitted_exps: list[date] = []
+
+    class _DroppingController:
+        def __init__(self) -> None:
+            self.current_workers = 2
+            self.wait_calls = 0
+
+        def wait_if_cooling_down(self) -> None:
+            self.wait_calls += 1
+            if self.wait_calls == 2:
+                self.current_workers = 1
+
+        def record_retry(self, exc: BaseException, attempt: int, delay: float) -> None:
+            del exc, attempt, delay
+
+        def record_retry_kind(self, kind: str) -> None:
+            del kind
+
+        def record_completion(
+            self, *, ok: bool, no_data: bool = False, err: str | None = None
+        ) -> tuple[int, str | None]:
+            del ok, no_data, err
+            return (self.current_workers, None)
+
+    dropping_ctrl = _DroppingController()
+
+    class _CapturingThreadPool:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+            del fn, args
+            submitted_exps.append(kwargs["expiration"])
+            fut: Future[Any] = Future()
+            fut.set_result((kwargs["expiration"], 1, None))
+            return fut
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            del wait, cancel_futures
+
+    def _fake_wait(
+        fs: Any, return_when: Any = None
+    ) -> tuple[set[Future[Any]], set[Future[Any]]]:
+        del return_when
+        done = set(fs)
+        assert len(done) == 1
+        return (done, set())
+
+    monkeypatch.setattr(
+        download_thetadata_chains,
+        "AdaptiveConcurrencyController",
+        lambda **kwargs: dropping_ctrl,
+    )
+    monkeypatch.setattr(download_thetadata_chains, "ThreadPoolExecutor", _CapturingThreadPool)
+    monkeypatch.setattr(download_thetadata_chains, "wait", _fake_wait)
+
+    ok_cnt, fail_map = download_thetadata_chains._execute_symbol_jobs(
+        sym="SPY",
+        pending_jobs=[
+            (date(2026, 6, 16), date(2026, 6, 15), date(2026, 6, 16), tmp_path / "a.parquet"),
+            (date(2026, 6, 17), date(2026, 6, 15), date(2026, 6, 17), tmp_path / "b.parquet"),
+        ],
+        total_jobs=2,
+        cached_count=0,
+        client=object(),
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+        api_key="DUMMY",
+        strict_cache_meta=False,
+        adaptive=True,
+        start_workers=2,
+        min_workers=1,
+        max_workers=2,
+        processes=1,
+        max_requeue=0,
+    )
+    assert ok_cnt == 2
+    assert fail_map == {}
+    assert len(submitted_exps) == 2
+
+    # L-2: _redact_secret scrubs both raw and URL-encoded secrets containing +/=%
+    raw_secret = "Ab+Cd/Ef=Gh%Ij"
+    encoded_secret = urllib.parse.quote(raw_secret, safe="")
+    assert encoded_secret != raw_secret
+    msg = f"raw={raw_secret} enc={encoded_secret}"
+    scrubbed = download_thetadata_chains._redact_secret(msg, raw_secret)
+    assert raw_secret not in scrubbed
+    assert encoded_secret not in scrubbed
+    assert scrubbed == "raw=<REDACTED> enc=<REDACTED>"
+
+    # L-3: AuthenticationError("bad creds") fast-fails _execute_symbol_jobs with attempts == 1
+    monkeypatch.undo()
+
+    class AuthenticationError(Exception):
+        pass
+
+    class _AuthFailClient:
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            raise AuthenticationError("bad creds")
+
+    auth_exp = date(2026, 6, 16)
+    _, auth_fails = download_thetadata_chains._execute_symbol_jobs(
+        sym="SPY",
+        pending_jobs=[(auth_exp, date(2026, 6, 15), auth_exp, tmp_path / "auth.parquet")],
+        total_jobs=1,
+        cached_count=0,
+        client=_AuthFailClient(),
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+        api_key="DUMMY",
+        strict_cache_meta=False,
+        adaptive=False,
+        start_workers=1,
+        min_workers=1,
+        max_workers=1,
+        processes=1,
+        max_requeue=3,
+    )
+    assert auth_exp in auth_fails
+    assert auth_fails[auth_exp][2] == 1
+    assert "AuthenticationError:" in auth_fails[auth_exp][3]
+    assert not download_thetadata_chains._is_non_retryable_message("RuntimeError: transient 500")
+
+    # L-4: strike_range=0 treated as unbounded in _is_valid_cache_file
+    g_sample, oi_sample, _ = _make_sample_thetadata_frames(
+        timestamps=["2026-06-15 10:00:00"],
+        expirations=["2026-06-16"],
+        strikes=[550.0],
+        rights=["CALL"],
+    )
+    norm_sample = download_thetadata_chains.normalize_thetadata_frame(
+        g_sample, symbol="SPY", oi_df=oi_sample
+    )
+    unbounded_path = tmp_path / "unbounded_sr0.parquet"
+    meta_sr0 = download_thetadata_chains._build_cache_meta(
+        symbol="SPY",
+        expiration=date(2026, 6, 16),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 16),
+        interval="5m",
+        strike_range=0,
+        include_ohlc=False,
+    )
+    download_thetadata_chains._write_parquet_atomic(norm_sample, unbounded_path, meta=meta_sr0)
+    assert download_thetadata_chains._is_valid_cache_file(
+        unbounded_path,
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 16),
+        interval="5m",
+        strike_range=60,
+        include_ohlc=False,
+        strict_cache_meta=True,
+    )
+
+    finite_path = tmp_path / "finite_sr40.parquet"
+    meta_sr40 = download_thetadata_chains._build_cache_meta(
+        symbol="SPY",
+        expiration=date(2026, 6, 16),
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 16),
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+    )
+    download_thetadata_chains._write_parquet_atomic(norm_sample, finite_path, meta=meta_sr40)
+    assert not download_thetadata_chains._is_valid_cache_file(
+        finite_path,
+        win_start=date(2026, 6, 15),
+        win_end=date(2026, 6, 16),
+        interval="5m",
+        strike_range=0,
+        include_ohlc=False,
+        strict_cache_meta=True,
+    )
+
+
+def test_thetadata_l6_l7_defense_in_depth(tmp_path: Path) -> None:
+    """Verify L-6 case-insensitive percent/quote_plus redaction and L-7 MRO/gRPC fast-fail."""
+    import urllib.parse
+
+    # L-6: case-insensitive %XX hex and quote_plus redaction without over-redacting literal case
+    secret = "Ab+Cd/Ef=Gh%Ij Kl"
+    q_upper = urllib.parse.quote(secret, safe="")
+    q_lower = "Ab%2bCd%2fEf%3dGh%25Ij%20Kl"
+    q_mixed = "Ab%2bCd%2FEf%3dGh%25Ij%20Kl"
+    qp_lower = "Ab%2bCd%2fEf%3dGh%25Ij+Kl"
+    diff_case = "ab%2bcd/ef=gh%25ij kl"
+    msg = (
+        f"raw={secret} qu={q_upper} ql={q_lower} qm={q_mixed} "
+        f"qpl={qp_lower} dc={diff_case}"
+    )
+    scrubbed = download_thetadata_chains._redact_secret(msg, secret)
+    assert scrubbed == (
+        "raw=<REDACTED> qu=<REDACTED> ql=<REDACTED> qm=<REDACTED> "
+        f"qpl=<REDACTED> dc={diff_case}"
+    )
+
+    # L-7a: subclass of non-retryable base preserves base in prefix and fast-fails
+    class AuthenticationError(Exception):
+        pass
+
+    class ThetaAuthError(AuthenticationError):
+        pass
+
+    class _SubclassAuthClient:
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            raise ThetaAuthError("bad creds")
+
+    sub_exp = date(2026, 6, 16)
+    _, sub_fails = download_thetadata_chains._execute_symbol_jobs(
+        sym="SPY",
+        pending_jobs=[(sub_exp, date(2026, 6, 15), sub_exp, tmp_path / "sub_auth.parquet")],
+        total_jobs=1,
+        cached_count=0,
+        client=_SubclassAuthClient(),
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+        api_key="DUMMY",
+        strict_cache_meta=False,
+        adaptive=False,
+        start_workers=1,
+        min_workers=1,
+        max_workers=1,
+        processes=1,
+        max_requeue=3,
+    )
+    assert sub_exp in sub_fails
+    assert sub_fails[sub_exp][2] == 1
+    assert "ThetaAuthError(AuthenticationError):" in sub_fails[sub_exp][3]
+
+    # L-7b: exception with gRPC code() token not present in message fast-fails
+    class _GrpcPermDeniedError(Exception):
+        def code(self) -> str:
+            return "StatusCode.PERMISSION_DENIED"
+
+    class _GrpcClient:
+        def option_history_greeks_first_order(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            raise _GrpcPermDeniedError("denied")
+
+    grpc_exp = date(2026, 6, 17)
+    _, grpc_fails = download_thetadata_chains._execute_symbol_jobs(
+        sym="SPY",
+        pending_jobs=[(grpc_exp, date(2026, 6, 15), grpc_exp, tmp_path / "grpc_denied.parquet")],
+        total_jobs=1,
+        cached_count=0,
+        client=_GrpcClient(),
+        interval="5m",
+        strike_range=40,
+        include_ohlc=False,
+        api_key="DUMMY",
+        strict_cache_meta=False,
+        adaptive=False,
+        start_workers=1,
+        min_workers=1,
+        max_workers=1,
+        processes=1,
+        max_requeue=3,
+    )
+    assert grpc_exp in grpc_fails
+    assert grpc_fails[grpc_exp][2] == 1
+    assert "[PERMISSION_DENIED]" in grpc_fails[grpc_exp][3]
+
+    # L-7c: generic transient RuntimeError remains retryable
+    assert not download_thetadata_chains._is_non_retryable_message(
+        download_thetadata_chains._format_exception_error(RuntimeError("transient 500"))
+    )
+
+
+
+
 
