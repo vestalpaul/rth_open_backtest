@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import date, time
 from pathlib import Path
 from typing import cast
 
 import pandas as pd
 
-from rth_backtest.bar_store import RthBarStore
+from rth_backtest.bar_store import ET_TZ, RthBarStore
 from rth_backtest.options.chain_store import HistoricalChainFileAdapter
 from rth_backtest.strategies.institutional_short_dte import (
     DailyTrendBias,
@@ -20,6 +21,96 @@ from rth_backtest.strategies.institutional_short_dte import (
     TelemetryStore,
 )
 from rth_backtest.visualize import generate_tearsheets
+
+
+def _normalize_tick_et(df: pd.DataFrame) -> pd.DataFrame:
+    """Return ``df`` with an ``ET_TZ``-aware, chronologically sorted ``DatetimeIndex``."""
+    out = df.copy()
+    idx = pd.DatetimeIndex(out.index)
+    out.index = idx.tz_localize(ET_TZ) if idx.tz is None else idx.tz_convert(ET_TZ)
+    return out.sort_index()
+
+
+def splice_tick_bars(
+    tick_1m: pd.DataFrame | None,
+    tick_5m: pd.DataFrame | None,
+) -> tuple[pd.DataFrame | None, str | None]:
+    """Prepend earlier ``5m`` ``$TICK`` sessions strictly before the first ``1m`` ET date."""
+    has_1m = tick_1m is not None and not tick_1m.empty
+    has_5m = tick_5m is not None and not tick_5m.empty
+    if not has_1m and not has_5m:
+        return None, None
+    if has_1m and not has_5m:
+        assert tick_1m is not None
+        return _normalize_tick_et(tick_1m), None
+    if has_5m and not has_1m:
+        assert tick_5m is not None
+        return _normalize_tick_et(tick_5m), None
+
+    assert tick_1m is not None and tick_5m is not None
+    t1 = _normalize_tick_et(tick_1m)
+    t5 = _normalize_tick_et(tick_5m)
+    first_1m_date = min(pd.DatetimeIndex(t1.index).date)
+    t5_dates = pd.DatetimeIndex(t5.index).date
+    t5_prefix = cast(pd.DataFrame, t5.loc[t5_dates < first_1m_date])
+    if t5_prefix.empty:
+        return t1, None
+    older_dates = sorted(set(pd.DatetimeIndex(t5_prefix.index).date))
+    spliced = pd.concat([t5_prefix, t1]).sort_index()
+    info_msg = (
+        f"INFO: Spliced {len(t5_prefix)} 5m TICK bars across {len(older_dates)} earlier "
+        f"session(s) ({older_dates[0].isoformat()}..{older_dates[-1].isoformat()}) "
+        f"ahead of 1m TICK start ({first_1m_date.isoformat()})."
+    )
+    return spliced, info_msg
+
+
+def _rth_et_session_dates(
+    df: pd.DataFrame | None,
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> set[date]:
+    """Extract sorted RTH ET session dates (09:30 <= t < 16:00) within optional date bounds."""
+    if df is None or df.empty:
+        return set()
+    idx = pd.DatetimeIndex(df.index)
+    et_idx = idx.tz_localize(ET_TZ) if idx.tz is None else idx.tz_convert(ET_TZ)
+    et_times = et_idx.time
+    rth_mask = (et_times >= time(9, 30, 0)) & (et_times < time(16, 0, 0))
+    dates_set = set(et_idx[rth_mask].date)
+    if start_date is not None:
+        dates_set = {d for d in dates_set if d >= start_date}
+    if end_date is not None:
+        dates_set = {d for d in dates_set if d <= end_date}
+    return dates_set
+
+
+def check_1m_session_coverage(
+    bars_5m: dict[str, pd.DataFrame],
+    bars_1m: dict[str, pd.DataFrame] | None,
+    *,
+    symbols: Sequence[str],
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[str]:
+    """Return ``WARNING:`` messages for any ``5m`` RTH session lacking ``1m`` bars."""
+    start_d = date.fromisoformat(start_date) if start_date else None
+    end_d = date.fromisoformat(end_date) if end_date else None
+    warnings: list[str] = []
+    for sym in symbols:
+        dates_5m = _rth_et_session_dates(bars_5m.get(sym), start_date=start_d, end_date=end_d)
+        if not dates_5m:
+            continue
+        df_1m = bars_1m.get(sym) if bars_1m is not None else None
+        dates_1m = _rth_et_session_dates(df_1m, start_date=start_d, end_date=end_d)
+        missing = sorted(dates_5m - dates_1m)
+        if missing:
+            warnings.append(
+                f"WARNING: 1m data for '{sym}' is missing {len(missing)} of {len(dates_5m)} "
+                f"RTH session(s) ({missing[0].isoformat()}..{missing[-1].isoformat()})."
+            )
+    return warnings
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -80,9 +171,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     bars_5m = store_5m.load_universe(cfg.primary_symbols)
 
     bars_1m: dict[str, pd.DataFrame] | None = None
-    if args.data_1m_dir is not None and args.data_1m_dir.exists():
-        store_1m = RthBarStore(args.data_1m_dir, timeframe="1m", rth_only=False)
-        bars_1m = store_1m.load_universe(cfg.primary_symbols)
+    if args.data_1m_dir is not None:
+        if args.data_1m_dir.exists():
+            store_1m = RthBarStore(args.data_1m_dir, timeframe="1m", rth_only=False)
+            bars_1m = store_1m.load_universe(cfg.primary_symbols)
+        for warn_msg in check_1m_session_coverage(
+            bars_5m,
+            bars_1m,
+            symbols=cfg.primary_symbols,
+            start_date=args.start_date,
+            end_date=args.end_date,
+        ):
+            print(warn_msg)
 
     vix_5m = store_5m.load_symbol(args.vix_symbol) if args.vix_symbol else pd.DataFrame()
     if args.vix_symbol and vix_5m.empty:
@@ -94,19 +194,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     tick_1m: pd.DataFrame | None = None
     if args.tick_symbol:
+        raw_tick_1m: pd.DataFrame | None = None
         if args.data_1m_dir is not None and args.data_1m_dir.exists():
-            tick_1m = RthBarStore(args.data_1m_dir, timeframe="1m", rth_only=True).load_symbol(
+            raw_tick_1m = RthBarStore(args.data_1m_dir, timeframe="1m", rth_only=True).load_symbol(
                 args.tick_symbol
             )
-        if tick_1m is None or tick_1m.empty:
-            tick_5m = store_5m.load_symbol(args.tick_symbol)
-            if not tick_5m.empty:
-                tick_1m = tick_5m
-                print(
-                    f"INFO: No 1m TICK CSV for '{args.tick_symbol}'; "
-                    f"using 5m TICK fallback from {args.data_dir}."
-                )
-            else:
+        raw_tick_5m = RthBarStore(args.data_dir, timeframe="5m", rth_only=True).load_symbol(
+            args.tick_symbol
+        )
+        if (raw_tick_1m is None or raw_tick_1m.empty) and not raw_tick_5m.empty:
+            tick_1m, _ = splice_tick_bars(None, raw_tick_5m)
+            print(
+                f"INFO: No 1m TICK CSV for '{args.tick_symbol}'; "
+                f"using 5m TICK fallback from {args.data_dir}."
+            )
+        else:
+            tick_1m, splice_info = splice_tick_bars(raw_tick_1m, raw_tick_5m)
+            if splice_info is not None:
+                print(splice_info)
+            if tick_1m is None or tick_1m.empty:
                 print(
                     f"WARNING: TICK bars missing for --tick-symbol '{args.tick_symbol}' "
                     "(checked 1m and 5m stores); CALL TICK gate will reject entries."

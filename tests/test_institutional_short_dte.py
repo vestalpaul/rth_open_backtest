@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from backtest_short_dte_options import main as cli_main
+from backtest_short_dte_options import splice_tick_bars
 from rth_backtest.bar_store import ET_TZ, RthBarStore
 from rth_backtest.options.chain_store import (
     HistoricalChainFileAdapter,
@@ -5415,6 +5416,197 @@ def test_tier3_rolling_multi_anchor_avwaps_context_wiring_and_default_invariance
     assert default_cfg.risk.eod_unlocked_flatten_mode == "OFF"
     assert default_cfg.risk.selective_trend_require_wall_magnet is False
     assert len(fields(TradeTelemetryRecord)) == 34
+
+
+def test_wave1_splice_tick_bars_and_cli_1m_session_gap_warning(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Strict ET session-boundary $TICK splice and CLI WARNING on missing 1m RTH sessions."""
+    d_oct29 = date(2026, 10, 29)
+    d_oct30 = date(2026, 10, 30)
+    d_nov02 = date(2026, 11, 2)
+    d_nov03 = date(2026, 11, 3)
+
+    # 5m $TICK has Oct 29, Oct 30 (negative values) plus overlapping Nov 02 (+999 sentinel).
+    t5_oct = _make_rth_bars([d_oct29, d_oct30], base_price=-250.0, step_per_bar=1.0, volume=0.0)
+    t5_nov_sentinel = _make_rth_bars([d_nov02], base_price=999.0, step_per_bar=0.0, volume=0.0)
+    tick_5m = pd.concat([t5_oct, t5_nov_sentinel]).sort_index()
+
+    # 1m $TICK starts mid-session at 09:45 on Nov 02 with negative -$325.0 values.
+    t1_full = _make_rth_bars(
+        [d_nov02, d_nov03], base_price=-325.0, step_per_bar=0.5, volume=0.0, timeframe_minutes=1
+    )
+    t1_mask = (pd.DatetimeIndex(t1_full.index).date > d_nov02) | (
+        pd.DatetimeIndex(t1_full.index).time >= time(9, 45, 0)
+    )
+    tick_1m = cast(pd.DataFrame, t1_full.loc[t1_mask].copy())
+
+    spliced, info_msg = splice_tick_bars(tick_1m, tick_5m)
+    assert spliced is not None
+    assert info_msg is not None and info_msg.startswith("INFO:")
+    assert "2026-10-29..2026-10-30" in info_msg
+    assert "2026-11-02" in info_msg
+
+    sp_idx = pd.DatetimeIndex(spliced.index)
+    # Zero intra-session mixing & zero +999 sentinel bleed on Nov 02
+    nov02_rows = cast(pd.DataFrame, spliced.loc[sp_idx.date == d_nov02])
+    assert pd.DatetimeIndex(nov02_rows.index).time.min() == time(9, 45, 0)
+    assert bool((nov02_rows["close"] < 0.0).all())
+    assert not bool((spliced["close"] == 999.0).any())
+    # Pre-Nov 5m negative values preserved
+    oct_rows = cast(pd.DataFrame, spliced.loc[sp_idx.date < d_nov02])
+    assert len(oct_rows) == len(t5_oct)
+    assert float(oct_rows["close"].iloc[0]) == pytest.approx(float(t5_oct["close"].iloc[0]))
+    assert bool((oct_rows["close"] < 0.0).all())
+
+    # CLI warns explicitly when --data-1m-dir lacks earlier 5m RTH session within [start, end]
+    dir_5m = tmp_path / "ohlcv_5m"
+    dir_1m = tmp_path / "ohlcv_1m"
+    store_5m = RthBarStore(dir_5m, timeframe="5m", rth_only=False)
+    store_1m = RthBarStore(dir_1m, timeframe="1m", rth_only=False)
+
+    spy_5m = _make_rth_bars([d_oct30, d_nov02], base_price=680.0, step_per_bar=0.05)
+    qqq_5m = _make_rth_bars([d_oct30, d_nov02], base_price=610.0, step_per_bar=0.05)
+    vix_5m = _make_rth_bars([d_oct30, d_nov02], base_price=20.0, step_per_bar=0.0, volume=0.0)
+    store_5m.save_symbol("SPY", spy_5m)
+    store_5m.save_symbol("QQQ", qqq_5m)
+    store_5m.save_symbol("$VIX.X", vix_5m)
+    RthBarStore(dir_5m, timeframe="5m", rth_only=True).save_symbol("$TICK", tick_5m)
+
+    # Only provide Nov 02 in 1m store (missing Oct 30)
+    spy_1m = _make_rth_bars([d_nov02], base_price=680.0, step_per_bar=0.01, timeframe_minutes=1)
+    qqq_1m = _make_rth_bars([d_nov02], base_price=610.0, step_per_bar=0.01, timeframe_minutes=1)
+    store_1m.save_symbol("SPY", spy_1m)
+    store_1m.save_symbol("QQQ", qqq_1m)
+    RthBarStore(dir_1m, timeframe="1m", rth_only=True).save_symbol("$TICK", tick_1m)
+
+    capsys.readouterr()
+    rc = cli_main(
+        [
+            "--data-dir",
+            str(dir_5m),
+            "--data-1m-dir",
+            str(dir_1m),
+            "--out-dir",
+            str(tmp_path / "cli_out"),
+            "--start-date",
+            "2026-10-30",
+            "--end-date",
+            "2026-11-02",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "WARNING: 1m data for 'SPY' is missing 1 of 2 RTH session(s)" in out
+    assert "2026-10-30" in out
+    assert "INFO: Spliced" in out
+
+
+def test_wave1_runner_same_session_tick_staleness_and_hide_future(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prior-session +650 $TICK never satisfies today's CALL gate or averages into today."""
+    d1 = date(2026, 12, 14)
+    d2 = date(2026, 12, 15)
+    d3 = date(2026, 12, 16)
+
+    spy_all = _make_rth_bars([d1, d2, d3], base_price=680.0, step_per_bar=0.04, volume=150_000.0)
+    qqq_all = _make_rth_bars([d1, d2, d3], base_price=615.0, step_per_bar=0.04, volume=140_000.0)
+    vix_all = _make_rth_bars([d1, d2, d3], base_price=19.0, step_per_bar=-0.01, volume=0.0)
+
+    # d1 closes at +650 TICK; d2 has ZERO TICK bars; d3 starts at -100 then rises to +450.
+    tick_d1 = _make_rth_bars(
+        [d1], base_price=650.0, step_per_bar=0.0, volume=0.0, timeframe_minutes=1
+    )
+    d3_t0 = _ts("2026-12-16 09:30:00")
+    d3_late_bars = _make_rth_bars(
+        [d3], base_price=450.0, step_per_bar=0.0, volume=0.0, timeframe_minutes=1
+    )
+    d3_late_bars = cast(
+        pd.DataFrame,
+        d3_late_bars.loc[pd.DatetimeIndex(d3_late_bars.index).time >= time(10, 0, 0)],
+    )
+    tick_d3_first = pd.DataFrame(
+        {"open": [-100.0], "high": [-100.0], "low": [-100.0], "close": [-100.0], "volume": [0.0]},
+        index=pd.DatetimeIndex([d3_t0]),
+    )
+    tick_df = pd.concat([tick_d1, tick_d3_first, d3_late_bars]).sort_index()
+
+    captured_by_date: dict[date, list[ClosedBarContext]] = {}
+    orig_eval = SetupStateMachine.evaluate_bar
+
+    def _spy_eval(self: SetupStateMachine, ctx: ClosedBarContext) -> tuple[SetupSignal, ...]:
+        captured_by_date.setdefault(ctx.bar_timestamp_et.date(), []).append(ctx)
+        return orig_eval(self, ctx)
+
+    monkeypatch.setattr(SetupStateMachine, "evaluate_bar", _spy_eval)
+    cfg = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        daily_trend_bias="BULLISH",
+        macro_catalysts_et=(),
+    )
+    res_clean = InstitutionalShortDteRunner(cfg).run(
+        {"SPY": spy_all, "QQQ": qqq_all},
+        vix_5m=vix_all,
+        tick_1m=tick_df,
+    )
+
+    # d2 has zero TICK bars -> all contexts on d2 must have None (no +650 bleed) & 0 CALL entries
+    assert d2 in captured_by_date
+    assert all(c.tick_close is None for c in captured_by_date[d2])
+    assert all(c.tick_3bar_avg is None for c in captured_by_date[d2])
+    d2_calls = [
+        t for t in res_clean.portfolio.trades if t.entry_time.date() == d2 and t.direction == "long"
+    ]
+    assert d2_calls == []
+
+    # d3 bar 1 (close 09:35): only 1 TICK bar (-100) in d3 -> sma_3 == -100, never +650 avg.
+    assert d3 in captured_by_date
+    d3_early = [c for c in captured_by_date[d3] if c.bar_timestamp_et == _ts("2026-12-16 09:35:00")]
+    assert d3_early
+    for ctx_e in d3_early:
+        assert ctx_e.tick_close == pytest.approx(-100.0)
+        assert ctx_e.tick_3bar_avg == pytest.approx(-100.0)
+
+    # d3 at 10:05 has valid +450 same-session TICK bars
+    d3_valid = [c for c in captured_by_date[d3] if c.bar_timestamp_et == _ts("2026-12-16 10:05:00")]
+    assert d3_valid
+    for ctx_v in d3_valid:
+        assert ctx_v.tick_close == pytest.approx(450.0)
+        assert ctx_v.tick_3bar_avg == pytest.approx(450.0)
+
+    # Hide-the-Future: violently corrupt d3 bars & TICK -> d1..d2 trades/rejects stay bit-identical
+    spy_mut = spy_all.copy()
+    qqq_mut = qqq_all.copy()
+    tick_mut = tick_df.copy()
+    for df_m in (spy_mut, qqq_mut):
+        fut = pd.DatetimeIndex(df_m.index).date >= d3
+        df_m.loc[fut, ["open", "high", "low", "close"]] *= 5.0
+        df_m.loc[fut, "volume"] *= 50.0
+    t_fut = pd.DatetimeIndex(tick_mut.index).date >= d3
+    tick_mut.loc[t_fut, ["open", "high", "low", "close"]] = -999.0
+
+    monkeypatch.setattr(SetupStateMachine, "evaluate_bar", orig_eval)
+    res_mut = InstitutionalShortDteRunner(cfg).run(
+        {"SPY": spy_mut, "QQQ": qqq_mut},
+        vix_5m=vix_all,
+        tick_1m=tick_mut,
+    )
+    clean_pre = [
+        t
+        for t in res_clean.portfolio.trades
+        if t.entry_time.date() <= d2 and t.exit_time.date() <= d2
+    ]
+    mut_pre = [
+        t
+        for t in res_mut.portfolio.trades
+        if t.entry_time.date() <= d2 and t.exit_time.date() <= d2
+    ]
+    assert clean_pre == mut_pre
+    clean_rej_pre = [r for r in res_clean.portfolio.rejected_trades if r.entry_time.date() <= d2]
+    mut_rej_pre = [r for r in res_mut.portfolio.rejected_trades if r.entry_time.date() <= d2]
+    assert clean_rej_pre == mut_rej_pre
 
 
 

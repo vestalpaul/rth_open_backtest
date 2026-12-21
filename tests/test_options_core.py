@@ -14,6 +14,7 @@ import pytest
 
 import backtest_rth_reversal
 import download_thetadata_chains
+import download_thetadata_ohlcv
 import walk_forward_sweep
 from rth_backtest.analytics import PortfolioConfig
 from rth_backtest.bar_store import ET_TZ, RthBarStore
@@ -2713,6 +2714,587 @@ def test_thetadata_multiprocess_reuses_single_session_without_revocation(
     assert "SESS_BAD_+/=%77" not in err_str
     assert "KEY_BAD_99" not in err_str
     assert "<REDACTED>" in err_str
+
+
+def test_thetadata_ohlcv_chunking_merge_indices_tick_redaction_and_fast_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline tests for download_thetadata_ohlcv.py contracts."""
+    import types
+    import urllib.parse
+
+    # 1. Inclusive <= 28-day chunking across a multi-month span
+    chunks = download_thetadata_ohlcv.iter_date_chunks(date(2026, 6, 1), date(2026, 8, 15))
+    assert chunks == [
+        (date(2026, 6, 1), date(2026, 6, 28)),
+        (date(2026, 6, 29), date(2026, 7, 26)),
+        (date(2026, 7, 27), date(2026, 8, 15)),
+    ]
+    for c_s, c_e in chunks:
+        assert (c_e - c_s).days + 1 <= 28
+
+    # 2. Fake ThetaClient covering default 04:00..20:00 vs --rth-only, venue=None vs explicit,
+    #    VIX -> $VIX (volume=0.0), index_history_price causal left-labeled fallback, and TICK probe.
+    class NoDataFoundError(Exception):
+        pass
+
+    class _FakeOhlcvClient:
+        def __init__(self, *, tick_symbol: str = "TICKQ") -> None:
+            self.stock_calls: list[dict[str, Any]] = []
+            self.index_ohlc_calls: list[dict[str, Any]] = []
+            self.index_price_calls: list[dict[str, Any]] = []
+            self.tick_symbol = tick_symbol
+            self.auth_token = types.SimpleNamespace(session_uuid="SESS_OHLCV_+/=%42")
+
+        def stock_history_ohlc(self, **kwargs: Any) -> pd.DataFrame:
+            self.stock_calls.append(dict(kwargs))
+            c_s: date = kwargs["start_date"]
+            tf = str(kwargs["interval"])
+            if c_s == date(2026, 6, 1):
+                rows = [
+                    {
+                        "timestamp": "2026-06-01 08:00:00",
+                        "open": 548.0,
+                        "high": 548.5,
+                        "low": 547.8,
+                        "close": 548.2,
+                        "volume": 1200.0,
+                    },
+                    {
+                        "timestamp": "2026-06-01 09:30:00",
+                        "open": 550.0,
+                        "high": 550.5,
+                        "low": 549.5,
+                        "close": 550.2,
+                        "volume": 50_000.0,
+                    },
+                    {
+                        "timestamp": "2026-06-01 18:15:00",
+                        "open": 552.0,
+                        "high": 552.4,
+                        "low": 551.9,
+                        "close": 552.1,
+                        "volume": 900.0,
+                    },
+                ]
+                return pd.DataFrame(rows)
+            if tf == "5m" and c_s == date(2026, 7, 27):
+                return pd.DataFrame(
+                    [
+                        {
+                            "timestamp": "2026-07-27 09:35:00",
+                            "open": 560.0,
+                            "high": 560.5,
+                            "low": 559.5,
+                            "close": 560.1,
+                            "volume": 30_000.0,
+                        }
+                    ]
+                )
+            return pd.DataFrame()
+
+        def index_history_ohlc(self, **kwargs: Any) -> pd.DataFrame:
+            self.index_ohlc_calls.append(dict(kwargs))
+            sym = str(kwargs["symbol"])
+            c_s: date = kwargs["start_date"]
+            if sym == "VIX" and c_s == date(2026, 6, 1):
+                # Omit volume column to verify volume=0.0 fill
+                return pd.DataFrame(
+                    [
+                        {
+                            "timestamp": "2026-06-01 09:30:00",
+                            "open": 18.0,
+                            "high": 18.5,
+                            "low": 17.8,
+                            "close": 18.2,
+                        }
+                    ]
+                )
+            if sym == "VIX" and c_s == date(2026, 6, 29):
+                raise NoDataFoundError("fallback to price")
+            if sym == self.tick_symbol and c_s == date(2026, 6, 1):
+                return pd.DataFrame(
+                    [
+                        {
+                            "timestamp": "2026-06-01 09:30:00",
+                            "open": -350.0,
+                            "high": 120.0,
+                            "low": -420.0,
+                            "close": 0.0,
+                        },
+                        {
+                            "timestamp": "2026-06-01 09:35:00",
+                            "open": -100.0,
+                            "high": -50.0,
+                            "low": -520.0,
+                            "close": -280.0,
+                        },
+                    ]
+                )
+            raise NoDataFoundError("no index ohlc")
+
+        def index_history_price(self, **kwargs: Any) -> pd.DataFrame:
+            self.index_price_calls.append(dict(kwargs))
+            if kwargs["symbol"] == "VIX" and kwargs["start_date"] == date(2026, 6, 29):
+                return pd.DataFrame(
+                    [
+                        {"timestamp": "2026-06-29 09:30:00", "price": 20.0},
+                        {"timestamp": "2026-06-29 09:32:00", "price": 21.5},
+                        {"timestamp": "2026-06-29 09:34:59", "price": 19.5},
+                        {"timestamp": "2026-06-29 09:35:00", "price": 24.0},
+                        {"timestamp": "2026-06-29 16:00:00", "price": 99.0},
+                    ]
+                )
+            raise NoDataFoundError("no index price")
+
+        def index_list_symbols(self) -> pd.DataFrame:
+            return pd.DataFrame({"symbol": ["SPX", "VIX", self.tick_symbol]})
+
+    out_5m = tmp_path / "ohlcv_5m"
+    out_1m = tmp_path / "ohlcv_1m"
+    # Pre-seed a Schwab SPY 5m bar at 2026-06-01 09:30:00 ET (13:30:00 UTC)
+    schwab_ts = pd.Timestamp("2026-06-01 09:30:00", tz=ET_TZ)
+    seed_df = pd.DataFrame(
+        {
+            "open": [999.0],
+            "high": [999.5],
+            "low": [998.5],
+            "close": [999.2],
+            "volume": [777_777.0],
+        },
+        index=pd.DatetimeIndex([schwab_ts]),
+    )
+    RthBarStore(out_5m, timeframe="5m", rth_only=False).save_symbol("SPY", seed_df)
+
+    fake_c = _FakeOhlcvClient(tick_symbol="TICKQ")
+    rc = download_thetadata_ohlcv.main(
+        [
+            "--symbols",
+            "SPY",
+            "--indices",
+            "VIX",
+            "--probe-tick",
+            "--intervals",
+            "5m",
+            "1m",
+            "--start-date",
+            "2026-06-01",
+            "--end-date",
+            "2026-08-15",
+            "--out-5m-dir",
+            str(out_5m),
+            "--out-1m-dir",
+            str(out_1m),
+        ],
+        client=fake_c,
+    )
+    assert rc == 0
+    # 3 chunks * 2 intervals = 6 equity calls with default extended hours & venue=None
+    assert len(fake_c.stock_calls) == 6
+    assert all(c["start_time"] == "04:00:00" for c in fake_c.stock_calls)
+    assert all(c["end_time"] == "20:00:00" for c in fake_c.stock_calls)
+    assert all(c["venue"] is None for c in fake_c.stock_calls)
+
+    # Schwab-priority merge keeps pre-existing Schwab bar on overlap and adds new bars
+    spy_5m_loaded = RthBarStore(out_5m, timeframe="5m", rth_only=False).load_symbol("SPY", tz=ET_TZ)
+    assert float(spy_5m_loaded.loc[schwab_ts, "close"]) == pytest.approx(999.2)
+    assert float(spy_5m_loaded.loc[schwab_ts, "volume"]) == pytest.approx(777_777.0)
+    assert pd.Timestamp("2026-06-01 08:00:00", tz=ET_TZ) in spy_5m_loaded.index
+    assert pd.Timestamp("2026-06-01 18:15:00", tz=ET_TZ) in spy_5m_loaded.index
+    assert pd.Timestamp("2026-07-27 09:35:00", tz=ET_TZ) in spy_5m_loaded.index
+
+    # 1m routed to out_1m
+    spy_1m_loaded = RthBarStore(out_1m, timeframe="1m", rth_only=False).load_symbol("SPY", tz=ET_TZ)
+    assert len(spy_1m_loaded) == 3
+
+    # VIX -> $VIX with volume=0.0 and causal left-labeled index_history_price fallback
+    vix_5m_loaded = RthBarStore(out_5m, timeframe="5m", rth_only=False).load_symbol(
+        "$VIX", tz=ET_TZ
+    )
+    vix_t0 = pd.Timestamp("2026-06-01 09:30:00", tz=ET_TZ)
+    assert float(vix_5m_loaded.loc[vix_t0, "volume"]) == pytest.approx(0.0)
+    fb_t0 = pd.Timestamp("2026-06-29 09:30:00", tz=ET_TZ)
+    fb_t1 = pd.Timestamp("2026-06-29 09:35:00", tz=ET_TZ)
+    assert float(vix_5m_loaded.loc[fb_t0, "open"]) == pytest.approx(20.0)
+    assert float(vix_5m_loaded.loc[fb_t0, "high"]) == pytest.approx(21.5)
+    assert float(vix_5m_loaded.loc[fb_t0, "low"]) == pytest.approx(19.5)
+    assert float(vix_5m_loaded.loc[fb_t0, "close"]) == pytest.approx(19.5)
+    assert float(vix_5m_loaded.loc[fb_t1, "open"]) == pytest.approx(24.0)
+    assert pd.Timestamp("2026-06-29 16:00:00", tz=ET_TZ) not in vix_5m_loaded.index
+
+    # --probe-tick discovered TICKQ -> $TICK preserving negative and zero values
+    tick_5m_loaded = RthBarStore(out_5m, timeframe="5m", rth_only=True).load_symbol(
+        "$TICK", tz=ET_TZ
+    )
+    assert len(tick_5m_loaded) == 2
+    assert float(tick_5m_loaded.loc[vix_t0, "open"]) == pytest.approx(-350.0)
+    assert float(tick_5m_loaded.loc[vix_t0, "close"]) == pytest.approx(0.0)
+    assert float(
+        tick_5m_loaded.loc[pd.Timestamp("2026-06-01 09:35:00", tz=ET_TZ), "low"]
+    ) == pytest.approx(-520.0)
+
+    # 3. --rth-only, explicit --venue, and --overwrite replace Schwab row and filter hours
+    rth_c = _FakeOhlcvClient(tick_symbol="TICK")
+    rc_ow = download_thetadata_ohlcv.main(
+        [
+            "--symbols",
+            "SPY",
+            "--indices",
+            "--intervals",
+            "5m",
+            "--start-date",
+            "2026-06-01",
+            "--end-date",
+            "2026-06-05",
+            "--rth-only",
+            "--venue",
+            "utp_cta",
+            "--overwrite",
+            "--out-5m-dir",
+            str(out_5m),
+        ],
+        client=rth_c,
+    )
+    assert rc_ow == 0
+    assert rth_c.stock_calls[0]["start_time"] == "09:30:00"
+    assert rth_c.stock_calls[0]["end_time"] == "16:00:00"
+    assert rth_c.stock_calls[0]["venue"] == "utp_cta"
+    spy_ow = RthBarStore(out_5m, timeframe="5m", rth_only=True).load_symbol("SPY", tz=ET_TZ)
+    assert float(spy_ow.loc[schwab_ts, "close"]) == pytest.approx(550.2)
+    assert pd.Timestamp("2026-06-01 08:00:00", tz=ET_TZ) not in spy_ow.index
+
+    # 4. Dual-secret redaction (raw, lower/upper %XX quote, quote_plus) + fast-fail attempts == 1
+    api_secret = "OHLCV_KEY_ +/=%99"
+    sess_secret = "OHLCV_SESS_ +/=%88"
+    sleeps: list[float] = []
+    monkeypatch.setattr(download_thetadata_ohlcv.pytime, "sleep", sleeps.append)
+
+    class AuthenticationError(Exception):
+        pass
+
+    class _GrpcPermError(Exception):
+        def code(self) -> str:
+            return "StatusCode.PERMISSION_DENIED"
+
+    class InvalidArgumentError(Exception):
+        pass
+
+    for exc_cls in (AuthenticationError, _GrpcPermError, InvalidArgumentError, NoDataFoundError):
+        attempts = 0
+
+        def _fail_once(cls: type[Exception] = exc_cls) -> None:
+            nonlocal attempts
+            attempts += 1
+            raise cls("boom")
+
+        with pytest.raises(exc_cls):
+            download_thetadata_ohlcv._with_retry(_fail_once, retries=4, base_delay=1.0)
+        assert attempts == 1
+    assert sleeps == []
+
+    class _LeakingAuthClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.auth_token = types.SimpleNamespace(session_uuid=sess_secret)
+
+        def stock_history_ohlc(self, **kwargs: Any) -> pd.DataFrame:
+            import re
+
+            del kwargs
+            self.calls += 1
+            q_api = re.sub(
+                r"%[0-9A-Fa-f]{2}",
+                lambda m: m.group(0).lower(),
+                urllib.parse.quote(api_secret, safe=""),
+            )
+            qp_sess = re.sub(
+                r"%[0-9A-Fa-f]{2}",
+                lambda m: m.group(0).upper(),
+                urllib.parse.quote_plus(sess_secret, safe=""),
+            )
+            raise AuthenticationError(
+                f"raw={api_secret} enc={q_api} raw_s={sess_secret} qp_s={qp_sess}"
+            )
+
+    leaker = _LeakingAuthClient()
+    capsys.readouterr()
+    rc_fail = download_thetadata_ohlcv.main(
+        [
+            "--symbols",
+            "SPY",
+            "--indices",
+            "--intervals",
+            "5m",
+            "--start-date",
+            "2026-06-01",
+            "--end-date",
+            "2026-06-05",
+            "--api-key",
+            api_secret,
+            "--out-5m-dir",
+            str(tmp_path / "fail_5m"),
+        ],
+        client=leaker,
+    )
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert rc_fail == 1
+    assert leaker.calls == 1
+    assert sleeps == []
+    assert api_secret not in combined
+    assert sess_secret not in combined
+    assert urllib.parse.quote(api_secret, safe="") not in combined
+    assert urllib.parse.quote_plus(sess_secret, safe="") not in combined
+    assert "enc=<REDACTED>" in combined
+    assert "qp_s=<REDACTED>" in combined
+    assert "<REDACTED>" in combined
+
+
+def test_parquet_low_ram_cold_build_parity_canonical_custom_and_unsorted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-row-group Parquet cold build matches CSV bit-identically and rebinds to memmap."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rth_backtest.options import chain_store as cs_mod
+
+    # Helper to compare CSV adapter vs Parquet adapter snapshots & .chain_mmap_cache arrays
+    def _assert_parquet_csv_parity(
+        df: pd.DataFrame,
+        *,
+        case_name: str,
+        expect_custom: bool,
+        batch_size: int | None = None,
+        check_timestamps: list[pd.Timestamp],
+    ) -> None:
+        csv_dir = tmp_path / f"{case_name}_csv"
+        pq_dir = tmp_path / f"{case_name}_pq"
+        csv_dir.mkdir(parents=True, exist_ok=True)
+        pq_dir.mkdir(parents=True, exist_ok=True)
+
+        df.to_csv(csv_dir / "SPY_chains.csv", index=False)
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        # Ensure no custom b"rth_thetadata_meta" key exists
+        pq.write_table(table, pq_dir / "SPY_chains.parquet", row_group_size=2)
+
+        csv_adapter = HistoricalChainFileAdapter(csv_dir, min_valid_quote_ratio=0.5)
+        pq_adapter = HistoricalChainFileAdapter(
+            pq_dir, min_valid_quote_ratio=0.5, enable_mmap_cache=True
+        )
+        with monkeypatch.context() as mp:
+            if batch_size is not None:
+                mp.setattr(cs_mod, "_PARQUET_OPTION_SYMBOL_BATCH_SIZE", batch_size)
+            pq_store = pq_adapter._get_store("SPY")
+
+        # Post-cold-build Parquet store must be rebound to mmap_mode="r"
+        assert isinstance(pq_store.strike, np.memmap)
+        meta_path = pq_dir / ".chain_mmap_cache" / "SPY" / "meta.json"
+        assert meta_path.is_file()
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert bool(meta["has_custom_symbols"]) is expect_custom
+        if not expect_custom:
+            assert pq_store.option_symbol_codes is None
+            assert pq_store.option_symbol_table is None
+        else:
+            assert pq_store.option_symbol_codes is not None
+            assert pq_store.option_symbol_table is not None
+
+        csv_store = csv_adapter._get_store("SPY")
+        assert np.array_equal(pq_store.ts_ns, csv_store.ts_ns)
+        assert np.array_equal(pq_store.indptr, csv_store.indptr)
+        assert np.array_equal(pq_store.snap_spot, csv_store.snap_spot)
+        assert np.array_equal(pq_store.exp_ord, csv_store.exp_ord)
+        assert np.array_equal(pq_store.is_call, csv_store.is_call)
+        assert np.array_equal(pq_store.strike, csv_store.strike)
+        assert np.array_equal(pq_store.bid, csv_store.bid)
+        assert np.array_equal(pq_store.ask, csv_store.ask)
+        assert np.array_equal(pq_store.mid, csv_store.mid)
+        assert np.array_equal(pq_store.iv, csv_store.iv)
+        assert np.array_equal(pq_store.delta, csv_store.delta)
+        assert np.array_equal(pq_store.gamma, csv_store.gamma)
+        assert np.array_equal(pq_store.theta, csv_store.theta)
+        assert np.array_equal(pq_store.vega, csv_store.vega)
+        assert np.array_equal(pq_store.open_interest, csv_store.open_interest)
+        assert np.array_equal(pq_store.volume, csv_store.volume)
+        if expect_custom:
+            assert pq_store.option_symbol_table == csv_store.option_symbol_table
+            assert pq_store.option_symbol_codes is not None
+            assert csv_store.option_symbol_codes is not None
+            assert np.array_equal(pq_store.option_symbol_codes, csv_store.option_symbol_codes)
+
+        for ts in check_timestamps:
+            s_csv = csv_adapter.get_chain("SPY", ts, 550.0)
+            s_pq = pq_adapter.get_chain("SPY", ts, 550.0)
+            assert s_pq == s_csv
+
+    def _row(
+        ts_str: str,
+        exp_str: str,
+        right: str,
+        strike: float,
+        bid: float,
+        ask: float,
+        opt_sym: str | None,
+    ) -> dict[str, Any]:
+        return {
+            "as_of_et": ts_str,
+            "underlying": "SPY",
+            "spot_price": 550.0,
+            "option_symbol": opt_sym,
+            "expiration": exp_str,
+            "right": right,
+            "strike": strike,
+            "bid": bid,
+            "ask": ask,
+            "mid": 0.5 * (bid + ask),
+            "iv": 0.20,
+            "delta": 0.50 if right == "C" else -0.50,
+            "gamma": 0.05,
+            "theta": -0.10,
+            "vega": 0.12,
+            "open_interest": 1000,
+            "volume": 250,
+        }
+
+    ts1 = to_et_timestamp("2026-06-15T09:35:00-04:00")
+    ts3 = to_et_timestamp("2026-06-15T09:45:00-04:00")
+    ts4 = to_et_timestamp("2026-06-15T09:50:00-04:00")
+
+    # (a) Monotonic canonical OCC with mid-file dropped invalid-quote snapshot (keep_group=False)
+    df_canon = pd.DataFrame(
+        [
+            _row(
+                "2026-06-15T09:35:00-04:00",
+                "2026-06-19",
+                "C",
+                550.0,
+                2.0,
+                2.2,
+                "SPY   260619C00550000",
+            ),
+            _row(
+                "2026-06-15T09:35:00-04:00",
+                "2026-06-19",
+                "P",
+                550.0,
+                1.8,
+                2.0,
+                "SPY   260619P00550000",
+            ),
+            # Dropped snapshot: bid=-1, ask=0 -> valid_ratio = 0.0 < 0.5
+            _row(
+                "2026-06-15T09:40:00-04:00",
+                "2026-06-19",
+                "C",
+                550.0,
+                -1.0,
+                0.0,
+                "SPY   260619C00550000",
+            ),
+            _row(
+                "2026-06-15T09:40:00-04:00",
+                "2026-06-19",
+                "P",
+                550.0,
+                -1.0,
+                0.0,
+                "SPY   260619P00550000",
+            ),
+            _row("2026-06-15T09:45:00-04:00", "2026-06-19", "C", 555.0, 1.0, 1.2, ""),
+            _row("2026-06-15T09:45:00-04:00", "2026-06-19", "P", 555.0, 3.0, 3.2, None),
+        ]
+    )
+    _assert_parquet_csv_parity(
+        df_canon,
+        case_name="canon",
+        expect_custom=False,
+        batch_size=2,
+        check_timestamps=[ts1, ts3],
+    )
+
+    # (b) Multi-batch Parquet where non-canonical custom option_symbol appears in batch >= 2
+    df_custom = pd.DataFrame(
+        [
+            _row(
+                "2026-06-15T09:35:00-04:00",
+                "2026-06-19",
+                "C",
+                550.0,
+                2.0,
+                2.2,
+                "SPY   260619C00550000",
+            ),
+            _row(
+                "2026-06-15T09:35:00-04:00",
+                "2026-06-19",
+                "P",
+                550.0,
+                1.8,
+                2.0,
+                "SPY   260619P00550000",
+            ),
+            _row(
+                "2026-06-15T09:40:00-04:00",
+                "2026-06-19",
+                "C",
+                550.0,
+                -1.0,
+                0.0,
+                "DROPPED_INVALID",
+            ),
+            _row(
+                "2026-06-15T09:40:00-04:00",
+                "2026-06-19",
+                "P",
+                550.0,
+                -1.0,
+                0.0,
+                "DROPPED_INVALID_2",
+            ),
+            # Batch 2 (rows 4..5) carries non-canonical custom symbol
+            _row(
+                "2026-06-15T09:45:00-04:00",
+                "2026-06-19",
+                "C",
+                555.0,
+                1.0,
+                1.2,
+                "SPY_CUSTOM_260619C555",
+            ),
+            _row("2026-06-15T09:45:00-04:00", "2026-06-19", "P", 555.0, 3.0, 3.2, ""),
+            _row("2026-06-15T09:50:00-04:00", "2026-06-19", "C", 560.0, 0.5, 0.7, None),
+        ]
+    )
+    _assert_parquet_csv_parity(
+        df_custom,
+        case_name="custom_batch2",
+        expect_custom=True,
+        batch_size=2,
+        check_timestamps=[ts1, ts3, ts4],
+    )
+    cust_adapter = HistoricalChainFileAdapter(tmp_path / "custom_batch2_pq")
+    snap_cust = cust_adapter.get_chain("SPY", ts3, 550.0)
+    assert snap_cust.contracts[0].option_symbol == "SPY_CUSTOM_260619C555"
+    assert snap_cust.contracts[1].option_symbol == "SPY   260619P00555000"
+
+    # (c) Unsorted Parquet timestamps with an invalid timestamp row and dropped snapshot
+    df_unsorted = df_custom.iloc[[6, 4, 2, 0, 5, 3, 1]].copy()
+    bad_ts_row = pd.DataFrame(
+        [_row("NOT_A_TIMESTAMP", "2026-06-19", "C", 550.0, 1.0, 1.1, "BAD_TS_SYM")]
+    )
+    df_unsorted = pd.concat([df_unsorted, bad_ts_row], ignore_index=True)
+    _assert_parquet_csv_parity(
+        df_unsorted,
+        case_name="unsorted",
+        expect_custom=True,
+        batch_size=2,
+        check_timestamps=[ts1, ts3, ts4],
+    )
 
 
 

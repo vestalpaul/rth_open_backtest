@@ -1022,6 +1022,7 @@ class InstitutionalShortDteRunner:
             if not tick_df.empty
             else np.empty(0, dtype=float)
         )
+        tick_dates = list(pd.DatetimeIndex(tick_df.index).date) if not tick_df.empty else []
 
         # Precompute strictly causal per-symbol feature tables and NumPy lookup arrays.
         hv_by_sym: dict[str, pd.Series] = {}
@@ -1305,13 +1306,14 @@ class InstitutionalShortDteRunner:
             tick_3bar: float | None = None
             if len(tick_ts_ns) > 0:
                 t_end = int(np.searchsorted(tick_ts_ns, bar_close_ns, side="left"))
-                if t_end > 0:
+                if t_end > 0 and tick_dates[t_end - 1] == bar_date:
                     tick_close = float(tick_closes[t_end - 1])
-                    win_n = min(t_end, self.config.layer2.call_tick_window_bars)
-                    if win_n > 0:
-                        tick_3bar = float(np.mean(tick_closes[t_end - win_n : t_end]))
-                    else:
-                        tick_3bar = float(np.mean(tick_closes[:t_end]))
+                    raw_win = int(self.config.layer2.call_tick_window_bars)
+                    t_start = max(0, t_end - raw_win) if raw_win > 0 else 0
+                    while t_start < t_end and tick_dates[t_start] != bar_date:
+                        t_start += 1
+                    if t_start < t_end:
+                        tick_3bar = float(np.mean(tick_closes[t_start:t_end]))
 
             cal_gate = evaluate_calendar_gates(bar_close_et, self.config)
             raw_hv = hv_by_sym[sym].get(sess_str)

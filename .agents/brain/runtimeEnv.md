@@ -20,3 +20,5 @@
 - **Baseline backtest:** `.\.venv\Scripts\python.exe backtest_rth_reversal.py [--vwap-mode strict_confluence] [--initial-capital 20000.0] [--dollar-risk 100.0]`
 - **Sensitivity, stress & WFA:** `.\.venv\Scripts\python.exe walk_forward_sweep.py [--train-days 60] [--test-days 20] [--step-days 20] [--anchored]`
 - **Visualizations:** `.\.venv\Scripts\python.exe visualize_backtest.py --out-dir ./outputs`
+- **Download ThetaData OHLCV / `$TICK`:** `.\.venv\Scripts\python.exe download_thetadata_ohlcv.py [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--probe-tick]`
+- **Short-DTE options backtest:** `.\.venv\Scripts\python.exe backtest_short_dte_options.py [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--out-json <path>]`

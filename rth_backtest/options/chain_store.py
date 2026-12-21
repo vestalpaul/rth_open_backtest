@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import uuid
@@ -769,6 +770,219 @@ class _ColumnarChainStore:
         return result
 
 
+_PARQUET_OPTION_SYMBOL_BATCH_SIZE = 262_144
+_PARQUET_CORE_COLUMNS: tuple[str, ...] = (
+    "as_of_et",
+    "spot_price",
+    "expiration",
+    "right",
+    "strike",
+    "bid",
+    "ask",
+    "mid",
+    "iv",
+    "delta",
+    "gamma",
+    "theta",
+    "vega",
+    "open_interest",
+    "volume",
+    "dte_calendar",
+    "dte_trading",
+)
+
+
+def _encode_option_symbol_strings(
+    raw_values: list[Any],
+    *,
+    sym: str,
+    exp_ord: np.ndarray,
+    is_call: np.ndarray,
+    strike: np.ndarray,
+) -> tuple[np.ndarray | None, tuple[str, ...] | None]:
+    """Check canonical OCC match and materialize custom symbol table only if needed."""
+    occ_cache: dict[tuple[int, int, int], str] = {}
+    has_non_canonical = False
+    for pos, val in enumerate(raw_values):
+        if val is None:
+            continue
+        u_str = val if isinstance(val, str) else str(val)
+        if not u_str:
+            continue
+        e_val = int(exp_ord[pos])
+        c_val = int(is_call[pos])
+        s_val = float(strike[pos])
+        key = (e_val, c_val, int(round(s_val * 1000.0)))
+        expected_occ = occ_cache.get(key)
+        if expected_occ is None:
+            e_date = date.fromordinal(e_val)
+            r_lit: OptionRight = "C" if c_val == 1 else "P"
+            expected_occ = _format_occ_symbol(sym, e_date, r_lit, s_val)
+            occ_cache[key] = expected_occ
+        if u_str != expected_occ:
+            has_non_canonical = True
+            break
+
+    if not has_non_canonical:
+        return None, None
+
+    cleaned_uniques: list[str] = []
+    code_by_str: dict[str, int] = {}
+    out_codes = np.full(len(raw_values), -1, dtype=np.int32)
+    for pos, val in enumerate(raw_values):
+        if val is None:
+            continue
+        u_str = val if isinstance(val, str) else str(val)
+        if not u_str:
+            continue
+        code = code_by_str.get(u_str)
+        if code is None:
+            code = len(cleaned_uniques)
+            code_by_str[u_str] = code
+            cleaned_uniques.append(u_str)
+        out_codes[pos] = code
+    return np.ascontiguousarray(out_codes, dtype=np.int32), tuple(cleaned_uniques)
+
+
+def _resolve_parquet_option_symbols(
+    path: Path,
+    *,
+    sym: str,
+    final_mask: np.ndarray,
+    is_monotonic_identity: bool,
+    row_idx: np.ndarray | None,
+    exp_ord: np.ndarray,
+    is_call: np.ndarray,
+    strike: np.ndarray,
+) -> tuple[np.ndarray | None, tuple[str, ...] | None]:
+    """Stream or gather Parquet ``option_symbol`` without holding full DataFrame in RAM."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if not is_monotonic_identity:
+        if row_idx is None:
+            raise ValueError("row_idx must be provided when Parquet timestamps are not monotonic.")
+        gathered = (
+            pq.read_table(path, columns=["option_symbol"])
+            .column(0)
+            .take(pa.array(row_idx[final_mask]))
+            .to_pylist()
+        )
+        return _encode_option_symbol_strings(
+            gathered,
+            sym=sym,
+            exp_ord=exp_ord,
+            is_call=is_call,
+            strike=strike,
+        )
+
+    occ_cache: dict[tuple[int, int, int], str] = {}
+    has_non_canonical = False
+    pf = pq.ParquetFile(path)
+    raw_offset = 0
+    kept_offset = 0
+    total_raw = len(final_mask)
+    total_kept = len(exp_ord)
+
+    for batch in pf.iter_batches(
+        batch_size=_PARQUET_OPTION_SYMBOL_BATCH_SIZE,
+        columns=["option_symbol"],
+    ):
+        b_len = batch.num_rows
+        b_mask = final_mask[raw_offset : raw_offset + b_len]
+        if len(b_mask) != b_len:
+            raise ValueError(
+                f"Parquet batch alignment mismatch for '{path}': "
+                f"expected {b_len} mask rows at offset {raw_offset}, got {len(b_mask)}."
+            )
+        b_kept = int(np.count_nonzero(b_mask))
+        raw_offset += b_len
+        if b_kept == 0:
+            continue
+        vals = (
+            batch.column(0).to_pylist()
+            if b_kept == b_len
+            else batch.column(0).filter(pa.array(b_mask, type=pa.bool_())).to_pylist()
+        )
+        for local_i, val in enumerate(vals):
+            if val is None:
+                continue
+            u_str = val if isinstance(val, str) else str(val)
+            if not u_str:
+                continue
+            pos = kept_offset + local_i
+            e_val = int(exp_ord[pos])
+            c_val = int(is_call[pos])
+            s_val = float(strike[pos])
+            key = (e_val, c_val, int(round(s_val * 1000.0)))
+            expected_occ = occ_cache.get(key)
+            if expected_occ is None:
+                e_date = date.fromordinal(e_val)
+                r_lit: OptionRight = "C" if c_val == 1 else "P"
+                expected_occ = _format_occ_symbol(sym, e_date, r_lit, s_val)
+                occ_cache[key] = expected_occ
+            if u_str != expected_occ:
+                has_non_canonical = True
+                break
+        kept_offset += b_kept
+        if has_non_canonical:
+            break
+
+    if not has_non_canonical:
+        if raw_offset != total_raw or kept_offset != total_kept:
+            raise ValueError(
+                f"Parquet option_symbol scan mismatch for '{path}': "
+                f"raw={raw_offset}/{total_raw}, kept={kept_offset}/{total_kept}."
+            )
+        return None, None
+
+    cleaned_uniques: list[str] = []
+    code_by_str: dict[str, int] = {}
+    out_codes = np.full(total_kept, -1, dtype=np.int32)
+    raw_offset = 0
+    kept_offset = 0
+    for batch in pf.iter_batches(
+        batch_size=_PARQUET_OPTION_SYMBOL_BATCH_SIZE,
+        columns=["option_symbol"],
+    ):
+        b_len = batch.num_rows
+        b_mask = final_mask[raw_offset : raw_offset + b_len]
+        if len(b_mask) != b_len:
+            raise ValueError(
+                f"Parquet batch alignment mismatch for '{path}': "
+                f"expected {b_len} mask rows at offset {raw_offset}, got {len(b_mask)}."
+            )
+        b_kept = int(np.count_nonzero(b_mask))
+        raw_offset += b_len
+        if b_kept == 0:
+            continue
+        vals = (
+            batch.column(0).to_pylist()
+            if b_kept == b_len
+            else batch.column(0).filter(pa.array(b_mask, type=pa.bool_())).to_pylist()
+        )
+        for local_i, val in enumerate(vals):
+            if val is None:
+                continue
+            u_str = val if isinstance(val, str) else str(val)
+            if not u_str:
+                continue
+            code = code_by_str.get(u_str)
+            if code is None:
+                code = len(cleaned_uniques)
+                code_by_str[u_str] = code
+                cleaned_uniques.append(u_str)
+            out_codes[kept_offset + local_i] = code
+        kept_offset += b_kept
+
+    if raw_offset != total_raw or kept_offset != total_kept:
+        raise ValueError(
+            f"Parquet option_symbol encode mismatch for '{path}': "
+            f"raw={raw_offset}/{total_raw}, kept={kept_offset}/{total_kept}."
+        )
+    return np.ascontiguousarray(out_codes, dtype=np.int32), tuple(cleaned_uniques)
+
+
 class HistoricalChainFileAdapter:
     """Historical CSV/Parquet option chain loader enforcing strict ``<= as_of_et`` lookup."""
 
@@ -1012,7 +1226,37 @@ class HistoricalChainFileAdapter:
         except OSError:
             return
 
-    def _build_columnar_store(self, sym: str, df: pd.DataFrame) -> _ColumnarChainStore:
+    def _cold_build_parquet_store(self, sym: str, path: Path) -> _ColumnarChainStore:
+        if path.stat().st_size == 0:
+            return _ColumnarChainStore.empty(sym)
+        try:
+            import pyarrow.parquet as pq
+        except ImportError as exc:
+            raise ImportError(
+                f"Cannot read Parquet option chain '{path}': "
+                "install 'pyarrow' or 'fastparquet', or store historical chains as CSV."
+            ) from exc
+
+        pf = pq.ParquetFile(path)
+        schema_names = set(pf.schema_arrow.names)
+        if "as_of_et" not in schema_names:
+            return _ColumnarChainStore.empty(sym)
+
+        read_cols = [c for c in _PARQUET_CORE_COLUMNS if c in schema_names]
+        opt_sym_path = path if "option_symbol" in schema_names else None
+        return self._build_columnar_store(
+            sym,
+            pd.read_parquet(path, columns=read_cols),
+            parquet_option_symbol_path=opt_sym_path,
+        )
+
+    def _build_columnar_store(
+        self,
+        sym: str,
+        df: pd.DataFrame,
+        *,
+        parquet_option_symbol_path: Path | None = None,
+    ) -> _ColumnarChainStore:
         if df.empty or "as_of_et" not in df.columns:
             return _ColumnarChainStore.empty(sym)
 
@@ -1021,12 +1265,20 @@ class HistoricalChainFileAdapter:
             return _ColumnarChainStore.empty(sym)
 
         valid_idx = np.flatnonzero(ts_valid)
-        ts_ns_sub = ts_ns_all[valid_idx]
-        order = np.argsort(ts_ns_sub, kind="mergesort")
-        row_idx = valid_idx[order]
-        ts_sorted = ts_ns_sub[order]
-
-        df_sorted = df.iloc[row_idx]
+        ts_ns_sub = ts_ns_all if len(valid_idx) == len(df) else ts_ns_all[valid_idx]
+        is_monotonic_identity = len(valid_idx) == len(df) and (
+            len(ts_ns_sub) <= 1 or bool(np.all(np.diff(ts_ns_sub) >= 0))
+        )
+        row_idx: np.ndarray | None
+        if is_monotonic_identity:
+            row_idx = None
+            ts_sorted = ts_ns_sub
+            df_sorted = df
+        else:
+            order = np.argsort(ts_ns_sub, kind="mergesort")
+            row_idx = valid_idx[order]
+            ts_sorted = ts_ns_sub[order]
+            df_sorted = df.iloc[row_idx]
 
         change = np.flatnonzero(np.diff(ts_sorted) != 0) + 1
         raw_starts = np.concatenate((np.array([0], dtype=np.int64), change.astype(np.int64)))
@@ -1036,12 +1288,12 @@ class HistoricalChainFileAdapter:
         raw_counts = raw_ends - raw_starts
 
         exp_ord_all = (
-            _parse_expiration_column_to_ord(df_sorted["expiration"])
+            _parse_expiration_column_to_ord(cast(pd.Series, df_sorted["expiration"]))
             if "expiration" in df_sorted.columns
             else np.full(len(df_sorted), -1, dtype=np.int32)
         )
         is_call_all, right_valid = (
-            _parse_right_column(df_sorted["right"])
+            _parse_right_column(cast(pd.Series, df_sorted["right"]))
             if "right" in df_sorted.columns
             else (np.zeros(len(df_sorted), dtype=np.uint8), np.zeros(len(df_sorted), dtype=bool))
         )
@@ -1141,6 +1393,33 @@ class HistoricalChainFileAdapter:
             dtype=np.int32,
         )
 
+        # Preserve custom dte_calendar / dte_trading if explicitly provided and non-standard.
+        cust_cal: np.ndarray | None = None
+        cust_trad: np.ndarray | None = None
+        row_ts_ns = ts_sorted[final_mask]
+        if "dte_calendar" in df_sorted.columns:
+            raw_cal = _to_float64_column(df_sorted, "dte_calendar")[final_mask]
+            dt_et_dates = (
+                pd.to_datetime(row_ts_ns, unit="ns", utc=True)
+                .tz_convert(ET_TZ)
+                .tz_localize(None)
+                .values.astype("datetime64[D]")
+                .astype(np.int64)
+                + _ORDINAL_EPOCH_OFFSET
+            )
+            default_cal = (exp_ord.astype(np.int64) - dt_et_dates).astype(np.int32)
+            resolved_cal = np.where(np.isfinite(raw_cal), raw_cal, default_cal).astype(np.int32)
+            if not np.array_equal(resolved_cal, default_cal):
+                cust_cal = resolved_cal
+        if "dte_trading" in df_sorted.columns:
+            raw_trad = _to_float64_column(df_sorted, "dte_trading")[final_mask]
+            default_trad = _vectorized_trading_days_to_expiry(row_ts_ns, exp_ord)
+            resolved_trad = np.where(np.isfinite(raw_trad), raw_trad, default_trad).astype(
+                np.float64
+            )
+            if not np.allclose(resolved_trad, default_trad, rtol=1e-12, atol=1e-12):
+                cust_trad = resolved_trad
+
         # Preserve custom option symbols only when non-canonical OCC values exist.
         opt_sym_codes: np.ndarray | None = None
         opt_sym_table: tuple[str, ...] | None = None
@@ -1180,33 +1459,25 @@ class HistoricalChainFileAdapter:
                     out_codes[valid_c] = remap[codes_i32[valid_c]]
                     opt_sym_codes = np.ascontiguousarray(out_codes, dtype=np.int32)
                     opt_sym_table = tuple(cleaned_uniques)
-
-        # Preserve custom dte_calendar / dte_trading if explicitly provided and non-standard.
-        cust_cal: np.ndarray | None = None
-        cust_trad: np.ndarray | None = None
-        row_ts_ns = ts_sorted[final_mask]
-        if "dte_calendar" in df_sorted.columns:
-            raw_cal = _to_float64_column(df_sorted, "dte_calendar")[final_mask]
-            dt_et_dates = (
-                pd.to_datetime(row_ts_ns, unit="ns", utc=True)
-                .tz_convert(ET_TZ)
-                .tz_localize(None)
-                .values.astype("datetime64[D]")
-                .astype(np.int64)
-                + _ORDINAL_EPOCH_OFFSET
-            )
-            default_cal = (exp_ord.astype(np.int64) - dt_et_dates).astype(np.int32)
-            resolved_cal = np.where(np.isfinite(raw_cal), raw_cal, default_cal).astype(np.int32)
-            if not np.array_equal(resolved_cal, default_cal):
-                cust_cal = resolved_cal
-        if "dte_trading" in df_sorted.columns:
-            raw_trad = _to_float64_column(df_sorted, "dte_trading")[final_mask]
-            default_trad = _vectorized_trading_days_to_expiry(row_ts_ns, exp_ord)
-            resolved_trad = np.where(np.isfinite(raw_trad), raw_trad, default_trad).astype(
-                np.float64
-            )
-            if not np.allclose(resolved_trad, default_trad, rtol=1e-12, atol=1e-12):
-                cust_trad = resolved_trad
+            df_sorted = pd.DataFrame()
+            df = pd.DataFrame()
+        else:
+            df_sorted = pd.DataFrame()
+            df = pd.DataFrame()
+            ts_ns_all = np.empty(0, dtype=np.int64)
+            ts_ns_sub = ts_ns_all
+            ts_sorted = ts_ns_all
+            if parquet_option_symbol_path is not None:
+                opt_sym_codes, opt_sym_table = _resolve_parquet_option_symbols(
+                    parquet_option_symbol_path,
+                    sym=sym,
+                    final_mask=final_mask,
+                    is_monotonic_identity=is_monotonic_identity,
+                    row_idx=row_idx,
+                    exp_ord=exp_ord,
+                    is_call=is_call,
+                    strike=strike,
+                )
 
         return _ColumnarChainStore(
             symbol=sym,
@@ -1251,10 +1522,17 @@ class HistoricalChainFileAdapter:
                 self._store_cache[sym] = loaded
                 return loaded
 
-        df = self._load_raw_frame(path)
-        store = self._build_columnar_store(sym, df)
-        if is_parquet and self.enable_mmap_cache:
-            self._save_mmap_cache(sym, path, store)
+        if is_parquet:
+            store = self._cold_build_parquet_store(sym, path)
+            if self.enable_mmap_cache:
+                self._save_mmap_cache(sym, path, store)
+                rebound = self._try_load_mmap_cache(sym, path)
+                if rebound is not None:
+                    store = rebound
+                    gc.collect()
+        else:
+            df = self._load_raw_frame(path)
+            store = self._build_columnar_store(sym, df)
 
         self._store_cache[sym] = store
         return store

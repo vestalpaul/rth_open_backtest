@@ -30,6 +30,7 @@ py-modules = [
     "visualize_backtest",
     "backtest_short_dte_options",
     "download_thetadata_chains",
+    "download_thetadata_ohlcv",
 ]
 
 [tool.setuptools.packages.find]
@@ -56,6 +57,7 @@ include = [
     "visualize_backtest.py",
     "backtest_short_dte_options.py",
     "download_thetadata_chains.py",
+    "download_thetadata_ohlcv.py",
     "tests",
 ]
 exclude = [".venv", "**/__pycache__"]
