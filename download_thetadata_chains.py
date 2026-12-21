@@ -5,14 +5,17 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import importlib
 import json
 import math
 import os
+import pickle
 import random
 import re
 import sys
 import threading
 import time as pytime
+import types
 import urllib.parse
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -89,6 +92,111 @@ RetryCallback = Callable[[Exception, int, float], None]
 # Per-process state used when --processes > 1 (Windows spawn-safe).
 _WORKER_CLIENT: Any = None
 _WORKER_API_KEY: str = ""
+_WORKER_SESSION_UUID: str = ""
+
+
+@dataclass(frozen=True)
+class _AuthorizedSessionState:
+    """Picklable snapshot of an authenticated ThetaClient session for child processes."""
+
+    session_uuid: str
+    mdds_type: str = "PROD"
+    mdds_host: str | None = None
+    mdds_port: str | None = None
+    email: str = ""
+    api_key: str | None = None
+    stock_subscription: Any = None
+    options_subscription: Any = None
+    index_subscription: Any = None
+    creds_file: Path | None = None
+
+
+@dataclass(frozen=True)
+class _AuthorizedClientProxy:
+    """Adapter satisfying ``ThetaClient(existing_authorized_client=...)`` without HTTP re-auth."""
+
+    auth_token: Any
+    mdds_type: str
+    email: str
+    api_key: str | None
+    stock_subscription: Any
+    options_subscription: Any
+    index_subscription: Any
+    creds_file: Path | None
+    mdds_host: str
+    mdds_port: str
+
+
+def _safe_picklable(value: Any) -> Any:
+    try:
+        pickle.dumps(value)
+    except (pickle.PicklingError, TypeError, AttributeError):
+        return str(value)
+    return value
+
+
+def _extract_authorized_session_state(
+    client: Any,
+    api_key: str = "",
+) -> _AuthorizedSessionState | None:
+    """Extract a picklable session snapshot when ``client`` holds a live ``session_uuid``."""
+    if client is None:
+        return None
+    auth_token = getattr(client, "auth_token", None)
+    raw_uuid = getattr(auth_token, "session_uuid", None)
+    if not isinstance(raw_uuid, str):
+        return None
+    session_uuid = raw_uuid.strip()
+    if not session_uuid:
+        return None
+
+    raw_creds = getattr(client, "creds_file", None)
+    creds_path = Path(raw_creds) if isinstance(raw_creds, (Path, str)) and raw_creds else None
+    raw_host = getattr(client, "mdds_host", None)
+    raw_port = getattr(client, "mdds_port", None)
+    client_api_key = getattr(client, "api_key", None)
+    resolved_key = (
+        client_api_key
+        if isinstance(client_api_key, str) and client_api_key
+        else (api_key or None)
+    )
+    return _AuthorizedSessionState(
+        session_uuid=session_uuid,
+        mdds_type=str(getattr(client, "mdds_type", None) or "PROD"),
+        mdds_host=str(raw_host) if raw_host is not None else None,
+        mdds_port=str(raw_port) if raw_port is not None else None,
+        email=str(getattr(client, "email", None) or ""),
+        api_key=resolved_key,
+        stock_subscription=_safe_picklable(getattr(client, "stock_subscription", None)),
+        options_subscription=_safe_picklable(getattr(client, "options_subscription", None)),
+        index_subscription=_safe_picklable(getattr(client, "index_subscription", None)),
+        creds_file=creds_path,
+    )
+
+
+def _build_authorized_client_proxy(state: _AuthorizedSessionState) -> _AuthorizedClientProxy:
+    auth_token: Any = types.SimpleNamespace(session_uuid=state.session_uuid)
+    with contextlib.suppress(Exception):
+        pb_mod = importlib.import_module("thetadata._proto.endpoints_pb2")
+        auth_token_cls = getattr(pb_mod, "AuthToken", None)
+        if callable(auth_token_cls):
+            auth_token = auth_token_cls(session_uuid=state.session_uuid)
+
+    default_host = (
+        "mdds-stage.thetadata.us" if state.mdds_type == "STAGE" else "mdds-01.thetadata.us"
+    )
+    return _AuthorizedClientProxy(
+        auth_token=auth_token,
+        mdds_type=state.mdds_type,
+        email=state.email,
+        api_key=state.api_key,
+        stock_subscription=state.stock_subscription,
+        options_subscription=state.options_subscription,
+        index_subscription=state.index_subscription,
+        creds_file=state.creds_file,
+        mdds_host=state.mdds_host or default_host,
+        mdds_port=state.mdds_port or "443",
+    )
 
 
 @dataclass(frozen=True)
@@ -443,6 +551,15 @@ def _redact_secret(text: str, secret: str) -> str:
     return out
 
 
+def _redact_secrets(text: str, *secrets: str) -> str:
+    """Redact multiple non-empty secrets (such as ``api_key`` and ``session_uuid``)."""
+    out = text
+    for sec in secrets:
+        if sec:
+            out = _redact_secret(out, sec)
+    return out
+
+
 def _iter_date_chunks(
     win_start: date,
     win_end: date,
@@ -632,6 +749,7 @@ def _download_single_expiration(
     include_ohlc: bool,
     cache_path: Path,
     api_key: str = "",
+    session_uuid: str = "",
     strict_cache_meta: bool = False,
     on_retry: RetryCallback | None = None,
     cooldown_wait: Callable[[], None] | None = None,
@@ -766,7 +884,11 @@ def _download_single_expiration(
         _write_parquet_atomic(norm, cache_path, meta=meta)
         return (expiration, len(norm), None)
     except Exception as exc:
-        return (expiration, 0, _redact_secret(_format_exception_error(exc), api_key))
+        return (
+            expiration,
+            0,
+            _redact_secrets(_format_exception_error(exc), api_key, session_uuid),
+        )
 
 
 class AdaptiveConcurrencyController:
@@ -924,18 +1046,28 @@ class AdaptiveConcurrencyController:
             return (self._workers, action)
 
 
-def _init_worker_process(api_key: str) -> None:
-    """Windows spawn-safe ProcessPoolExecutor initializer (1 ThetaClient per process)."""
-    global _WORKER_CLIENT, _WORKER_API_KEY
+def _init_worker_process(
+    api_key: str,
+    session_state: _AuthorizedSessionState | None = None,
+) -> None:
+    """Windows spawn-safe ProcessPoolExecutor initializer reusing parent auth session."""
+    global _WORKER_CLIENT, _WORKER_API_KEY, _WORKER_SESSION_UUID
     _WORKER_API_KEY = api_key
+    _WORKER_SESSION_UUID = session_state.session_uuid if session_state is not None else ""
     try:
         from thetadata.client import ThetaClient
 
-        _WORKER_CLIENT = ThetaClient(api_key=api_key, dataframe_type="pandas")
+        if session_state is not None and session_state.session_uuid:
+            proxy = _build_authorized_client_proxy(session_state)
+            _WORKER_CLIENT = ThetaClient(
+                existing_authorized_client=cast(Any, proxy),
+                dataframe_type="pandas",
+            )
+        else:
+            _WORKER_CLIENT = ThetaClient(api_key=api_key, dataframe_type="pandas")
     except Exception as exc:
-        raise RuntimeError(
-            f"Worker ThetaClient init failed: {_redact_secret(str(exc), api_key)}"
-        ) from None
+        redacted = _redact_secrets(str(exc), api_key, _WORKER_SESSION_UUID)
+        raise RuntimeError(f"Worker ThetaClient init failed: {redacted}") from None
 
 
 def _run_process_job(job: _ProcessJob) -> tuple[date, int, str | None, list[str]]:
@@ -957,6 +1089,7 @@ def _run_process_job(job: _ProcessJob) -> tuple[date, int, str | None, list[str]
         include_ohlc=job.include_ohlc,
         cache_path=job.cache_path,
         api_key=_WORKER_API_KEY,
+        session_uuid=_WORKER_SESSION_UUID,
         strict_cache_meta=job.strict_cache_meta,
         on_retry=_collect_retry,
     )
@@ -1042,7 +1175,8 @@ def merge_cached_parquets_streaming(
                 skipped_corrupt.add(c_path)
                 print(
                     f"[MERGE] WARNING: Skipping corrupt/unreadable cache file {c_path}: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
                 )
             continue
         if bounds is None:
@@ -1083,7 +1217,8 @@ def merge_cached_parquets_streaming(
                         skipped_corrupt.add(c_path)
                         print(
                             f"[MERGE] WARNING: Skipping corrupt/unreadable cache file {c_path}: "
-                            f"{type(exc).__name__}: {exc}"
+                            f"{type(exc).__name__}: {exc}",
+                            flush=True,
                         )
                     continue
                 if part.empty:
@@ -1177,12 +1312,14 @@ def _execute_symbol_jobs(
     permanent_failures: dict[date, tuple[date, date, int, str]] = {}
     completed_ok = 0
     done_total = cached_count
+    session_state = _extract_authorized_session_state(client, api_key)
+    session_uuid = session_state.session_uuid if session_state is not None else ""
 
     if use_processes:
         executor: ThreadPoolExecutor | ProcessPoolExecutor = ProcessPoolExecutor(
             max_workers=pool_size,
             initializer=_init_worker_process,
-            initargs=(api_key,),
+            initargs=(api_key, session_state),
         )
     else:
         executor = ThreadPoolExecutor(max_workers=pool_size)
@@ -1196,8 +1333,8 @@ def _execute_symbol_jobs(
     ) -> None:
         nonlocal pool_broken
         pool_broken = True
-        redacted = _redact_secret(f"{type(exc).__name__}: {exc}", api_key)
-        print(f"[{sym}] BrokenProcessPool ERROR: {redacted}")
+        redacted = _redact_secrets(f"{type(exc).__name__}: {exc}", api_key, session_uuid)
+        print(f"[{sym}] BrokenProcessPool ERROR: {redacted}", flush=True)
         unfinished: list[tuple[date, date, date, Path]] = []
         if active_job is not None:
             unfinished.append(active_job)
@@ -1255,6 +1392,7 @@ def _execute_symbol_jobs(
                         include_ohlc=include_ohlc,
                         cache_path=c_path,
                         api_key=api_key,
+                        session_uuid=session_uuid,
                         strict_cache_meta=strict_cache_meta,
                         on_retry=controller.record_retry if controller is not None else None,
                         cooldown_wait=(
@@ -1282,25 +1420,25 @@ def _execute_symbol_jobs(
                     break
                 except Exception as exc:
                     row_cnt = 0
-                    err = _redact_secret(_format_exception_error(exc), api_key)
+                    err = _redact_secrets(_format_exception_error(exc), api_key, session_uuid)
 
                 if controller is not None:
                     for rk in retry_kinds:
                         controller.record_retry_kind(rk)
 
                 if err is not None:
-                    redacted_err = _redact_secret(err, api_key)
+                    redacted_err = _redact_secrets(err, api_key, session_uuid)
                     tries = attempts.get(exp_d, 0) + 1
                     attempts[exp_d] = tries
                     if tries <= max_requeue and not _is_non_retryable_message(redacted_err):
                         queue.append(job)
                     else:
                         permanent_failures[exp_d] = (w_start, w_end, tries, redacted_err)
-                        print(f"[{sym}] {exp_d} ERROR: {redacted_err}")
+                        print(f"[{sym}] {exp_d} ERROR: {redacted_err}", flush=True)
                     if controller is not None:
                         _, action = controller.record_completion(ok=False, err=redacted_err)
                         if action is not None:
-                            print(f"[{sym}] AIMD: {action}")
+                            print(f"[{sym}] AIMD: {action}", flush=True)
                 else:
                     completed_ok += 1
                     done_total += 1
@@ -1308,10 +1446,13 @@ def _execute_symbol_jobs(
                     if controller is not None:
                         _, action = controller.record_completion(ok=True, no_data=no_data)
                         if action is not None:
-                            print(f"[{sym}] AIMD: {action}")
+                            print(f"[{sym}] AIMD: {action}", flush=True)
                     if done_total % 10 == 0 or (not queue and not in_flight):
                         status = "cached" if row_cnt == -1 else f"{row_cnt} rows"
-                        print(f"[{sym}] {done_total}/{total_jobs} ({exp_d}: {status})")
+                        print(
+                            f"[{sym}] {done_total}/{total_jobs} ({exp_d}: {status})",
+                            flush=True,
+                        )
     finally:
         executor.shutdown(wait=True, cancel_futures=pool_broken)
 
@@ -1377,7 +1518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     api_key = args.api_key or os.environ.get("THETADATA_API_KEY", "").strip()
     if not api_key:
-        print("ERROR: Set THETADATA_API_KEY in environment/.env or pass --api-key.")
+        print("ERROR: Set THETADATA_API_KEY in environment/.env or pass --api-key.", flush=True)
         return 1
 
     from thetadata.client import ThetaClient
@@ -1401,9 +1542,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         client: Any = ThetaClient(api_key=api_key, dataframe_type="pandas")
     except Exception as exc:
-        print(f"ERROR: Failed to initialize ThetaClient: {_redact_secret(str(exc), api_key)}")
+        print(
+            f"ERROR: Failed to initialize ThetaClient: {_redact_secret(str(exc), api_key)}",
+            flush=True,
+        )
         return 1
 
+    main_session = _extract_authorized_session_state(client, api_key)
+    main_session_uuid = main_session.session_uuid if main_session is not None else ""
     any_permanent_failures = False
 
     for raw_sym in args.symbols:
@@ -1414,8 +1560,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _with_retry(functools.partial(client.option_list_expirations, symbol=sym)),
             )
         except Exception as exc:
+            redacted_list_err = _redact_secrets(str(exc), api_key, main_session_uuid)
             print(
-                f"ERROR: [{sym}] Failed to list expirations: {_redact_secret(str(exc), api_key)}"
+                f"ERROR: [{sym}] Failed to list expirations: {redacted_list_err}",
+                flush=True,
             )
             return 1
         exp_idx = pd.DatetimeIndex(pd.to_datetime(exps_df["expiration"]))
@@ -1423,7 +1571,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_exps = [d for d in all_exps if start_d <= d <= max_exp_d]
         print(
             f"[{sym}] {len(target_exps)} expirations in "
-            f"[{start_d}..{max_exp_d}] (interval={args.interval}, strike_range={strike_range})"
+            f"[{start_d}..{max_exp_d}] (interval={args.interval}, strike_range={strike_range})",
+            flush=True,
         )
 
         cache_dir = out_dir / "_cache" / sym
@@ -1454,6 +1603,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.newest_first:
             pending_jobs.sort(key=lambda item: item[0], reverse=True)
 
+        print(
+            f"[{sym}] {cached_count}/{len(all_jobs)} cached, {len(pending_jobs)} pending",
+            flush=True,
+        )
+
         _, permanent_failures = _execute_symbol_jobs(
             sym=sym,
             pending_jobs=pending_jobs,
@@ -1482,7 +1636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "win_start": w_start.isoformat(),
                     "win_end": w_end.isoformat(),
                     "attempts": tries,
-                    "error": _redact_secret(err_msg, api_key),
+                    "error": _redact_secrets(err_msg, api_key, main_session_uuid),
                 }
                 for exp_d, (w_start, w_end, tries, err_msg) in sorted(permanent_failures.items())
             ]
@@ -1495,7 +1649,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 failed_path,
             )
             print(
-                f"[{sym}] Wrote {len(failure_records)} permanent failures -> {failed_path}"
+                f"[{sym}] Wrote {len(failure_records)} permanent failures -> {failed_path}",
+                flush=True,
             )
         else:
             with contextlib.suppress(OSError):
@@ -1512,13 +1667,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if merged_rows == 0:
             print(
-                f"[{sym}] WARNING: No chain rows downloaded (errors={len(permanent_failures)})."
+                f"[{sym}] WARNING: No chain rows downloaded (errors={len(permanent_failures)}).",
+                flush=True,
             )
             continue
 
         print(
             f"[{sym}] Saved {merged_rows:,} rows -> {final_path} "
-            f"(errors={len(permanent_failures)})"
+            f"(errors={len(permanent_failures)})",
+            flush=True,
         )
 
     return 1 if any_permanent_failures else 0

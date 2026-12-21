@@ -19,3 +19,8 @@
 - **Rule:** Maintain the `100 req/min` throttle and incremental merge defaults in `download_schwab_5m.py`.
 - **Break Condition:** Exceeding Schwab's 120 req/min cap (`429` throttling) or re-downloading 250 tickers unnecessarily.
 - **Maintenance Tax:** Blocked market-data pulls and wasted ~25-minute backfill cycles.
+
+## ThetaData Single-Session Multiprocess Invariant
+- **Rule:** Authenticate `ThetaClient` once in `main()` and propagate its `session_uuid` to `--processes > 1` workers via `ThetaClient(existing_authorized_client=...)` (never re-call `ThetaClient(api_key=...)` per worker), redacting both `api_key` and `session_uuid`.
+- **Break Condition:** Per-worker `auth_user` logins revoke sibling workers' and `main()`'s `session_uuid` (`UNAUTHENTICATED`), permanently failing `(N-1)/N` expirations and aborting subsequent symbols.
+- **Maintenance Tax:** Hours of degraded 1-worker throughput, partial symbol backfills, and mandatory retry sweeps.

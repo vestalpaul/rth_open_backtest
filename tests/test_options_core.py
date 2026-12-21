@@ -2462,6 +2462,260 @@ def test_thetadata_l6_l7_defense_in_depth(tmp_path: Path) -> None:
     )
 
 
+def test_thetadata_multiprocess_reuses_single_session_without_revocation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Spawned worker processes reuse parent's session_uuid without revoking SPY/QQQ auth."""
+    import importlib
+    import os
+    import pickle
+    import sys
+    import threading
+    import types
+
+    fake_site = tmp_path / "fake_site"
+    pkg_dir = fake_site / "thetadata"
+    proto_dir = pkg_dir / "_proto"
+    proto_dir.mkdir(parents=True)
+    state_dir = tmp_path / "auth_state"
+    (state_dir / "inits").mkdir(parents=True)
+    (state_dir / "jobs").mkdir(parents=True)
+
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "errors.py").write_text(
+        "class AuthenticationError(Exception):\n    pass\n\n"
+        "class NoDataFoundError(Exception):\n    pass\n",
+        encoding="utf-8",
+    )
+    (proto_dir / "__init__.py").write_text("", encoding="utf-8")
+    (proto_dir / "endpoints_pb2.py").write_text(
+        "class AuthToken:\n"
+        "    def __init__(self, session_uuid: str = '') -> None:\n"
+        "        self.session_uuid = session_uuid\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "client.py").write_text(
+        "from __future__ import annotations\n"
+        "import json, os, time\n"
+        "from pathlib import Path\n"
+        "import pandas as pd\n"
+        "from ._proto.endpoints_pb2 import AuthToken\n\n"
+        "class _RevokedSessionRpcError(Exception):\n"
+        "    def code(self) -> str:\n"
+        "        return 'StatusCode.UNAUTHENTICATED'\n\n"
+        "class ThetaClient:\n"
+        "    def __init__(\n"
+        "        self,\n"
+        "        api_key: str | None = None,\n"
+        "        existing_authorized_client: object | None = None,\n"
+        "        dataframe_type: str = 'polars',\n"
+        "        **kwargs: object,\n"
+        "    ) -> None:\n"
+        "        del kwargs\n"
+        "        self.dataframe_type = dataframe_type\n"
+        "        st = Path(os.environ['THETA_TEST_STATE_DIR'])\n"
+        "        if existing_authorized_client is not None:\n"
+        "            self.auth_token = existing_authorized_client.auth_token\n"
+        "            self.mdds_type = existing_authorized_client.mdds_type\n"
+        "            self.mdds_host = getattr(existing_authorized_client, 'mdds_host', 'x')\n"
+        "            self.mdds_port = getattr(existing_authorized_client, 'mdds_port', '443')\n"
+        "            self.email = getattr(existing_authorized_client, 'email', '')\n"
+        "            self.api_key = getattr(existing_authorized_client, 'api_key', None)\n"
+        "            self.stock_subscription = existing_authorized_client.stock_subscription\n"
+        "            self.options_subscription = existing_authorized_client.options_subscription\n"
+        "            self.index_subscription = existing_authorized_client.index_subscription\n"
+        "            self.creds_file = getattr(existing_authorized_client, 'creds_file', None)\n"
+        "            (st / 'inits' / f'{os.getpid()}.json').write_text(\n"
+        "                json.dumps({\n"
+        "                    'pid': os.getpid(),\n"
+        "                    'session_uuid': self.auth_token.session_uuid,\n"
+        "                    'mdds_type': self.mdds_type,\n"
+        "                    'mdds_host': self.mdds_host,\n"
+        "                    'mdds_port': self.mdds_port,\n"
+        "                    'email': self.email,\n"
+        "                }),\n"
+        "                encoding='utf-8',\n"
+        "            )\n"
+        "        else:\n"
+        "            cnt_file = st / 'auth_count.txt'\n"
+        "            prev = int(cnt_file.read_text(encoding='utf-8')) if cnt_file.exists() else 0\n"
+        "            cnt = prev + 1\n"
+        "            cnt_file.write_text(str(cnt), encoding='utf-8')\n"
+        "            sess = f'SESS_TOKEN_{cnt}_+/=%'\n"
+        "            (st / 'active_session.txt').write_text(sess, encoding='utf-8')\n"
+        "            self.auth_token = AuthToken(session_uuid=sess)\n"
+        "            self.mdds_type = 'STAGE'\n"
+        "            self.mdds_host = '127.0.0.1'\n"
+        "            self.mdds_port = '1443'\n"
+        "            self.email = 'quant@test.local'\n"
+        "            self.api_key = api_key\n"
+        "            self.stock_subscription = 'PRO'\n"
+        "            self.options_subscription = 'PRO'\n"
+        "            self.index_subscription = 'PRO'\n"
+        "            self.creds_file = None\n\n"
+        "    def _assert_active_session(self) -> None:\n"
+        "        st = Path(os.environ['THETA_TEST_STATE_DIR'])\n"
+        "        active = (st / 'active_session.txt').read_text(encoding='utf-8').strip()\n"
+        "        if self.auth_token.session_uuid != active:\n"
+        "            raise _RevokedSessionRpcError(\n"
+        "                f'revoked session {self.auth_token.session_uuid}'\n"
+        "            )\n\n"
+        "    def option_list_expirations(self, symbol: str) -> pd.DataFrame:\n"
+        "        del symbol\n"
+        "        self._assert_active_session()\n"
+        "        return pd.DataFrame({\n"
+        "            'expiration': ['2026-06-16', '2026-06-17', '2026-06-18', '2026-06-19'],\n"
+        "        })\n\n"
+        "    def option_history_greeks_first_order(self, **kwargs: object) -> pd.DataFrame:\n"
+        "        self._assert_active_session()\n"
+        "        time.sleep(0.03)\n"
+        "        st = Path(os.environ['THETA_TEST_STATE_DIR'])\n"
+        "        sym = str(kwargs['symbol'])\n"
+        "        exp_s = str(kwargs['expiration'])\n"
+        "        job_file = st / 'jobs' / f'{sym}_{exp_s}_{os.getpid()}.txt'\n"
+        "        job_file.write_text('ok', encoding='utf-8')\n"
+        "        return pd.DataFrame([{\n"
+        "            'timestamp': '2026-06-15 10:00:00',\n"
+        "            'expiration': exp_s,\n"
+        "            'strike': 550.0,\n"
+        "            'right': 'CALL',\n"
+        "            'bid': 2.40,\n"
+        "            'ask': 2.60,\n"
+        "            'underlying_price': 550.25,\n"
+        "            'implied_vol': 0.18,\n"
+        "            'delta': 0.51,\n"
+        "            'theta': -0.42,\n"
+        "            'vega': 14.5,\n"
+        "        }])\n\n"
+        "    def option_history_open_interest(self, **kwargs: object) -> pd.DataFrame:\n"
+        "        del kwargs\n"
+        "        self._assert_active_session()\n"
+        "        return pd.DataFrame([{\n"
+        "            'timestamp': '2026-06-15 00:00:00',\n"
+        "            'strike': 550.0,\n"
+        "            'right': 'CALL',\n"
+        "            'open_interest': 1200,\n"
+        "        }])\n",
+        encoding="utf-8",
+    )
+
+    repo_root = str(Path(download_thetadata_chains.__file__).resolve().parent)
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [str(fake_site), repo_root] + ([existing_pp] if existing_pp else [])
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(pp_parts))
+    monkeypatch.setenv("THETA_TEST_STATE_DIR", str(state_dir))
+    monkeypatch.syspath_prepend(str(fake_site))
+    for mod_name in (
+        "thetadata",
+        "thetadata.client",
+        "thetadata.errors",
+        "thetadata._proto",
+        "thetadata._proto.endpoints_pb2",
+    ):
+        if mod_name in sys.modules:
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    importlib.invalidate_caches()
+
+    out_dir = tmp_path / "out_chains"
+    rc = download_thetadata_chains.main(
+        [
+            "--symbols",
+            "SPY",
+            "QQQ",
+            "--start-date",
+            "2026-06-15",
+            "--end-date",
+            "2026-06-20",
+            "--max-dte",
+            "5",
+            "--strike-range",
+            "40",
+            "--skip-ohlc",
+            "--adaptive",
+            "--processes",
+            "3",
+            "--start-workers",
+            "3",
+            "--min-workers",
+            "1",
+            "--max-workers",
+            "3",
+            "--api-key",
+            "API_KEY_SECRET_123",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert int((state_dir / "auth_count.txt").read_text(encoding="utf-8")) == 1
+    active_sess = (state_dir / "active_session.txt").read_text(encoding="utf-8").strip()
+    assert active_sess not in (captured.out + captured.err)
+    assert "API_KEY_SECRET_123" not in (captured.out + captured.err)
+
+    for sym in ("SPY", "QQQ"):
+        assert not (out_dir / f"{sym}_failed_expirations.json").exists()
+        merged_df = pd.read_parquet(out_dir / f"{sym}_chains.parquet")
+        assert sorted(merged_df["expiration"].unique().tolist()) == [
+            "2026-06-16",
+            "2026-06-17",
+            "2026-06-18",
+            "2026-06-19",
+        ]
+
+    init_records = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted((state_dir / "inits").glob("*.json"))
+    ]
+    assert len(init_records) >= 2
+    for rec in init_records:
+        assert rec["pid"] != os.getpid()
+        assert rec["session_uuid"] == active_sess
+        assert rec["mdds_type"] == "STAGE"
+        assert rec["mdds_host"] == "127.0.0.1"
+        assert rec["mdds_port"] == "1443"
+        assert rec["email"] == "quant@test.local"
+
+    # Unpicklable optional subscription metadata degrades safely and session_uuid redacts on errors
+    unpicklable_client = types.SimpleNamespace(
+        auth_token=types.SimpleNamespace(session_uuid="SESS_BAD_+/=%77"),
+        mdds_type="PROD",
+        mdds_host="mdds-01.thetadata.us",
+        mdds_port="443",
+        email="u@x.com",
+        api_key="KEY_BAD_99",
+        stock_subscription=threading.Lock(),
+        options_subscription="PRO",
+        index_subscription="PRO",
+        creds_file=None,
+    )
+    extracted = download_thetadata_chains._extract_authorized_session_state(
+        unpicklable_client, "KEY_BAD_99"
+    )
+    assert extracted is not None
+    roundtripped = pickle.loads(pickle.dumps(extracted))
+    assert roundtripped.session_uuid == "SESS_BAD_+/=%77"
+
+    class _ExplodingReauthClient:
+        def __init__(self, **kwargs: Any) -> None:
+            existing = kwargs.get("existing_authorized_client")
+            tok = getattr(getattr(existing, "auth_token", None), "session_uuid", "")
+            raise RuntimeError(f"channel fail token={tok} key=KEY_BAD_99")
+
+    fake_mod = types.ModuleType("thetadata.client")
+    monkeypatch.setattr(fake_mod, "ThetaClient", _ExplodingReauthClient, raising=False)
+    monkeypatch.setitem(sys.modules, "thetadata.client", fake_mod)
+    with pytest.raises(RuntimeError) as exc_info:
+        download_thetadata_chains._init_worker_process("KEY_BAD_99", roundtripped)
+    err_str = str(exc_info.value)
+    assert "SESS_BAD_+/=%77" not in err_str
+    assert "KEY_BAD_99" not in err_str
+    assert "<REDACTED>" in err_str
+
+
+
 
 
 
