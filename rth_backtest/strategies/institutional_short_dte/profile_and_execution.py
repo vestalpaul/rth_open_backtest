@@ -158,6 +158,7 @@ class OpenOptionPosition:
     mae_pct: float = 0.0
     max_hold_minutes: int | None = None
     dte_trading_at_entry: int | None = None
+    profit_ratchet_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,8 +172,10 @@ class StopDecision:
         "HARD_PREMIUM_STOP",
         "TIME_STOP",
         "MAX_HOLD_FLATTEN",
+        "PROFIT_RATCHET_STOP",
         "BREAKEVEN_STOP",
         "EOD_0DTE_FLATTEN",
+        "EOD_UNLOCKED_FLATTEN",
         "PRE_CATALYST_FLATTEN",
     ]
     exit_limit_price: float
@@ -875,6 +878,7 @@ def select_option_contract_with_reason(
     calendar_gate: CalendarGateState | None = None,
     vix_value: float | None = None,
     entry_iv_rank: float | None = None,
+    atm_iv: float | None = None,
     target_t2: float | None = None,
 ) -> tuple[SelectedOptionPlan | None, str]:
     """Select an asymmetric single-leg contract or High-IV debit spread with reject reason."""
@@ -946,8 +950,19 @@ def select_option_contract_with_reason(
         large_account_spx_threshold=l3.large_account_spx_threshold,
     )
 
-    high_iv = (entry_iv_rank is not None and entry_iv_rank >= l3.high_iv_rank_threshold) or (
-        vix_value is not None and vix_value >= l3.high_vix_spread_threshold
+    high_iv = (
+        (
+            entry_iv_rank is not None
+            and math.isfinite(entry_iv_rank)
+            and entry_iv_rank >= l3.high_iv_rank_threshold
+        )
+        or (vix_value is not None and vix_value >= l3.high_vix_spread_threshold)
+        or (
+            l3.high_atm_iv_spread_threshold is not None
+            and atm_iv is not None
+            and math.isfinite(atm_iv)
+            and atm_iv >= l3.high_atm_iv_spread_threshold
+        )
     )
     should_use_spread = high_iv and (
         direction == "CALL" or l3.allow_high_iv_put_debit_spread
@@ -1102,6 +1117,7 @@ def select_option_contract(
     calendar_gate: CalendarGateState | None = None,
     vix_value: float | None = None,
     entry_iv_rank: float | None = None,
+    atm_iv: float | None = None,
     target_t2: float | None = None,
 ) -> SelectedOptionPlan | None:
     """Select an asymmetric single-leg contract or High-IV debit spread."""
@@ -1114,6 +1130,7 @@ def select_option_contract(
         calendar_gate=calendar_gate,
         vix_value=vix_value,
         entry_iv_rank=entry_iv_rank,
+        atm_iv=atm_iv,
         target_t2=target_t2,
     )
     return plan
@@ -1131,6 +1148,7 @@ def evaluate_time_gate(
     dte_trading_sessions: int | None = None,
     execution_vehicle: ExecutionVehicle = "ETF",
     is_a_plus_lvn_avwap: bool = False,
+    has_gex_wall_magnet: bool = False,
     calendar_gate: CalendarGateState | None = None,
     config: RiskLimitsConfig | None = None,
 ) -> TimeGateDecision:
@@ -1212,12 +1230,14 @@ def evaluate_time_gate(
             reason="11:30-13:29:59 ET MIDDAY_CHOP_BAN (0-2 DTE blocked; stops active)",
         )
     if t_now >= t_sel:
-        entries_ok = cfg.allow_selective_trend_window and is_a_plus_lvn_avwap
-        sel_reason = (
-            "10:45-11:29:59 ET SELECTIVE_TREND (A+ LVN + AVWAP only)"
-            if cfg.allow_selective_trend_window
-            else "10:45-11:29:59 ET SELECTIVE_TREND_BLOCKED (disabled by config)"
-        )
+        wall_ok = (not cfg.selective_trend_require_wall_magnet) or has_gex_wall_magnet
+        entries_ok = cfg.allow_selective_trend_window and is_a_plus_lvn_avwap and wall_ok
+        if not cfg.allow_selective_trend_window:
+            sel_reason = "10:45-11:29:59 ET SELECTIVE_TREND_BLOCKED (disabled by config)"
+        elif not wall_ok:
+            sel_reason = "10:45-11:29:59 ET SELECTIVE_TREND_NO_WALL_MAGNET"
+        else:
+            sel_reason = "10:45-11:29:59 ET SELECTIVE_TREND (A+ LVN + AVWAP only)"
         return TimeGateDecision(
             as_of_et=ts_et,
             window="SELECTIVE_TREND",
@@ -1310,6 +1330,10 @@ def compute_asymmetric_position_size(
             mult = min(mult, risk.dead_zone_put_sizing_mult)
         else:
             mult *= risk.dead_zone_put_sizing_mult
+    if (config.daily_trend_bias == "BEARISH" and direction == "CALL") or (
+        config.daily_trend_bias == "BULLISH" and direction == "PUT"
+    ):
+        mult *= config.layer1.counter_trend_sizing_mult
     eff_alloc = base_alloc * mult
     max_debit_usd = float(account_equity) * eff_alloc
     contract_cost = float(entry_limit_price) * float(risk.contract_multiplier)
@@ -1511,26 +1535,54 @@ def evaluate_three_layer_stops(
         and (position.entry_fill_price - position.locked_short_credit_per_share) <= 1e-9
     )
 
+    # 1-contract profit ratchet stop (strictly armed on prior 5m bar close).
+    if (
+        not is_zero_risk_locked
+        and position.initial_contracts == 1
+        and position.profit_ratchet_active
+        and cfg.single_contract_ratchet_arm_pct is not None
+        and unrealized_pct <= cfg.single_contract_ratchet_floor_pct + 1e-9
+    ):
+        return StopDecision(
+            triggered=True,
+            layer="PROFIT_RATCHET_STOP",
+            exit_limit_price=mkt_limit,
+            is_full_stop=False,
+            reason=(
+                f"1-contract profit ratchet stop ({unrealized_pct * 100.0:.1f}% "
+                f"<= {cfg.single_contract_ratchet_floor_pct * 100.0:.1f}%)"
+            ),
+        )
+
     # Post-T1 breakeven stop.
     if (
         not is_zero_risk_locked
         and position.breakeven_stop_active
-        and effective_mark <= position.entry_fill_price + 1e-9
+        and effective_mark <= position.entry_fill_price + cfg.breakeven_buffer_dollars + 1e-9
     ):
         return StopDecision(
             triggered=True,
             layer="BREAKEVEN_STOP",
-            exit_limit_price=max(0.01, round(current_bid, 4)),
+            exit_limit_price=(
+                mkt_limit if cfg.intrabar_breakeven_stop else max(0.01, round(current_bid, 4))
+            ),
             is_full_stop=False,
             reason="Post-T1 breakeven stop triggered",
         )
 
     # Layer 2: Hard Premium Stop (continuous monitoring).
-    hard_pct = (
-        cfg.put_hard_premium_stop_pct
-        if position.direction == "PUT"
-        else cfg.call_hard_premium_stop_pct
-    )
+    if (
+        position.short_strike is not None
+        and not position.runner_lock_active
+        and cfg.debit_spread_hard_stop_pct is not None
+    ):
+        hard_pct = cfg.debit_spread_hard_stop_pct
+    else:
+        hard_pct = (
+            cfg.put_hard_premium_stop_pct
+            if position.direction == "PUT"
+            else cfg.call_hard_premium_stop_pct
+        )
     if not is_zero_risk_locked and unrealized_pct <= hard_pct + 1e-9:
         return StopDecision(
             triggered=True,
@@ -1559,8 +1611,37 @@ def evaluate_three_layer_stops(
                 ),
             )
 
-    # Layer 3: Time Stop (0-1 trading-session DTE, strictly RTH elapsed minutes).
     elapsed_rth_min = rth_minutes_between(position.entry_timestamp_et, ts_et)
+
+    # EOD unlocked single-leg flatten (never shadows price stops).
+    if (
+        cfg.eod_unlocked_flatten_mode != "OFF"
+        and ts_et.time() >= _parse_time_str(cfg.eod_unlocked_flatten_et)
+        and not is_zero_risk_locked
+        and position.short_strike is None
+        and 0 <= remaining_trading_dte <= cfg.eod_unlocked_flatten_max_dte
+    ):
+        should_flatten = cfg.eod_unlocked_flatten_mode == "ALL" or (
+            cfg.eod_unlocked_flatten_mode == "SELECTIVE"
+            and (
+                ts_et.weekday() == 4
+                or elapsed_rth_min >= cfg.eod_unlocked_morning_hold_min
+                or position.t1_done
+            )
+        )
+        if should_flatten:
+            return StopDecision(
+                triggered=True,
+                layer="EOD_UNLOCKED_FLATTEN",
+                exit_limit_price=mkt_limit,
+                is_full_stop=False,
+                reason=(
+                    f"EOD unlocked flatten ({cfg.eod_unlocked_flatten_mode}, "
+                    f"DTE={remaining_trading_dte})"
+                ),
+            )
+
+    # Layer 3: Time Stop (0-1 trading-session DTE, strictly RTH elapsed minutes).
     entry_trading_dte = (
         position.dte_trading_at_entry
         if position.dte_trading_at_entry is not None

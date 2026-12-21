@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 DailyTrendBias = Literal["BEARISH", "BULLISH", "NEUTRAL"]
 ExecutionVehicle = Literal["ETF", "INDEX_CASH_SETTLED"]
 DteTierName = Literal["0_DTE", "1_2_DTE", "3_5_DTE"]
+EodUnlockedFlattenMode = Literal["OFF", "SELECTIVE", "ALL"]
 
 
 @dataclass(frozen=True)
@@ -209,6 +210,8 @@ class Layer1Config:
     max_vix_entry: float | None = None
     require_positive_gex_pin_alignment: bool = False
     pin_alignment_deadband_dollars: float = 0.25
+    min_vix_entry_call: float | None = None
+    counter_trend_sizing_mult: float = 1.0
 
     def __post_init__(self) -> None:
         if self.min_vix_entry is not None and (
@@ -236,6 +239,20 @@ class Layer1Config:
                 "pin_alignment_deadband_dollars must be finite and >= 0, "
                 f"got {self.pin_alignment_deadband_dollars}"
             )
+        if self.min_vix_entry_call is not None and (
+            not math.isfinite(self.min_vix_entry_call) or self.min_vix_entry_call < 0.0
+        ):
+            raise ValueError(
+                f"min_vix_entry_call must be finite and >= 0, got {self.min_vix_entry_call}"
+            )
+        if (
+            not math.isfinite(self.counter_trend_sizing_mult)
+            or self.counter_trend_sizing_mult <= 0.0
+        ):
+            raise ValueError(
+                "counter_trend_sizing_mult must be finite and > 0, "
+                f"got {self.counter_trend_sizing_mult}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
@@ -243,6 +260,7 @@ class Layer1Config:
         base = cls()
         raw_min_vix = data.get("min_vix_entry", base.min_vix_entry)
         raw_max_vix = data.get("max_vix_entry", base.max_vix_entry)
+        raw_min_vix_call = data.get("min_vix_entry_call", base.min_vix_entry_call)
         return cls(
             gex_dte_min=int(data.get("gex_dte_min", base.gex_dte_min)),
             gex_dte_max=int(data.get("gex_dte_max", base.gex_dte_max)),
@@ -305,6 +323,12 @@ class Layer1Config:
                     base.pin_alignment_deadband_dollars,
                 )
             ),
+            min_vix_entry_call=(
+                float(raw_min_vix_call) if raw_min_vix_call is not None else None
+            ),
+            counter_trend_sizing_mult=float(
+                data.get("counter_trend_sizing_mult", base.counter_trend_sizing_mult)
+            ),
         )
 
 
@@ -328,17 +352,32 @@ class Layer2Config:
     macro_pivot_stop_buffer_dollars: float = 1.00
     vix_rising_lookback_bars: int = 2
     put_setup_a_min_rvol: float = 0.0
+    defer_vwap_pullback_latch_until_accepted: bool = False
+    rolling_anchor_lookback_sessions: int | None = None
+    wire_profile_and_reclaim_context: bool = False
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
             raise ValueError(
                 f"put_setup_a_min_rvol must be finite and >= 0, got {self.put_setup_a_min_rvol}"
             )
+        if self.rolling_anchor_lookback_sessions is not None and (
+            isinstance(self.rolling_anchor_lookback_sessions, bool)
+            or self.rolling_anchor_lookback_sessions < 5
+        ):
+            raise ValueError(
+                "rolling_anchor_lookback_sessions must be >= 5 when set, "
+                f"got {self.rolling_anchor_lookback_sessions}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer2Config:
         """Build ``Layer2Config`` from a partial mapping."""
         base = cls()
+        raw_rolling_lb = data.get(
+            "rolling_anchor_lookback_sessions",
+            base.rolling_anchor_lookback_sessions,
+        )
         return cls(
             rvol_lookback_sessions=int(
                 data.get("rvol_lookback_sessions", base.rvol_lookback_sessions)
@@ -379,6 +418,21 @@ class Layer2Config:
             put_setup_a_min_rvol=float(
                 data.get("put_setup_a_min_rvol", base.put_setup_a_min_rvol)
             ),
+            defer_vwap_pullback_latch_until_accepted=bool(
+                data.get(
+                    "defer_vwap_pullback_latch_until_accepted",
+                    base.defer_vwap_pullback_latch_until_accepted,
+                )
+            ),
+            rolling_anchor_lookback_sessions=(
+                int(raw_rolling_lb) if raw_rolling_lb is not None else None
+            ),
+            wire_profile_and_reclaim_context=bool(
+                data.get(
+                    "wire_profile_and_reclaim_context",
+                    base.wire_profile_and_reclaim_context,
+                )
+            ),
         )
 
 
@@ -416,6 +470,10 @@ class Layer3Config:
     wall_break_proximity_dollars: float = 1.50
     tag_wall_magnet_driver: bool = False
     require_put_gex_wall_magnet: bool = False
+    high_atm_iv_spread_threshold: float | None = None
+    iv_rank_lookback_sessions: int = 60
+    iv_rank_min_periods: int = 20
+    max_implied_chart_stop_pct: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -434,11 +492,47 @@ class Layer3Config:
                 "wall_break_proximity_dollars must be finite and >= 0, "
                 f"got {self.wall_break_proximity_dollars}"
             )
+        if self.high_atm_iv_spread_threshold is not None and (
+            not math.isfinite(self.high_atm_iv_spread_threshold)
+            or self.high_atm_iv_spread_threshold <= 0.0
+        ):
+            raise ValueError(
+                "high_atm_iv_spread_threshold must be finite and > 0, "
+                f"got {self.high_atm_iv_spread_threshold}"
+            )
+        if (
+            isinstance(self.iv_rank_lookback_sessions, bool)
+            or self.iv_rank_lookback_sessions < 5
+        ):
+            raise ValueError(
+                f"iv_rank_lookback_sessions must be >= 5, got {self.iv_rank_lookback_sessions}"
+            )
+        if isinstance(self.iv_rank_min_periods, bool) or not (
+            1 <= self.iv_rank_min_periods <= self.iv_rank_lookback_sessions
+        ):
+            raise ValueError(
+                f"iv_rank_min_periods ({self.iv_rank_min_periods}) must be in "
+                f"[1, {self.iv_rank_lookback_sessions}]"
+            )
+        if self.max_implied_chart_stop_pct is not None and (
+            not math.isfinite(self.max_implied_chart_stop_pct)
+            or self.max_implied_chart_stop_pct <= 0.0
+        ):
+            raise ValueError(
+                "max_implied_chart_stop_pct must be finite and > 0, "
+                f"got {self.max_implied_chart_stop_pct}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer3Config:
         """Build ``Layer3Config`` from a partial mapping."""
         base = cls()
+        raw_high_atm_iv = data.get(
+            "high_atm_iv_spread_threshold", base.high_atm_iv_spread_threshold
+        )
+        raw_max_chart_stop = data.get(
+            "max_implied_chart_stop_pct", base.max_implied_chart_stop_pct
+        )
         raw_tiers = data.get("contract_tiers")
         tiers = (
             {
@@ -551,6 +645,18 @@ class Layer3Config:
             require_put_gex_wall_magnet=bool(
                 data.get("require_put_gex_wall_magnet", base.require_put_gex_wall_magnet)
             ),
+            high_atm_iv_spread_threshold=(
+                float(raw_high_atm_iv) if raw_high_atm_iv is not None else None
+            ),
+            iv_rank_lookback_sessions=int(
+                data.get("iv_rank_lookback_sessions", base.iv_rank_lookback_sessions)
+            ),
+            iv_rank_min_periods=int(
+                data.get("iv_rank_min_periods", base.iv_rank_min_periods)
+            ),
+            max_implied_chart_stop_pct=(
+                float(raw_max_chart_stop) if raw_max_chart_stop is not None else None
+            ),
         )
 
 
@@ -610,6 +716,16 @@ class RiskLimitsConfig:
     runner_lock_max_spread_dollars: float = 0.15
     runner_lock_max_spread_pct_of_mid: float = 0.02
     dead_zone_put_sizing_mult: float = 1.0
+    debit_spread_hard_stop_pct: float | None = None
+    intrabar_breakeven_stop: bool = False
+    breakeven_buffer_dollars: float = 0.0
+    single_contract_ratchet_arm_pct: float | None = None
+    single_contract_ratchet_floor_pct: float = 0.20
+    eod_unlocked_flatten_mode: EodUnlockedFlattenMode = "OFF"
+    eod_unlocked_flatten_et: str = "15:45:00"
+    eod_unlocked_flatten_max_dte: int = 2
+    eod_unlocked_morning_hold_min: float = 180.0
+    selective_trend_require_wall_magnet: bool = False
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -646,15 +762,83 @@ class RiskLimitsConfig:
                 "dead_zone_put_sizing_mult must be finite and > 0, "
                 f"got {self.dead_zone_put_sizing_mult}"
             )
+        if self.debit_spread_hard_stop_pct is not None and (
+            not math.isfinite(self.debit_spread_hard_stop_pct)
+            or self.debit_spread_hard_stop_pct >= 0.0
+        ):
+            raise ValueError(
+                "debit_spread_hard_stop_pct must be finite and < 0, "
+                f"got {self.debit_spread_hard_stop_pct}"
+            )
+        if (
+            not math.isfinite(self.breakeven_buffer_dollars)
+            or self.breakeven_buffer_dollars < 0.0
+        ):
+            raise ValueError(
+                "breakeven_buffer_dollars must be finite and >= 0, "
+                f"got {self.breakeven_buffer_dollars}"
+            )
+        if self.single_contract_ratchet_arm_pct is not None and (
+            not math.isfinite(self.single_contract_ratchet_arm_pct)
+            or self.single_contract_ratchet_arm_pct <= 0.0
+        ):
+            raise ValueError(
+                "single_contract_ratchet_arm_pct must be finite and > 0, "
+                f"got {self.single_contract_ratchet_arm_pct}"
+            )
+        if (
+            not math.isfinite(self.single_contract_ratchet_floor_pct)
+            or self.single_contract_ratchet_floor_pct < 0.0
+        ):
+            raise ValueError(
+                "single_contract_ratchet_floor_pct must be finite and >= 0, "
+                f"got {self.single_contract_ratchet_floor_pct}"
+            )
+        if (
+            self.single_contract_ratchet_arm_pct is not None
+            and self.single_contract_ratchet_floor_pct >= self.single_contract_ratchet_arm_pct
+        ):
+            raise ValueError(
+                f"single_contract_ratchet_floor_pct ({self.single_contract_ratchet_floor_pct}) "
+                f"must be < single_contract_ratchet_arm_pct "
+                f"({self.single_contract_ratchet_arm_pct})"
+            )
+        if self.eod_unlocked_flatten_mode not in ("OFF", "SELECTIVE", "ALL"):
+            raise ValueError(
+                f"Invalid eod_unlocked_flatten_mode: {self.eod_unlocked_flatten_mode}"
+            )
+        if (
+            isinstance(self.eod_unlocked_flatten_max_dte, bool)
+            or self.eod_unlocked_flatten_max_dte < 0
+        ):
+            raise ValueError(
+                "eod_unlocked_flatten_max_dte must be >= 0, "
+                f"got {self.eod_unlocked_flatten_max_dte}"
+            )
+        if (
+            not math.isfinite(self.eod_unlocked_morning_hold_min)
+            or self.eod_unlocked_morning_hold_min < 0.0
+        ):
+            raise ValueError(
+                "eod_unlocked_morning_hold_min must be finite and >= 0, "
+                f"got {self.eod_unlocked_morning_hold_min}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
         """Build ``RiskLimitsConfig`` from a partial mapping."""
         base = cls()
+        optional_float_fields = frozenset(
+            {"debit_spread_hard_stop_pct", "single_contract_ratchet_arm_pct"}
+        )
         kwargs: dict[str, Any] = {}
         for k, default_val in asdict(base).items():
             if k not in data:
                 kwargs[k] = default_val
+            elif k in optional_float_fields:
+                kwargs[k] = float(data[k]) if data[k] is not None else None
+            elif k == "eod_unlocked_flatten_mode":
+                kwargs[k] = cast(EodUnlockedFlattenMode, str(data[k]))
             elif isinstance(default_val, bool):
                 kwargs[k] = bool(data[k])
             elif isinstance(default_val, int):

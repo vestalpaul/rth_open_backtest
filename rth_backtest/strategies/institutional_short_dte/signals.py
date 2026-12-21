@@ -187,6 +187,118 @@ def compute_multi_anchor_avwaps(
     )
 
 
+def compute_rolling_multi_anchor_avwaps(
+    bars_df: pd.DataFrame,
+    lookback_sessions: int,
+) -> pd.DataFrame:
+    """Compute strictly causal O(N) prefix-sum rolling A/B/C AVWAPs using prior sessions."""
+    if lookback_sessions < 1:
+        raise ValueError(f"lookback_sessions must be >= 1, got {lookback_sessions}")
+    cols = [
+        "avwap_macro_high_A",
+        "avwap_climax_low_B",
+        "avwap_lower_high_C",
+        "climax_low_B_price",
+    ]
+    if bars_df.empty:
+        return pd.DataFrame(columns=cols, index=bars_df.index, dtype=float)
+
+    et_idx = _to_et_index(bars_df)
+    opens = bars_df["open"].to_numpy(dtype=float)
+    highs = bars_df["high"].to_numpy(dtype=float)
+    lows = bars_df["low"].to_numpy(dtype=float)
+    closes = bars_df["close"].to_numpy(dtype=float)
+    n = len(bars_df)
+    vol = (
+        bars_df["volume"].to_numpy(dtype=float)
+        if "volume" in bars_df.columns
+        else np.zeros(n, dtype=float)
+    )
+    tp = (highs + lows + closes) / 3.0
+    clean_vol = np.where(np.isfinite(vol) & (vol > 0.0), vol, 0.0)
+
+    prefix_pv = np.zeros(n + 1, dtype=float)
+    prefix_pv[1:] = np.cumsum(tp * clean_vol)
+    prefix_v = np.zeros(n + 1, dtype=float)
+    prefix_v[1:] = np.cumsum(clean_vol)
+
+    dates = et_idx.date
+    sess_starts: list[int] = []
+    sess_ends: list[int] = []
+    daily_highs: list[float] = []
+    daily_lows: list[float] = []
+
+    run_start = 0
+    for i in range(1, n + 1):
+        if i == n or dates[i] != dates[run_start]:
+            sess_starts.append(run_start)
+            sess_ends.append(i)
+            daily_highs.append(float(np.max(highs[run_start:i])))
+            daily_lows.append(float(np.min(lows[run_start:i])))
+            run_start = i
+
+    avwap_a = np.full(n, np.nan, dtype=float)
+    avwap_b = np.full(n, np.nan, dtype=float)
+    avwap_c = np.full(n, np.nan, dtype=float)
+    climax_b_px = np.full(n, np.nan, dtype=float)
+
+    for k in range(len(sess_starts)):
+        s_k = sess_starts[k]
+        e_k = sess_ends[k]
+        if k == 0:
+            idx_a = 0
+            idx_b = 0
+            idx_c = 0
+            climax_px = float(opens[s_k])
+        else:
+            w_start = max(0, k - lookback_sessions)
+            idx_a = w_start
+            best_high = daily_highs[w_start]
+            for j in range(w_start + 1, k):
+                if daily_highs[j] > best_high:
+                    best_high = daily_highs[j]
+                    idx_a = j
+
+            idx_b = w_start
+            best_low = daily_lows[w_start]
+            for j in range(w_start + 1, k):
+                if daily_lows[j] <= best_low:
+                    best_low = daily_lows[j]
+                    idx_b = j
+            climax_px = daily_lows[idx_b]
+
+            if idx_b + 1 < k:
+                idx_c = idx_b + 1
+                best_c = daily_highs[idx_c]
+                for j in range(idx_b + 2, k):
+                    if daily_highs[j] > best_c:
+                        best_c = daily_highs[j]
+                        idx_c = j
+            else:
+                idx_c = idx_a
+
+        sl = slice(s_k, e_k)
+        for out_arr, anc_s in (
+            (avwap_a, sess_starts[idx_a]),
+            (avwap_b, sess_starts[idx_b]),
+            (avwap_c, sess_starts[idx_c]),
+        ):
+            pv = prefix_pv[s_k + 1 : e_k + 1] - prefix_pv[anc_s]
+            vv = prefix_v[s_k + 1 : e_k + 1] - prefix_v[anc_s]
+            out_arr[sl] = np.where(vv > 0.0, pv / np.where(vv > 0.0, vv, 1.0), tp[sl])
+        climax_b_px[sl] = climax_px
+
+    return pd.DataFrame(
+        {
+            "avwap_macro_high_A": avwap_a,
+            "avwap_climax_low_B": avwap_b,
+            "avwap_lower_high_C": avwap_c,
+            "climax_low_B_price": climax_b_px,
+        },
+        index=bars_df.index,
+    )
+
+
 def compute_intraday_vwap_bands(bars_df: pd.DataFrame) -> pd.DataFrame:
     """Compute daily 09:30 ET-resetting Intraday RTH VWAP and ±1σ / ±2σ bands."""
     cols = [
@@ -636,6 +748,14 @@ class SetupStateMachine:
         self._recent_sweeps = {k: v for k, v in self._recent_sweeps.items() if k[0] != sym}
         self._vwap_pullback_fired_session.pop(sym, None)
 
+    def mark_signal_accepted(self, signal: SetupSignal, session_date: str) -> None:
+        """Commit the per-session VWAP pullback latch once a signal is accepted."""
+        if (
+            signal.setup_type == "CALL_SETUP_B"
+            and signal.reference_level_name == "Intraday_VWAP"
+        ):
+            self._vwap_pullback_fired_session[signal.symbol.upper()] = session_date
+
     def _stop_buffer(self, level_name: str, spot: float) -> float:
         pct_buf = spot * self.config.chart_stop_buffer_pct
         if level_name in {"PDL", "PDH", "climax_low_B", "AVWAP_climax_low_B"}:
@@ -894,7 +1014,7 @@ class SetupStateMachine:
                 and rvol_ok
             )
             if path1_ready or path2_ready:
-                if path1_ready:
+                if path1_ready and not self.config.defer_vwap_pullback_latch_until_accepted:
                     self._vwap_pullback_fired_session[sym] = sess_key
                 stop_candidates = [ctx.intraday_vwap]
                 if ctx.liquidity.or_mid is not None and ctx.liquidity.or_mid < ctx.close_5m:

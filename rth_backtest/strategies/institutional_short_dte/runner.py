@@ -72,6 +72,7 @@ from rth_backtest.strategies.institutional_short_dte.signals import (
     UnfilledGapZone,
     compute_intraday_vwap_bands,
     compute_multi_anchor_avwaps,
+    compute_rolling_multi_anchor_avwaps,
     compute_rvol_5m,
     compute_vix_intraday_vwap,
 )
@@ -425,6 +426,7 @@ class _Symbol5mArrays:
     vp_bar_minutes: int
     vp_dates: list[date]
     vp_bounds: dict[date, tuple[int, int]]
+    climax_low_b_arr: np.ndarray | None = None
 
 
 @dataclass
@@ -760,8 +762,11 @@ class InstitutionalShortDteRunner:
             and intra_dec.layer == "BREAKEVEN_STOP"
             and eff_intra_mark <= hard_limit
         )
+        be_allowed = intra_dec.layer == "BREAKEVEN_STOP" and (
+            self.config.risk.intrabar_breakeven_stop or be_protected_hard
+        )
         if intra_dec.triggered and (
-            intra_dec.layer == "HARD_PREMIUM_STOP" or be_protected_hard
+            intra_dec.layer in ("HARD_PREMIUM_STOP", "PROFIT_RATCHET_STOP") or be_allowed
         ):
             unrealized_pct = (
                 (eff_intra_mark - act.position.entry_fill_price) / act.position.entry_fill_price
@@ -1033,7 +1038,18 @@ class InstitutionalShortDteRunner:
             )
             anc = self.config.anchor_pivots.get(sym) or _default_anchors_for(sym, df5)
             anchors_by_sym[sym] = anc
-            av_df = compute_multi_anchor_avwaps(df5, anc)
+            if self.config.layer2.rolling_anchor_lookback_sessions is not None:
+                av_df = compute_rolling_multi_anchor_avwaps(
+                    df5, self.config.layer2.rolling_anchor_lookback_sessions
+                )
+                climax_low_b_arr: np.ndarray | None = av_df["climax_low_B_price"].to_numpy(
+                    dtype=float
+                )
+                anchor_start_d = pd.DatetimeIndex(df5.index).date[0]
+            else:
+                av_df = compute_multi_anchor_avwaps(df5, anc)
+                climax_low_b_arr = None
+                anchor_start_d = date.fromisoformat(str(anc.macro_high_A.date)[:10])
             hv_by_sym[sym] = compute_causal_daily_hv(df5)
 
             rth_df = cast(
@@ -1083,7 +1099,7 @@ class InstitutionalShortDteRunner:
                 liq_by_date=_preindex_session_liquidity(
                     df5, gap_min_pct=self.config.layer2.gap_min_pct
                 ),
-                anchor_start_date=date.fromisoformat(str(anc.macro_high_A.date)[:10]),
+                anchor_start_date=anchor_start_d,
                 comp_vp=IncrementalVolumeProfile(
                     bucket_size=self.config.layer3.vp_bucket_size,
                     value_area_pct=self.config.layer3.vp_value_area_pct,
@@ -1096,6 +1112,7 @@ class InstitutionalShortDteRunner:
                 vp_bar_minutes=src_bm,
                 vp_dates=vp_dates,
                 vp_bounds=vp_bounds,
+                climax_low_b_arr=climax_low_b_arr,
             )
 
         sym_1m_arrays: dict[str, _Symbol1mArrays] = {}
@@ -1153,6 +1170,34 @@ class InstitutionalShortDteRunner:
 
         events.sort(key=lambda item: (item[0], item[6]))
         total_sessions = len(session_dates_set)
+        sym_sess_last_row: dict[tuple[str, str], int] = {}
+        for _e_ts, _e_close, _e_ns, _e_cns, _e_d, e_sess, e_sym, e_row in events:
+            sym_sess_last_row[(e_sym, e_sess)] = e_row
+
+        prior_session_atm_ivs: dict[str, list[float]] = {}
+        session_last_atm_iv: dict[str, float] = {}
+
+        def _record_session_close_iv(
+            s_name: str,
+            ts_et: pd.Timestamp,
+            spot_px: float,
+            c_iv: float,
+            existing_chain: OptionChainSnapshot | None = None,
+        ) -> None:
+            c_snap = (
+                existing_chain
+                if existing_chain is not None
+                else self.chain_port.get_chain(
+                    s_name, ts_et, spot_px, causal_iv=c_iv, min_dte=0, max_dte=14
+                )
+            )
+            iv_val, _ = _extract_chain_em_inputs(c_snap, spot_px, c_iv)
+            if (
+                math.isfinite(iv_val)
+                and iv_val > 0.0
+                and (c_snap.contracts or s_name not in session_last_atm_iv)
+            ):
+                session_last_atm_iv[s_name] = iv_val
 
         setup_sm = SetupStateMachine(config=self.config.layer2)
         risk_tracker = SessionRiskTracker(
@@ -1189,6 +1234,15 @@ class InstitutionalShortDteRunner:
             row_idx,
         ) in events:
             if sess_str != current_session_date:
+                if current_session_date is not None:
+                    for s_iv, iv_val in session_last_atm_iv.items():
+                        if math.isfinite(iv_val) and iv_val > 0.0:
+                            hist = prior_session_atm_ivs.setdefault(s_iv, [])
+                            hist.append(iv_val)
+                            max_lb = self.config.layer3.iv_rank_lookback_sessions
+                            if len(hist) > max_lb:
+                                del hist[:-max_lb]
+                    session_last_atm_iv.clear()
                 if show_progress and current_session_date is not None and session_counter % 25 == 0:
                     print(
                         f"[short-dte] progress: {session_counter}/{total_sessions} sessions "
@@ -1265,6 +1319,8 @@ class InstitutionalShortDteRunner:
             if not math.isfinite(causal_iv) or causal_iv <= 0.0:
                 causal_iv = 0.25
 
+            is_last_bar_of_session = row_idx == sym_sess_last_row.get((sym, sess_str))
+
             # 1. Manage open position on this symbol first.
             if sym in active_positions:
                 act = active_positions[sym]
@@ -1292,14 +1348,23 @@ class InstitutionalShortDteRunner:
                     telemetry_records.append(tel_rec)
                     current_equity += t_rec.net_pnl
                     del active_positions[sym]
+                    if is_last_bar_of_session:
+                        _record_session_close_iv(sym, bar_close_et, spot, causal_iv)
                     continue
 
-                # Intrabar HARD_PREMIUM_STOP check on 1m bars or adverse 5m wick before bar close.
-                hard_pct = (
-                    self.config.risk.put_hard_premium_stop_pct
-                    if act.position.direction == "PUT"
-                    else self.config.risk.call_hard_premium_stop_pct
-                )
+                # Intrabar HARD_PREMIUM_STOP / ratchet / BE check on 1m bars or adverse 5m wick.
+                if (
+                    act.position.short_strike is not None
+                    and not act.position.runner_lock_active
+                    and self.config.risk.debit_spread_hard_stop_pct is not None
+                ):
+                    hard_pct = self.config.risk.debit_spread_hard_stop_pct
+                else:
+                    hard_pct = (
+                        self.config.risk.put_hard_premium_stop_pct
+                        if act.position.direction == "PUT"
+                        else self.config.risk.call_hard_premium_stop_pct
+                    )
                 closed_intrabar = False
 
                 if isinstance(self.chain_port, CausalSyntheticChainAdapter):
@@ -1510,6 +1575,8 @@ class InstitutionalShortDteRunner:
                         del active_positions[sym]
                         closed_intrabar = True
                 if closed_intrabar:
+                    if is_last_bar_of_session:
+                        _record_session_close_iv(sym, bar_close_et, spot, causal_iv)
                     continue
 
                 chain = self.chain_port.get_chain(
@@ -1520,6 +1587,10 @@ class InstitutionalShortDteRunner:
                     min_dte=0,
                     max_dte=14,
                 )
+                if is_last_bar_of_session:
+                    _record_session_close_iv(
+                        sym, bar_close_et, spot, causal_iv, existing_chain=chain
+                    )
                 mark_mid, mark_bid, mark_iv = self._mark_position_at(
                     act, sym, bar_close_et, spot, causal_iv, chain=chain
                 )
@@ -1619,6 +1690,15 @@ class InstitutionalShortDteRunner:
                             del active_positions[sym]
                             continue
 
+                    arm_pct = self.config.risk.single_contract_ratchet_arm_pct
+                    if (
+                        arm_pct is not None
+                        and act.position.initial_contracts == 1
+                        and not act.position.profit_ratchet_active
+                        and act.position.mfe_pct >= arm_pct
+                    ):
+                        act.position.profit_ratchet_active = True
+
                     # Optional Free-Spread Runner Lock on remaining runner.
                     lock_order = evaluate_free_spread_runner_lock(
                         act.position,
@@ -1657,6 +1737,7 @@ class InstitutionalShortDteRunner:
             paired_sym = "QQQ" if sym == "SPY" else "SPY"
             paired_spot: float | None = None
             paired_vwap: float | None = None
+            paired_pdl: float | None = None
             if paired_sym in sym_5m_arrays:
                 p_arr = sym_5m_arrays[paired_sym]
                 p_idx = int(np.searchsorted(p_arr.ts_ns, bar_close_ns, side="left")) - 1
@@ -1665,6 +1746,8 @@ class InstitutionalShortDteRunner:
                     p_vw = float(p_arr.intraday_vwap[p_idx])
                     if not math.isnan(p_vw):
                         paired_vwap = p_vw
+                p_inv = p_arr.liq_by_date.get(bar_date)
+                paired_pdl = p_inv.pdl if p_inv is not None else None
 
             liq = _build_causal_liquidity(
                 arr.liq_by_date[bar_date],
@@ -1672,12 +1755,52 @@ class InstitutionalShortDteRunner:
                 today_min_low=sym_today_min_low[sym],
                 today_max_high=sym_today_max_high[sym],
             )
+            # Hoist once-per-day prior-session Volume Profile lookup for optional context wiring.
+            if (sym, sess_str) not in prior_vp_cache:
+                prior_pos = bisect.bisect_left(arr.vp_dates, bar_date)
+                if prior_pos > 0:
+                    p_d = arr.vp_dates[prior_pos - 1]
+                    s_lo, s_hi = arr.vp_bounds[p_d]
+                    p_sub = arr.vp_source_df.iloc[s_lo:s_hi]
+                    prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
+                        p_sub,
+                        bucket_size=self.config.layer3.vp_bucket_size,
+                        value_area_pct=self.config.layer3.vp_value_area_pct,
+                        hvn_std_mult=self.config.layer3.vp_hvn_std_mult,
+                        lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
+                        lvn_percentile=self.config.layer3.vp_lvn_percentile,
+                        proportional=self.config.layer3.vp_use_proportional_distribution,
+                        bar_minutes=arr.vp_bar_minutes,
+                    )
+                else:
+                    prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
+                        arr.vp_source_df.iloc[0:0],
+                        bucket_size=self.config.layer3.vp_bucket_size,
+                    )
+            prior_vp = prior_vp_cache[(sym, sess_str)]
+
             prev_idx = row_idx - 1 if row_idx > 0 else row_idx
             raw_rvol = float(arr.rvol[row_idx])
             rvol_val = raw_rvol if not math.isnan(raw_rvol) else 1.0
             av_a = float(arr.avwap_a[row_idx])
             av_b = float(arr.avwap_b[row_idx])
             av_c = float(arr.avwap_c[row_idx])
+            if arr.climax_low_b_arr is not None:
+                raw_cb = float(arr.climax_low_b_arr[row_idx])
+                climax_low_b_px: float | None = raw_cb if math.isfinite(raw_cb) else None
+            else:
+                climax_low_b_px = anchors_by_sym[sym].climax_low_B.price
+
+            if self.config.layer2.wire_profile_and_reclaim_context:
+                upper_hvn_edge: float | None = min(
+                    (h for h in prior_vp.hvns if h > spot), default=None
+                )
+                primary_reclaim_pivot: float | None = liq.pdl
+                paired_reclaim_pivot: float | None = paired_pdl
+            else:
+                upper_hvn_edge = None
+                primary_reclaim_pivot = None
+                paired_reclaim_pivot = None
 
             ctx = ClosedBarContext(
                 symbol=sym,
@@ -1702,9 +1825,12 @@ class InstitutionalShortDteRunner:
                 avwap_macro_high_A=av_a if not math.isnan(av_a) else None,
                 avwap_climax_low_B=av_b if not math.isnan(av_b) else None,
                 avwap_lower_high_C=av_c if not math.isnan(av_c) else None,
-                climax_low_B_price=anchors_by_sym[sym].climax_low_B.price,
+                climax_low_B_price=climax_low_b_px,
+                upper_hvn_edge=upper_hvn_edge,
                 paired_spot=paired_spot,
                 paired_vwap=paired_vwap,
+                paired_reclaim_pivot=paired_reclaim_pivot,
+                primary_reclaim_pivot=primary_reclaim_pivot,
                 vix_close=vix_close,
                 vix_vwap=vix_vwap,
                 vix_rising_2bars=vix_rising,
@@ -1714,6 +1840,8 @@ class InstitutionalShortDteRunner:
 
             signals = setup_sm.evaluate_bar(ctx)
             if not signals:
+                if is_last_bar_of_session:
+                    _record_session_close_iv(sym, bar_close_et, spot, causal_iv)
                 continue
 
             # Layer 1 GEX & Expected Move.
@@ -1730,6 +1858,31 @@ class InstitutionalShortDteRunner:
             )
             prior_close = prior_close_by_sym_date.get((sym, sess_str), spot)
             em_iv, em_straddle_map = _extract_chain_em_inputs(chain, spot, causal_iv)
+            if (
+                math.isfinite(em_iv)
+                and em_iv > 0.0
+                and (chain.contracts or sym not in session_last_atm_iv)
+            ):
+                session_last_atm_iv[sym] = em_iv
+            entry_iv_rank: float | None = None
+            iv_hist = prior_session_atm_ivs.get(sym)
+            if (
+                iv_hist is not None
+                and len(iv_hist) >= self.config.layer3.iv_rank_min_periods
+                and math.isfinite(em_iv)
+                and em_iv > 0.0
+            ):
+                iv_win = iv_hist[-self.config.layer3.iv_rank_lookback_sessions :]
+                iv_lo = min(iv_win)
+                iv_hi = max(iv_win)
+                if iv_hi > iv_lo + 1e-12:
+                    entry_iv_rank = max(0.0, min(100.0, 100.0 * (em_iv - iv_lo) / (iv_hi - iv_lo)))
+                elif em_iv > iv_hi + 1e-12:
+                    entry_iv_rank = 100.0
+                elif em_iv < iv_lo - 1e-12:
+                    entry_iv_rank = 0.0
+                else:
+                    entry_iv_rank = 50.0
             em_envs = compute_expected_move_envelopes(
                 prior_close,
                 em_iv,
@@ -1739,30 +1892,7 @@ class InstitutionalShortDteRunner:
             )
             em_1d = em_envs[1.0].em_1sigma
 
-            # Layer 3 Volume Profile (Prior-Session cached per day + incremental causal Composite).
-            if (sym, sess_str) not in prior_vp_cache:
-                prior_pos = bisect.bisect_left(arr.vp_dates, bar_date)
-                if prior_pos > 0:
-                    p_d = arr.vp_dates[prior_pos - 1]
-                    s_lo, s_hi = arr.vp_bounds[p_d]
-                    p_sub = arr.vp_source_df.iloc[s_lo:s_hi]
-                    prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
-                        p_sub,
-                        bucket_size=self.config.layer3.vp_bucket_size,
-                        value_area_pct=self.config.layer3.vp_value_area_pct,
-                        hvn_std_mult=self.config.layer3.vp_hvn_std_mult,
-                        lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
-                        lvn_percentile=self.config.layer3.vp_lvn_percentile,
-                        proportional=self.config.layer3.vp_use_proportional_distribution,
-                        bar_minutes=arr.vp_bar_minutes,
-                    )
-                else:
-                    prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
-                        arr.vp_source_df.iloc[0:0],
-                        bucket_size=self.config.layer3.vp_bucket_size,
-                    )
-
-            prior_vp = prior_vp_cache[(sym, sess_str)]
+            # Incremental causal Composite Volume Profile (only when a signal fired).
             comp_vp = arr.comp_vp.snapshot()
 
             # 80% Rule check on closed 30m bars today.
@@ -1776,16 +1906,22 @@ class InstitutionalShortDteRunner:
                 )
 
             for sig in signals:
+                eff_min_vix = (
+                    self.config.layer1.min_vix_entry_call
+                    if (
+                        sig.direction == "CALL"
+                        and self.config.layer1.min_vix_entry_call is not None
+                    )
+                    else self.config.layer1.min_vix_entry
+                )
                 l1_reject_reason: str | None = None
                 if (
                     self.config.layer1.block_positive_gex_entries
                     and gex_state.regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
                 ):
                     l1_reject_reason = "POSITIVE_GEX_BLOCKED"
-                elif self.config.layer1.min_vix_entry is not None and (
-                    vix_close is None
-                    or not math.isfinite(vix_close)
-                    or vix_close < self.config.layer1.min_vix_entry
+                elif eff_min_vix is not None and (
+                    vix_close is None or not math.isfinite(vix_close) or vix_close < eff_min_vix
                 ):
                     l1_reject_reason = "VIX_BELOW_MIN"
                 elif self.config.layer1.max_vix_entry is not None and (
@@ -1829,7 +1965,9 @@ class InstitutionalShortDteRunner:
                     )
                     continue
 
-                macro_lvls: list[float] = [anchors_by_sym[sym].climax_low_B.price]
+                macro_lvls: list[float] = (
+                    [climax_low_b_px] if climax_low_b_px is not None else []
+                )
                 if liq.pdl is not None:
                     macro_lvls.append(liq.pdl)
                 if liq.pdh is not None:
@@ -1897,6 +2035,8 @@ class InstitutionalShortDteRunner:
                     config=self.config,
                     calendar_gate=cal_gate,
                     vix_value=vix_close,
+                    entry_iv_rank=entry_iv_rank,
+                    atm_iv=em_iv,
                     target_t2=ladder.t2,
                 )
                 if plan is None:
@@ -1917,6 +2057,39 @@ class InstitutionalShortDteRunner:
                     )
                     continue
 
+                max_cs_pct = self.config.layer3.max_implied_chart_stop_pct
+                if (
+                    max_cs_pct is not None
+                    and not plan.is_spread_substitution
+                    and plan.entry_limit_price > 0.0
+                    and math.isfinite(plan.position_spec.entry_delta)
+                ):
+                    chart_dist = (
+                        max(0.0, sig.chart_invalidation_level - spot)
+                        if sig.direction == "PUT"
+                        else max(0.0, spot - sig.chart_invalidation_level)
+                    )
+                    implied_cs_pct = (
+                        chart_dist * abs(plan.position_spec.entry_delta)
+                    ) / plan.entry_limit_price
+                    if implied_cs_pct > max_cs_pct:
+                        rejected_trades.append(
+                            RejectedTradeRecord(
+                                symbol=sym,
+                                direction="long" if sig.direction == "CALL" else "short",
+                                session_date=sess_str,
+                                entry_time=bar_close_et,
+                                exit_time=bar_close_et,
+                                session_rvol=sig.rvol_5m,
+                                vwap_dist_atr=0.0,
+                                hypothetical_r=0.0,
+                                hypothetical_net_pnl=0.0,
+                                entry_notional=0.0,
+                                reject_reason="CHART_STOP_GEOMETRY_TOO_WIDE",
+                            )
+                        )
+                        continue
+
                 t_gate = evaluate_time_gate(
                     bar_close_et,
                     dte_calendar=plan.dte_calendar,
@@ -1926,6 +2099,7 @@ class InstitutionalShortDteRunner:
                         ladder.driver_tag in ("AVWAP_LIQ_LVN", "AVWAP_LIQ_LVN_WALL_MAGNET")
                         and ladder.traverses_lvn
                     ),
+                    has_gex_wall_magnet=ladder.has_gex_wall_magnet,
                     calendar_gate=cal_gate,
                     config=self.config.risk,
                 )
@@ -2108,6 +2282,7 @@ class InstitutionalShortDteRunner:
                     last_valid_half_spread=init_half_spread,
                 )
                 peak_concurrent = max(peak_concurrent, len(active_positions))
+                setup_sm.mark_signal_accepted(sig, sess_str)
                 break
 
         # Flatten any open position remaining at the end of replay.
