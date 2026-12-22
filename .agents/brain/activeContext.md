@@ -2,24 +2,19 @@
 
 ## Repo & Git State
 - **Branch:** `main` (tracking `origin/main`)
-- **Latest Milestone:** Wave 1 Multi-Year Validation Infra (`download_thetadata_ohlcv.py` Schwab-priority merge / `<=28d` chunking / `--probe-tick` / dual-secret redaction; `chain_store.py` low-RAM Parquet CSR cold-build + streamed `option_symbol` scan + `np.memmap` rebind; `backtest_short_dte_options.py` `splice_tick_bars()` + `1m` coverage warning; `runner.py` same-session `$TICK` staleness guard). Prior shared-session fix, `M-1..L-7`, CSR `mmap` v2, `365d` BS, Tier 1–3 & OI/GEX walls intact.
+- **Latest Milestone:** Wave 3 Stages 3.1–3.3 Blind OOT & 390d Benchmark **DONE** (0 `.py`/`pyproject.toml`/`data/*`/`config*_multiyear.json` edits; 0 retuning). Prior Wave 1/2/3.0 intact (`VXX_5m.csv`, `C_BLEND_50_50` repaired `$VIX_5m.csv`, `$VIX_VXX_VOL_5m.csv`, 390-sess CSR `mmap` v2).
 
 ## Active Modules & Data
-- `rth_backtest/bar_store.py` — `RthBarStore` (`1m`–`1d`), `SIGNED_INTERNAL_SYMBOLS`, causal resampling.
-- `rth_backtest/schwab_sync.py` — `OhlcvSync` + `PriceHistoryPort`, `100 req/min` throttle.
-- `rth_backtest/options/` (`pricing`, `chain_store`, `execution`) — BS (`252d`/`365d`), `trading_session_dte()`, CSR `mmap` v2.
-- `rth_backtest/{analytics,engine,validation,visualize}.py` — KPIs, disjoint WFA, tearsheets.
-- `rth_backtest/strategies/institutional_short_dte/` — 3-Layer Engine, Tier 1–3, 34-col telemetry.
-- Root CLIs (`download_schwab_5m`, `download_thetadata_chains`, `download_thetadata_ohlcv`, `backtest_rth_reversal`, `walk_forward_sweep`, `visualize_backtest`, `backtest_short_dte_options`).py + `.env.example` + `tests/`.
+- `rth_backtest/bar_store.py` (`RthBarStore`), `schwab_sync.py` (`OhlcvSync`, `100 req/min`), `options/{pricing,chain_store,execution}.py` (BS `252d`/`365d`, CSR `mmap` v2), `{analytics,engine,validation,visualize}.py`, `strategies/institutional_short_dte/` (3-Layer Engine, Tier 1–3, 34-col telemetry).
+- Root CLIs (`download_schwab_5m`, `download_thetadata_chains`, `download_thetadata_ohlcv`, `backtest_rth_reversal`, `walk_forward_sweep`, `visualize_backtest`, `backtest_short_dte_options`).py + `tests/`.
 
-## Verification & Open Backlog
-- **Gate A Stamp (Python 3.14.9, `.venv`):** `ruff check --no-cache .` **0 errors**, `basedpyright` **0/0/0**, `0` suppressions across `34` `.py` files, `pytest -v` **93/93 PASS** (3 upstream deprecation warnings); `GATE_A_HASH=3EF9569D25D9F03F49F097D834415CABB49E3DB6AC78426C958478DE5060392B`.
-- **Gate B Stamp (`Mode A: Full Quant & Mutation Audit`):** **`PASS`** (`0 CRITICAL`, `0 HIGH`, `0 Blocking MEDIUM`, `3 LOW` non-blocking `LOW-W1-1..3`; **8/8** surgical in-memory mutations killed).
-- **Disjoint IS (75d: `2026-06-15..09-30`) / OOS (55d: `2026-10-01..12-16`) / Full (130d) ThetaData Ablation (`$VIX`, untracked `outputs/config6..8*.json`):**
-  - Cutoff locked strictly on IS Sortino/PF: **`config8b` (`10:20:00`)** (`Sortino 6.14`, `PF 2.27`) > `config8a` (`10:15:00`) (`Sortino 5.67`, `PF 2.17`).
-  - `config5_walls` (Full 130d): `69` trades (`519` rej), `39.1%` WR, `PF 1.64`, `Sharpe 1.44`, `Sortino 4.28`, `DD -4.89%`, `Net +$3,261.12` (QQQ `-$457.81` / `PF 0.82`; 1-lot BE `10 / -$777.50`).
-  - `config6_tier1` (Full 130d): `58` trades (`567` rej), `48.3%` WR, `PF 2.07`, `Sharpe 1.80`, `Sortino 6.14`, `DD -2.67%`, `Net +$3,930.08` (IS `+$2,084.55 / PF 2.01 / Sortino 5.18`, OOS `+$1,738.05 / PF 2.05 / Sortino 6.84`, QQQ `+$769.06 / PF 1.50`, 1-lot BE `4 / -$113.47`, Ratchet `2 / +$126.31`, 1-lot EOD_UNL `2 / +$272.40`).
-  - `config7_tier12` (Full 130d): `62` trades (`560` rej), `51.6%` WR, `PF 1.78`, `Sharpe 1.47`, `Sortino 4.09`, `DD -3.38%`, `Net +$3,180.80` (QQQ `+$269.45 / PF 1.15`, `21` spreads — Tier 2 IV threshold `0.24` dragged IS QQQ).
-  - `config8_tier123` (Full 130d, `8b 10:20`): `59` trades (`658` rej), `54.2%` WR, `PF 1.99`, `Sharpe 1.60`, `Sortino 4.87`, `DD -2.32%`, `Net +$3,298.80` (SPY `PF 2.98`, QQQ `+$298.69 / PF 1.16`, `24` spreads; all EOD_UNL `4 / +$570.20`).
-  - **`config9_tier13` (Full 130d — NEW WINNER, `10:20`, no Tier 2 IV `0.24`):** `53` trades (`664` rej), `56.6%` WR, `PF 3.40`, `Sharpe 2.62`, `Sortino 13.37`, `DD -1.23%`, `Net +$5,559.33` (`+$1,629.25` vs `config6_tier1`; IS `+$3,550.74 / PF 4.25 / Sortino 16.34`, OOS `+$1,981.82 / PF 3.05 / Sortino 11.03`, SPY `+$3,496.65 / PF 3.63`, QQQ `+$2,062.68 / PF 3.09 / 13 spreads`, 1-lot BE `4 / -$113.47`, Ratchet `2 / +$126.31`, EOD_UNL `4 / +$570.20`).
-- **Open Backlog:** Awaiting explicit `"yes"` commit for Wave 1; then Wave 2 `2025-04-15..2026-12-17` OHLCV backfill & `--strike-range 60` chains + cold CSR cache; verify `config9_tier13` (`LOW-W1-1..3` deferred).
+## Verification & Wave 3 Results
+- **Gate A Stamp (Py 3.14.9, `.venv`):** `ruff` 0 err, `basedpyright` 0/0/0, 0 suppressions (34 `.py`), `pytest` **93/93 PASS**; `GATE_A_HASH=3EF9569D25D9F03F49F097D834415CABB49E3DB6AC78426C958478DE5060392B` (`git diff --stat` empty for code/data/configs).
+- **Gate B Stamp:** **`PASS`** (0 CRIT/HIGH/Block-MED, 3 LOW `LOW-W1-1..3` deferred; 8/8 mutations killed).
+- **Prior 130d Ablation (`2026-06-15..12-16`, `$VIX`):** `config5_walls` `69`t `PF 1.64` `+$3,261.12`; `config6_tier1` `58`t `PF 2.07` `+$3,930.08`; `config7_tier12` `62`t `PF 1.78` `+$3,180.80`; `config8_tier123` (`10:20`) `59`t `PF 1.99` `+$3,298.80`; `config9_tier13` (`10:20`) `53`t `PF 3.40` `+$5,559.33`.
+- **Wave 3 Blind OOT (`2025-06-02..2026-06-12`, 260d) & Full (`..2026-12-16`, 390d) — `outputs/wave3_multiyear_validation_report.md`:**
+  - `W3A-1` (130d multiyear): `58`t, `50.0%` WR, `PF 2.92`, `DD -1.63%`, `+$6,108.94` (`1-lot +$3,224.09/PF 3.04`). `W3A-2` (130d pure-SIP `2026-06-01+`): `45`t, `53.3%` WR, `PF 2.31`, `+$3,409.63` (`41` shared, `17` only A-1, `4` only A-2).
+  - `W3B-1` (260d OOT, `tier13`, `$VIX`): `125`t, `31.2%` WR, `PF 0.57`, `DD -9.28%`, `-$3,883.02` (`1-lot -$1,765.38/PF 0.61`; `debit_spread` `+$46.72/1-lot +$655.85/PF 1.44` vs `long_option` `-$3,929.74/PF 0.25`).
+  - `W3B-1b` (250d IEX): `116`t `PF 0.53` `-$3,950.71`. `W3B-2` (`5m`): `129`t `PF 0.51` `-$4,819.60`. `W3B-3` (`tier1`): `159`t `PF 0.71` `-$3,195.81`. `W3B-4` (`walls`): `188`t `PF 0.50` `-$7,682.32`. `W3B-5` (`VXX VWAP`): `120`t `PF 0.47` `-$5,043.61`.
+  - `W3C-1` (390d, `tier13`, `$VIX`): `180`t, `36.7%` WR, `PF 1.16`, `DD -9.28%`, `+$1,871.42` (`1-lot +$1,642.21/PF 1.27`; `debit_spread` `84`t `+$6,177.71/PF 2.21` vs `long_option` `96`t `-$4,306.29/PF 0.37`). `W3C-2` (`tier1`): `218`t `PF 1.14` `+$2,085.97`. `W3C-3` (`walls`): `261`t `PF 0.80` `-$3,955.89`. `W3C-4` (`VXX VWAP`): `175`t `PF 1.03` `+$317.22`.
+  - **4-Gate Verdict: `NOT PROMOTED (0/4 PASS)`** — G1 `FAIL` (`0.57<1.60`, `1.16<1.75`), G2 `FAIL` (`-9.28%<-6.0%`), G3 `FAIL` (`SPY -$2,022.35/PF 0.59`, `QQQ -$1,860.67/PF 0.53`), G4 `FAIL` (`1/4` OOT qtrs positive: `Q3_OOT` only). Tearsheets + SQLite in `outputs/w3c_full_390d_tier13/`.
