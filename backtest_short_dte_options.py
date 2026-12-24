@@ -137,6 +137,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--vix-symbol", type=str, default="$VIX.X")
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
+    parser.add_argument("--breadth-symbol", type=str, default=None)
     parser.add_argument("--start-date", type=str, default=None)
     parser.add_argument("--end-date", type=str, default=None)
     parser.add_argument("--sqlite-path", type=Path, default=None)
@@ -218,6 +219,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "(checked 1m and 5m stores); CALL TICK gate will reject entries."
                 )
 
+    breadth_5m: pd.DataFrame | None = None
+    if args.breadth_symbol:
+        loaded_breadth = store_5m.load_symbol(args.breadth_symbol)
+        if loaded_breadth.empty:
+            print(
+                f"WARNING: Breadth bars missing for --breadth-symbol '{args.breadth_symbol}' "
+                f"in {args.data_dir}; BREADTH_ETF_VWAP gate will reject CALL entries."
+            )
+        else:
+            breadth_5m = loaded_breadth
+
     chain_port = (
         HistoricalChainFileAdapter(
             args.chain_dir,
@@ -232,6 +244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bars_1m_by_symbol=bars_1m,
         vix_5m=vix_5m if not vix_5m.empty else None,
         tick_1m=tick_1m if tick_1m is not None and not tick_1m.empty else None,
+        breadth_5m=breadth_5m,
         start_date=args.start_date,
         end_date=args.end_date,
         show_progress=True,

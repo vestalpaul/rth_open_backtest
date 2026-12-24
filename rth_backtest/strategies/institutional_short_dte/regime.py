@@ -7,11 +7,12 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pandas as pd
 
+from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.chain_store import OptionChainSnapshot, OptionContract
 from rth_backtest.options.pricing import (
     TRADING_DAYS_PER_YEAR,
@@ -20,6 +21,7 @@ from rth_backtest.options.pricing import (
     trading_session_dte,
 )
 from rth_backtest.strategies.institutional_short_dte.config import (
+    DailyTrendBias,
     InstitutionalOptionsConfig,
     Layer1Config,
 )
@@ -597,3 +599,70 @@ def evaluate_calendar_gates(
         min_allowed_expiration=min_allowed_exp,
         active_reasons=tuple(reasons),
     )
+
+
+def compute_causal_daily_trend_regime(
+    bars_5m: pd.DataFrame,
+    *,
+    fast_sessions: int = 20,
+    slow_sessions: int = 50,
+    fallback_bias: DailyTrendBias = "BEARISH",
+) -> dict[str, DailyTrendBias]:
+    """Compute strictly causal ``shift(1)`` daily SMA trend regime per ET session date."""
+    if isinstance(fast_sessions, bool) or fast_sessions < 5:
+        raise ValueError(f"fast_sessions must be int >= 5, got {fast_sessions}")
+    if isinstance(slow_sessions, bool) or slow_sessions < fast_sessions:
+        raise ValueError(
+            f"slow_sessions ({slow_sessions}) must be int >= fast_sessions ({fast_sessions})"
+        )
+    if bars_5m.empty:
+        return {}
+
+    if isinstance(bars_5m.index, pd.DatetimeIndex):
+        idx = bars_5m.index
+    elif "timestamp" in bars_5m.columns:
+        idx = pd.DatetimeIndex(pd.to_datetime(bars_5m["timestamp"], utc=True, errors="coerce"))
+    else:
+        raise ValueError("bars_5m must have a DatetimeIndex or 'timestamp' column")
+
+    et_idx = idx.tz_localize(ET_TZ) if idx.tz is None else idx.tz_convert(ET_TZ)
+    work = bars_5m.copy()
+    work.index = et_idx
+    if not et_idx.is_monotonic_increasing:
+        work = work.sort_index()
+        et_idx = pd.DatetimeIndex(work.index)
+
+    et_times = et_idx.time
+    rth_mask = (et_times >= time(9, 30, 0)) & (et_times < time(16, 0, 0))
+    rth_df = cast(pd.DataFrame, work.loc[rth_mask])
+    if rth_df.empty:
+        return {}
+
+    rth_dates = pd.DatetimeIndex(rth_df.index).strftime("%Y-%m-%d")
+    daily_closes = cast(
+        pd.Series,
+        rth_df["close"].astype(float).groupby(rth_dates, sort=True).last(),
+    )
+    pdc = cast(pd.Series, daily_closes.shift(1))
+    sma_fast = cast(
+        pd.Series, pdc.rolling(fast_sessions, min_periods=min(fast_sessions, 10)).mean()
+    )
+    sma_slow = cast(
+        pd.Series, pdc.rolling(slow_sessions, min_periods=min(slow_sessions, 20)).mean()
+    )
+
+    out: dict[str, DailyTrendBias] = {}
+    for d_key in daily_closes.index:
+        d_str = str(d_key)
+        p_val = float(pdc.loc[d_key])
+        f_val = float(sma_fast.loc[d_key])
+        s_val = float(sma_slow.loc[d_key])
+        if not (math.isfinite(p_val) and math.isfinite(f_val) and math.isfinite(s_val)):
+            out[d_str] = fallback_bias
+        elif p_val > f_val and f_val >= s_val:
+            out[d_str] = "BULLISH"
+        elif p_val < f_val and (f_val <= s_val or p_val < s_val):
+            out[d_str] = "BEARISH"
+        else:
+            out[d_str] = "NEUTRAL"
+    return out

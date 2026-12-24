@@ -29,8 +29,10 @@ py-modules = [
     "walk_forward_sweep",
     "visualize_backtest",
     "backtest_short_dte_options",
+    "walk_forward_short_dte",
     "download_thetadata_chains",
     "download_thetadata_ohlcv",
+    "thetadata_cli",
 ]
 
 [tool.setuptools.packages.find]
@@ -56,8 +58,10 @@ include = [
     "walk_forward_sweep.py",
     "visualize_backtest.py",
     "backtest_short_dte_options.py",
+    "walk_forward_short_dte.py",
     "download_thetadata_chains.py",
     "download_thetadata_ohlcv.py",
+    "thetadata_cli.py",
     "tests",
 ]
 exclude = [".venv", "**/__pycache__"]

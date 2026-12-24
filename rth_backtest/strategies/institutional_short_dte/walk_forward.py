@@ -1,0 +1,676 @@
+"""Disjoint quarterly walk-forward validation for the Institutional Short-DTE Engine."""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import date
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from rth_backtest.analytics import (
+    PortfolioConfig,
+    PortfolioResult,
+    RejectedTradeRecord,
+    TradeRecord,
+    compute_portfolio_analytics,
+)
+from rth_backtest.options.chain_store import OptionChainPort
+from rth_backtest.strategies.institutional_short_dte.config import InstitutionalOptionsConfig
+from rth_backtest.strategies.institutional_short_dte.runner import (
+    InstitutionalBacktestResult,
+    InstitutionalShortDteRunner,
+)
+from rth_backtest.strategies.institutional_short_dte.telemetry import TradeTelemetryRecord
+
+
+@dataclass(frozen=True)
+class QuarterSlice:
+    """Chronological closed ET date interval representing one WFA quarter."""
+
+    name: str
+    start_date: str
+    end_date: str
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("QuarterSlice.name must be non-empty")
+        start_d = date.fromisoformat(self.start_date.strip())
+        end_d = date.fromisoformat(self.end_date.strip())
+        if start_d > end_d:
+            raise ValueError(
+                f"QuarterSlice '{self.name}' start_date ({self.start_date}) "
+                f"must be <= end_date ({self.end_date})"
+            )
+        object.__setattr__(self, "start_date", start_d.isoformat())
+        object.__setattr__(self, "end_date", end_d.isoformat())
+
+
+DEFAULT_WAVE4_QUARTERS: tuple[QuarterSlice, ...] = (
+    QuarterSlice(name="Q1", start_date="2025-06-02", end_date="2025-09-30"),
+    QuarterSlice(name="Q2", start_date="2025-10-01", end_date="2025-12-31"),
+    QuarterSlice(name="Q3", start_date="2026-01-02", end_date="2026-03-31"),
+    QuarterSlice(name="Q4", start_date="2026-04-01", end_date="2026-06-12"),
+    QuarterSlice(name="Q5", start_date="2026-06-15", end_date="2026-09-30"),
+    QuarterSlice(name="Q6", start_date="2026-10-01", end_date="2026-12-16"),
+)
+
+
+def validate_disjoint_quarters(quarters: Sequence[QuarterSlice]) -> tuple[QuarterSlice, ...]:
+    """Assert quarters are non-empty, strictly ordered, and non-overlapping."""
+    if not quarters:
+        raise ValueError("quarters must be non-empty")
+    q_tuple = tuple(quarters)
+    seen_names: set[str] = set()
+    for i, cur in enumerate(q_tuple):
+        if cur.name in seen_names:
+            raise ValueError(f"Duplicate quarter name: '{cur.name}'")
+        seen_names.add(cur.name)
+        if i > 0:
+            prev = q_tuple[i - 1]
+            if date.fromisoformat(prev.end_date) >= date.fromisoformat(cur.start_date):
+                raise ValueError(
+                    f"Quarters must be strictly disjoint and chronological: "
+                    f"'{prev.name}' ends {prev.end_date} >= '{cur.name}' starts {cur.start_date}"
+                )
+    return q_tuple
+
+
+@dataclass(frozen=True)
+class ShortDteCandidateSpec:
+    """Pre-registered hypothesis candidate evaluated inside quarterly WFA."""
+
+    candidate_id: str
+    complexity_rank: int
+    description: str
+    config: InstitutionalOptionsConfig
+
+
+def validate_unique_candidates(
+    candidates: Sequence[ShortDteCandidateSpec],
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Assert candidates are non-empty with non-blank, unique ``candidate_id`` values."""
+    if not candidates:
+        raise ValueError("candidates must be non-empty")
+    cand_tuple = tuple(candidates)
+    seen_ids: set[str] = set()
+    for cand in cand_tuple:
+        cid = cand.candidate_id.strip()
+        if not cid:
+            raise ValueError("candidate_id must be non-empty")
+        if cid in seen_ids:
+            raise ValueError(f"Duplicate candidate_id: '{cand.candidate_id}'")
+        seen_ids.add(cid)
+    return cand_tuple
+
+
+def build_wave4_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12 pre-registered Wave 4 hypothesis candidates."""
+    base_l2 = replace(
+        base_cfg.layer2,
+        rvol_epoch_reset_dates=("2026-06-01",),
+        strict_rvol_warmup=True,
+    )
+    base_l3 = replace(
+        base_cfg.layer3,
+        vp_composite_lookback_sessions=30,
+    )
+    c00_cfg = replace(base_cfg, layer2=base_l2, layer3=base_l3)
+    c01_cfg = replace(
+        c00_cfg,
+        risk=replace(
+            c00_cfg.risk,
+            max_concurrent_same_direction=1,
+            same_bar_symbol_priority="PRIMARY_ORDER",
+        ),
+    )
+    c02_l1 = replace(
+        c00_cfg.layer1,
+        daily_trend_mode="CAUSAL_SMA",
+        daily_sma_fast_sessions=20,
+        daily_sma_slow_sessions=50,
+        block_put_setup_a_in_bull_trend=True,
+        bull_trend_put_min_vix=20.0,
+        disable_put_wall_magnet_boost_in_bull_trend=True,
+        counter_trend_sizing_mult=0.65,
+    )
+    c02_cfg = replace(c00_cfg, layer1=c02_l1)
+    c03_cfg = replace(c02_cfg, layer1=replace(c02_cfg.layer1, min_atm_iv_entry_put=0.14))
+    c04_cfg = replace(
+        c03_cfg,
+        risk=replace(
+            c03_cfg.risk,
+            max_concurrent_same_direction=1,
+            same_bar_symbol_priority="PRIMARY_ORDER",
+        ),
+    )
+    c05_cfg = replace(c04_cfg, layer1=replace(c04_cfg.layer1, bull_trend_put_min_vix=None))
+
+    c06_cfg = replace(
+        c04_cfg,
+        layer1=replace(c04_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(
+            c04_cfg.layer2,
+            call_breadth_mode="CROSS_INDEX_IMPULSE",
+            call_setup_b_min_rvol=1.0,
+        ),
+    )
+    c07_cfg = replace(
+        c04_cfg,
+        layer1=replace(c04_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(
+            c04_cfg.layer2,
+            call_breadth_mode="BREADTH_ETF_VWAP",
+            call_setup_b_min_rvol=1.0,
+        ),
+    )
+    c08_cfg = replace(
+        c04_cfg,
+        layer1=replace(c04_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(
+            c04_cfg.layer2,
+            call_breadth_mode="TICK_OR_NON_TICK_FALLBACK",
+            call_setup_b_min_rvol=1.0,
+        ),
+    )
+    c09_cfg = replace(
+        c05_cfg,
+        layer1=replace(c05_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(
+            c05_cfg.layer2,
+            call_breadth_mode="CROSS_INDEX_IMPULSE",
+            call_setup_b_min_rvol=1.0,
+        ),
+    )
+    c10_cfg = replace(
+        c05_cfg,
+        layer1=replace(c05_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(
+            c05_cfg.layer2,
+            call_breadth_mode="BREADTH_ETF_VWAP",
+            call_setup_b_min_rvol=1.0,
+        ),
+    )
+    c11_cfg = replace(
+        c05_cfg,
+        layer1=replace(c05_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(
+            c05_cfg.layer2,
+            call_breadth_mode="TICK_OR_NON_TICK_FALLBACK",
+            call_setup_b_min_rvol=1.0,
+        ),
+    )
+
+    return (
+        ShortDteCandidateSpec(
+            candidate_id="C00_uga_control",
+            complexity_rank=0,
+            description="UGA control with epoch-reset RVOL, strict warmup, and 30d comp VP",
+            config=c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C01_cap1_primary",
+            complexity_rank=1,
+            description="C00 + max_concurrent_same_direction=1 & PRIMARY_ORDER",
+            config=c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C02_causal_sma_vix20",
+            complexity_rank=2,
+            description="C00 + CAUSAL_SMA(20/50), bull PUT_A block (VIX<20), no wall boost, 0.65x",
+            config=c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C03_c02_atm_iv14",
+            complexity_rank=3,
+            description="C02 + min_atm_iv_entry_put=0.14",
+            config=c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C04_c03_cap1",
+            complexity_rank=4,
+            description="C03 + max_concurrent_same_direction=1 & PRIMARY_ORDER",
+            config=c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C05_c04_bull_put_off",
+            complexity_rank=5,
+            description="C04 with bull_trend_put_min_vix=None (strict bull PUT_A block)",
+            config=c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C06_c04_call_cross",
+            complexity_rank=6,
+            description="C04 + CROSS_INDEX_IMPULSE, CALL_B RVOL>=1.0, bear CALL block",
+            config=c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C07_c04_call_breadth",
+            complexity_rank=7,
+            description="C04 + BREADTH_ETF_VWAP, CALL_B RVOL>=1.0, bear CALL block",
+            config=c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C08_c04_call_tick_fb",
+            complexity_rank=8,
+            description="C04 + TICK_OR_NON_TICK_FALLBACK, CALL_B RVOL>=1.0, bear CALL block",
+            config=c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C09_c05_call_cross",
+            complexity_rank=9,
+            description="C05 + CROSS_INDEX_IMPULSE, CALL_B RVOL>=1.0, bear CALL block",
+            config=c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C10_c05_call_breadth",
+            complexity_rank=10,
+            description="C05 + BREADTH_ETF_VWAP, CALL_B RVOL>=1.0, bear CALL block",
+            config=c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="C11_c05_call_tick_fb",
+            complexity_rank=11,
+            description="C05 + TICK_OR_NON_TICK_FALLBACK, CALL_B RVOL>=1.0, bear CALL block",
+            config=c11_cfg,
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class ShortDteWalkForwardConfig:
+    """Configuration for disjoint quarterly walk-forward validation."""
+
+    train_quarters: int = 1
+    anchored: bool = True
+    min_is_trades: int = 15
+
+    def __post_init__(self) -> None:
+        if isinstance(self.train_quarters, bool) or self.train_quarters < 1:
+            raise ValueError(f"train_quarters must be int >= 1, got {self.train_quarters}")
+        if isinstance(self.min_is_trades, bool) or self.min_is_trades < 0:
+            raise ValueError(f"min_is_trades must be int >= 0, got {self.min_is_trades}")
+
+
+@dataclass(frozen=True)
+class QuarterlyWfaFold:
+    """Single walk-forward fold with strictly disjoint train and test quarters."""
+
+    fold_index: int
+    train_quarters: tuple[QuarterSlice, ...]
+    test_quarter: QuarterSlice
+
+
+def build_quarterly_wfa_folds(
+    quarters: Sequence[QuarterSlice],
+    wf_cfg: ShortDteWalkForwardConfig,
+) -> tuple[QuarterlyWfaFold, ...]:
+    """Build chronological disjoint WFA folds with ``step == 1 quarter == test``."""
+    q_tuple = validate_disjoint_quarters(quarters)
+    if wf_cfg.train_quarters >= len(q_tuple):
+        raise ValueError(
+            f"train_quarters ({wf_cfg.train_quarters}) must be < len(quarters) ({len(q_tuple)})"
+        )
+    folds: list[QuarterlyWfaFold] = []
+    for test_idx in range(wf_cfg.train_quarters, len(q_tuple)):
+        train_start = 0 if wf_cfg.anchored else (test_idx - wf_cfg.train_quarters)
+        train_slice = q_tuple[train_start:test_idx]
+        test_q = q_tuple[test_idx]
+        if date.fromisoformat(train_slice[-1].end_date) >= date.fromisoformat(test_q.start_date):
+            raise ValueError("Train and test quarters must be strictly disjoint")
+        folds.append(
+            QuarterlyWfaFold(
+                fold_index=len(folds) + 1,
+                train_quarters=train_slice,
+                test_quarter=test_q,
+            )
+        )
+    return tuple(folds)
+
+
+def compute_one_lot_metrics(
+    trades: Sequence[TradeRecord],
+    session_dates: Sequence[str],
+    account_equity: float,
+) -> dict[str, float]:
+    """Compute path-independent 1-lot net P&L, profit factor, daily Sharpe, and mean R."""
+    if not trades:
+        return {
+            "one_lot_net_pnl": 0.0,
+            "one_lot_pf": 0.0,
+            "one_lot_sharpe": 0.0,
+            "mean_r": 0.0,
+        }
+    one_lot_pnls = np.array(
+        [
+            t.net_pnl / float(max(1, t.contracts if t.contracts is not None else 1))
+            for t in trades
+        ],
+        dtype=float,
+    )
+    r_vals = np.array([t.r_multiple for t in trades], dtype=float)
+    gross_wins = float(np.sum(one_lot_pnls[one_lot_pnls > 0.0]))
+    gross_losses = float(np.abs(np.sum(one_lot_pnls[one_lot_pnls < 0.0])))
+    if gross_losses > 0.0:
+        pf = gross_wins / gross_losses
+    elif gross_wins > 0.0:
+        pf = float("inf")
+    else:
+        pf = 0.0
+
+    daily_map: dict[str, float] = defaultdict(float)
+    for t, pnl_1l in zip(trades, one_lot_pnls.tolist(), strict=True):
+        daily_map[t.session_date] += pnl_1l
+    sorted_dates = sorted(dict.fromkeys(str(d) for d in session_dates))
+    if account_equity > 0.0 and len(sorted_dates) >= 2:
+        daily_rets = np.array(
+            [daily_map.get(d, 0.0) / account_equity for d in sorted_dates],
+            dtype=float,
+        )
+        std_ret = float(np.std(daily_rets, ddof=1))
+        sharpe = (
+            float(math.sqrt(252.0) * float(np.mean(daily_rets)) / std_ret)
+            if std_ret > 0.0
+            else 0.0
+        )
+    else:
+        sharpe = 0.0
+
+    return {
+        "one_lot_net_pnl": float(np.sum(one_lot_pnls)),
+        "one_lot_pf": float(pf),
+        "one_lot_sharpe": sharpe,
+        "mean_r": float(np.mean(r_vals)),
+    }
+
+
+@dataclass(frozen=True)
+class QuarterCandidateEval:
+    """Cached single-(candidate, quarter) evaluation result."""
+
+    candidate_id: str
+    complexity_rank: int
+    quarter: QuarterSlice
+    result: InstitutionalBacktestResult
+    one_lot_metrics: dict[str, float]
+
+
+def evaluate_candidates_by_quarter(
+    candidates: Sequence[ShortDteCandidateSpec],
+    quarters: Sequence[QuarterSlice],
+    bars_5m_by_symbol: Mapping[str, pd.DataFrame],
+    *,
+    bars_1m_by_symbol: Mapping[str, pd.DataFrame] | None = None,
+    vix_5m: pd.DataFrame | None = None,
+    tick_1m: pd.DataFrame | None = None,
+    breadth_5m: pd.DataFrame | None = None,
+    chain_port: OptionChainPort | None = None,
+    show_progress: bool = False,
+) -> dict[tuple[str, str], QuarterCandidateEval]:
+    """Evaluate every ``(candidate, quarter)`` pair once with hard ``end_date`` truncation."""
+    cand_tuple = validate_unique_candidates(candidates)
+    q_tuple = validate_disjoint_quarters(quarters)
+    cache: dict[tuple[str, str], QuarterCandidateEval] = {}
+    total = len(cand_tuple) * len(q_tuple)
+    done = 0
+    for cand in cand_tuple:
+        for q in q_tuple:
+            done += 1
+            if show_progress:
+                print(
+                    f"[wfa-short-dte] ({done}/{total}) {cand.candidate_id} | "
+                    f"{q.name} ({q.start_date}..{q.end_date})"
+                )
+            runner = InstitutionalShortDteRunner(cand.config, chain_port=chain_port)
+            res = runner.run(
+                bars_5m_by_symbol,
+                bars_1m_by_symbol=bars_1m_by_symbol,
+                vix_5m=vix_5m,
+                tick_1m=tick_1m,
+                breadth_5m=breadth_5m,
+                start_date=q.start_date,
+                end_date=q.end_date,
+                show_progress=False,
+            )
+            sess_dates = (
+                [str(d) for d in res.portfolio.equity_curve["session_date"].tolist()]
+                if not res.portfolio.equity_curve.empty
+                else []
+            )
+            one_lot = compute_one_lot_metrics(
+                res.portfolio.trades,
+                sess_dates,
+                cand.config.account_equity,
+            )
+            cache[(cand.candidate_id, q.name)] = QuarterCandidateEval(
+                candidate_id=cand.candidate_id,
+                complexity_rank=cand.complexity_rank,
+                quarter=q,
+                result=res,
+                one_lot_metrics=one_lot,
+            )
+    return cache
+
+
+def stitch_quarter_evaluations(
+    evals: Sequence[QuarterCandidateEval],
+    *,
+    account_equity: float,
+) -> tuple[PortfolioResult, list[TradeTelemetryRecord], dict[str, float]]:
+    """Stitch chronologically disjoint quarter evaluations into one portfolio result."""
+    seen_dates: set[str] = set()
+    all_dates: list[str] = []
+    all_trades: list[TradeRecord] = []
+    all_rejected: list[RejectedTradeRecord] = []
+    all_telemetry: list[TradeTelemetryRecord] = []
+    peak_conc = 0
+
+    for ev in evals:
+        eq_df = ev.result.portfolio.equity_curve
+        q_dates = [str(d) for d in eq_df["session_date"].tolist()] if not eq_df.empty else []
+        for d in q_dates:
+            if d in seen_dates:
+                raise ValueError(
+                    f"Overlapping session_date '{d}' detected while stitching "
+                    f"quarter '{ev.quarter.name}'"
+                )
+            seen_dates.add(d)
+            all_dates.append(d)
+        all_trades.extend(ev.result.portfolio.trades)
+        all_rejected.extend(ev.result.portfolio.rejected_trades)
+        all_telemetry.extend(ev.result.telemetry_records)
+        peak_conc = max(peak_conc, ev.result.portfolio.summary.peak_concurrent_positions)
+
+    stitched_port = compute_portfolio_analytics(
+        all_trades,
+        all_rejected,
+        sorted(all_dates),
+        PortfolioConfig(initial_capital=account_equity),
+        peak_concurrent=peak_conc,
+    )
+    one_lot = compute_one_lot_metrics(all_trades, sorted(all_dates), account_equity)
+    return stitched_port, all_telemetry, one_lot
+
+
+def build_candidate_quarter_matrix(
+    quarter_cache: Mapping[tuple[str, str], QuarterCandidateEval],
+    candidates: Sequence[ShortDteCandidateSpec],
+    quarters: Sequence[QuarterSlice],
+) -> pd.DataFrame:
+    """Flatten cached ``(candidate, quarter)`` evaluations into a tidy summary table."""
+    rows: list[dict[str, Any]] = []
+    for cand in candidates:
+        for q in quarters:
+            ev = quarter_cache[(cand.candidate_id, q.name)]
+            s = ev.result.portfolio.summary
+            rows.append(
+                {
+                    "candidate_id": cand.candidate_id,
+                    "complexity_rank": cand.complexity_rank,
+                    "quarter": q.name,
+                    "start_date": q.start_date,
+                    "end_date": q.end_date,
+                    "trading_days": s.trading_days,
+                    "trades": s.trades,
+                    "rejected_trades": s.rejected_trades,
+                    "win_rate_pct": s.win_rate_pct,
+                    "profit_factor": s.profit_factor,
+                    "net_pnl": s.net_pnl,
+                    "sharpe_ratio": s.sharpe_ratio,
+                    "max_drawdown_pct": s.max_drawdown_pct,
+                    "one_lot_net_pnl": ev.one_lot_metrics["one_lot_net_pnl"],
+                    "one_lot_pf": ev.one_lot_metrics["one_lot_pf"],
+                    "one_lot_sharpe": ev.one_lot_metrics["one_lot_sharpe"],
+                    "mean_r": ev.one_lot_metrics["mean_r"],
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+@dataclass(frozen=True)
+class ShortDteWalkForwardResult:
+    """Complete output bundle of a disjoint quarterly walk-forward run."""
+
+    candidate_quarter_matrix: pd.DataFrame
+    folds_df: pd.DataFrame
+    stitched_oos: PortfolioResult
+    stitched_oos_telemetry: list[TradeTelemetryRecord]
+    oos_1lot_metrics: dict[str, float]
+
+
+def run_short_dte_walk_forward(
+    candidates: Sequence[ShortDteCandidateSpec],
+    quarters: Sequence[QuarterSlice],
+    wf_cfg: ShortDteWalkForwardConfig,
+    bars_5m_by_symbol: Mapping[str, pd.DataFrame] | None = None,
+    *,
+    bars_1m_by_symbol: Mapping[str, pd.DataFrame] | None = None,
+    vix_5m: pd.DataFrame | None = None,
+    tick_1m: pd.DataFrame | None = None,
+    breadth_5m: pd.DataFrame | None = None,
+    chain_port: OptionChainPort | None = None,
+    quarter_cache: Mapping[tuple[str, str], QuarterCandidateEval] | None = None,
+    show_progress: bool = False,
+) -> ShortDteWalkForwardResult:
+    """Run disjoint quarterly walk-forward selection and stitch strictly OOS folds."""
+    cand_tuple = validate_unique_candidates(candidates)
+    q_tuple = validate_disjoint_quarters(quarters)
+    folds = build_quarterly_wfa_folds(q_tuple, wf_cfg)
+
+    if quarter_cache is None:
+        if bars_5m_by_symbol is None:
+            raise ValueError("Either bars_5m_by_symbol or quarter_cache must be provided")
+        cache = evaluate_candidates_by_quarter(
+            cand_tuple,
+            q_tuple,
+            bars_5m_by_symbol,
+            bars_1m_by_symbol=bars_1m_by_symbol,
+            vix_5m=vix_5m,
+            tick_1m=tick_1m,
+            breadth_5m=breadth_5m,
+            chain_port=chain_port,
+            show_progress=show_progress,
+        )
+    else:
+        cache = quarter_cache
+
+    account_equity = cand_tuple[0].config.account_equity
+    matrix_df = build_candidate_quarter_matrix(cache, cand_tuple, q_tuple)
+
+    fold_rows: list[dict[str, Any]] = []
+    oos_evals: list[QuarterCandidateEval] = []
+
+    for fold in folds:
+        is_stats: list[
+            tuple[
+                ShortDteCandidateSpec,
+                PortfolioResult,
+                dict[str, float],
+            ]
+        ] = []
+        for cand in cand_tuple:
+            train_evs = [cache[(cand.candidate_id, q.name)] for q in fold.train_quarters]
+            is_port, _is_tel, is_1l = stitch_quarter_evaluations(
+                train_evs, account_equity=account_equity
+            )
+            is_stats.append((cand, is_port, is_1l))
+
+        eligible = [
+            item for item in is_stats if item[1].summary.trades >= wf_cfg.min_is_trades
+        ]
+        selection_mode = "min_is_trades"
+        if not eligible:
+            eligible = [item for item in is_stats if item[1].summary.trades > 0]
+            selection_mode = "positive_trades_fallback"
+        if not eligible:
+            eligible = [is_stats[0]]
+            selection_mode = "control_fallback"
+
+        def _score_key(
+            item: tuple[ShortDteCandidateSpec, PortfolioResult, dict[str, float]],
+        ) -> tuple[float, float, int, float]:
+            cand_i, port_i, one_l_i = item
+            is_1l_sh = one_l_i["one_lot_sharpe"]
+            is_sh = port_i.summary.sharpe_ratio
+            is_1l_pnl = one_l_i["one_lot_net_pnl"]
+            return (
+                round(is_1l_sh if math.isfinite(is_1l_sh) else 0.0, 4),
+                round(is_sh if math.isfinite(is_sh) else 0.0, 4),
+                -cand_i.complexity_rank,
+                round(is_1l_pnl if math.isfinite(is_1l_pnl) else 0.0, 2),
+            )
+
+        best_cand, best_is_port, best_is_1l = max(eligible, key=_score_key)
+        oos_ev = cache[(best_cand.candidate_id, fold.test_quarter.name)]
+        oos_evals.append(oos_ev)
+        oos_s = oos_ev.result.portfolio.summary
+        is_s = best_is_port.summary
+
+        fold_rows.append(
+            {
+                "fold_index": fold.fold_index,
+                "train_quarters": ",".join(q.name for q in fold.train_quarters),
+                "train_start": fold.train_quarters[0].start_date,
+                "train_end": fold.train_quarters[-1].end_date,
+                "test_quarter": fold.test_quarter.name,
+                "test_start": fold.test_quarter.start_date,
+                "test_end": fold.test_quarter.end_date,
+                "selected_candidate_id": best_cand.candidate_id,
+                "selected_complexity_rank": best_cand.complexity_rank,
+                "selection_mode": selection_mode,
+                "is_trades": is_s.trades,
+                "is_pf": is_s.profit_factor,
+                "is_net_pnl": is_s.net_pnl,
+                "is_sharpe": is_s.sharpe_ratio,
+                "is_1lot_net_pnl": best_is_1l["one_lot_net_pnl"],
+                "is_1lot_pf": best_is_1l["one_lot_pf"],
+                "is_1lot_sharpe": best_is_1l["one_lot_sharpe"],
+                "oos_trades": oos_s.trades,
+                "oos_win_rate_pct": oos_s.win_rate_pct,
+                "oos_pf": oos_s.profit_factor,
+                "oos_net_pnl": oos_s.net_pnl,
+                "oos_sharpe": oos_s.sharpe_ratio,
+                "oos_max_dd_pct": oos_s.max_drawdown_pct,
+                "oos_1lot_net_pnl": oos_ev.one_lot_metrics["one_lot_net_pnl"],
+                "oos_1lot_pf": oos_ev.one_lot_metrics["one_lot_pf"],
+                "oos_1lot_sharpe": oos_ev.one_lot_metrics["one_lot_sharpe"],
+                "oos_mean_r": oos_ev.one_lot_metrics["mean_r"],
+            }
+        )
+
+    stitched_oos, stitched_tel, oos_1lot = stitch_quarter_evaluations(
+        oos_evals, account_equity=account_equity
+    )
+    return ShortDteWalkForwardResult(
+        candidate_quarter_matrix=matrix_df,
+        folds_df=pd.DataFrame(fold_rows),
+        stitched_oos=stitched_oos,
+        stitched_oos_telemetry=stitched_tel,
+        oos_1lot_metrics=oos_1lot,
+    )

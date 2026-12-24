@@ -150,6 +150,22 @@ def _is_no_data_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_permission_denied_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` represents a ThetaData PERMISSION_DENIED / 403 error."""
+    if any(base.__name__ == "PermissionError" for base in type(exc).__mro__):
+        return True
+    msg_upper = str(exc).upper()
+    if "PERMISSION_DENIED" in msg_upper or "403 FORBIDDEN" in msg_upper:
+        return True
+    code_fn = getattr(exc, "code", None)
+    if callable(code_fn):
+        with contextlib.suppress(Exception):
+            code_upper = str(code_fn()).upper()
+            if "PERMISSION_DENIED" in code_upper or "403" in code_upper:
+                return True
+    return False
+
+
 def _is_non_retryable_error(exc: BaseException) -> bool:
     """Return True if ``exc`` should fast-fail without retry."""
     if any(base.__name__ in _NON_RETRYABLE_CLASS_NAMES for base in type(exc).__mro__):
@@ -462,30 +478,40 @@ def sync_index_symbol(
     store_rth_only = True if is_signed_internal_symbol(store_sym) else rth_only
 
     frames: list[pd.DataFrame] = []
+    use_price_fallback = False
     for c_start, c_end in iter_date_chunks(start_date, end_date, max_days=_MAX_CHUNK_DAYS):
         norm = empty_ohlcv_df(tz=UTC)
-        try:
-            raw_ohlc = cast(
-                pd.DataFrame | None,
-                _with_retry(
-                    functools.partial(
-                        client.index_history_ohlc,
-                        symbol=idx_sym,
-                        start_date=c_start,
-                        end_date=c_end,
-                        interval=tf,
-                        start_time=_INDEX_START_TIME,
-                        end_time=_INDEX_END_TIME,
+        need_price_fallback = use_price_fallback
+        if not use_price_fallback:
+            try:
+                raw_ohlc = cast(
+                    pd.DataFrame | None,
+                    _with_retry(
+                        functools.partial(
+                            client.index_history_ohlc,
+                            symbol=idx_sym,
+                            start_date=c_start,
+                            end_date=c_end,
+                            interval=tf,
+                            start_time=_INDEX_START_TIME,
+                            end_time=_INDEX_END_TIME,
+                        ),
+                        retries=retries,
+                        base_delay=base_delay,
                     ),
-                    retries=retries,
-                    base_delay=base_delay,
-                ),
-            )
-            if raw_ohlc is not None and not raw_ohlc.empty:
-                norm = _normalize_ohlcv_response(raw_ohlc, default_volume=0.0)
-        except Exception as exc:
-            if not _is_no_data_error(exc):
-                raise
+                )
+                if raw_ohlc is not None and not raw_ohlc.empty:
+                    norm = _normalize_ohlcv_response(raw_ohlc, default_volume=0.0)
+            except Exception as exc:
+                if _is_permission_denied_error(exc):
+                    use_price_fallback = True
+                    need_price_fallback = True
+                elif _is_no_data_error(exc):
+                    need_price_fallback = True
+                else:
+                    raise
+
+        if need_price_fallback:
             try:
                 raw_price = cast(
                     pd.DataFrame | None,
@@ -493,7 +519,7 @@ def sync_index_symbol(
                         functools.partial(
                             client.index_history_price,
                             symbol=idx_sym,
-                            interval=tf,
+                            interval="1m",
                             start_date=c_start,
                             end_date=c_end,
                             start_time=_INDEX_START_TIME,

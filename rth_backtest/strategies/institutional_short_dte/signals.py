@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import bisect
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Literal, cast
@@ -12,7 +14,11 @@ import pandas as pd
 
 from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.pricing import to_et_timestamp
-from rth_backtest.strategies.institutional_short_dte.config import Layer2Config, SymbolAnchors
+from rth_backtest.strategies.institutional_short_dte.config import (
+    CallBreadthMode,
+    Layer2Config,
+    SymbolAnchors,
+)
 
 TradeDirection = Literal["PUT", "CALL"]
 SetupType = Literal["PUT_SETUP_A", "PUT_SETUP_B", "CALL_SETUP_A", "CALL_SETUP_B"]
@@ -97,6 +103,11 @@ class ClosedBarContext:
     tick_close: float | None = None
     tick_3bar_avg: float | None = None
     bar_timeframe_minutes: int = 5
+    primary_ret_nbar: float | None = None
+    paired_ret_nbar: float | None = None
+    breadth_close: float | None = None
+    breadth_vwap: float | None = None
+    breadth_ret_nbar: float | None = None
 
 
 @dataclass(frozen=True)
@@ -544,13 +555,31 @@ def compute_rvol_5m(
     *,
     lookback_sessions: int = 20,
     min_periods: int = 5,
+    epoch_reset_dates: Sequence[date | str] = (),
 ) -> pd.Series:
     """Compute strictly causal ``shift(1)`` 20-session same-time-slot RVOL on 5m bars."""
     if bars_5m.empty:
         return pd.Series(dtype=float, name="rvol_5m")
 
     et_idx = _to_et_index(bars_5m)
-    slots = pd.Series(et_idx.strftime("%H:%M"), index=bars_5m.index)
+    hhmm_arr = et_idx.strftime("%H:%M")
+    if epoch_reset_dates:
+        reset_d = sorted(
+            {
+                d
+                if isinstance(d, date) and not isinstance(d, datetime)
+                else date.fromisoformat(str(d).strip()[:10])
+                for d in epoch_reset_dates
+            }
+        )
+        bar_dates = et_idx.date
+        group_keys = [
+            f"{bisect.bisect_right(reset_d, d_i)}:{hhmm}"
+            for d_i, hhmm in zip(bar_dates, hhmm_arr, strict=True)
+        ]
+        slots = pd.Series(group_keys, index=bars_5m.index)
+    else:
+        slots = pd.Series(hhmm_arr, index=bars_5m.index)
     vols = bars_5m["volume"].astype(float)
     baseline = vols.groupby(slots).transform(
         lambda s: s.shift(1).rolling(lookback_sessions, min_periods=min_periods).mean()
@@ -666,6 +695,14 @@ def evaluate_call_alignment_gate(
     tick_close: float | None,
     tick_3bar_avg: float | None,
     tick_min: float = 400.0,
+    vix_rising_2bars: bool = False,
+    call_breadth_mode: CallBreadthMode = "TICK_STRICT",
+    call_impulse_min_ret_pct: float = 0.0008,
+    primary_ret_nbar: float | None = None,
+    paired_ret_nbar: float | None = None,
+    breadth_close: float | None = None,
+    breadth_vwap: float | None = None,
+    breadth_ret_nbar: float | None = None,
 ) -> GateVerdict:
     """Enforce Section 3.3 Strict Counter-Trend Call Alignment Gate."""
     if (
@@ -681,14 +718,97 @@ def evaluate_call_alignment_gate(
             reason=f"Call rejected: VIX {vix_close:.2f} >= VIX_Intraday_VWAP {vix_vwap:.2f}",
         )
 
-    tick_ok = (tick_close is not None and math.isfinite(tick_close) and tick_close >= tick_min) or (
-        tick_3bar_avg is not None and math.isfinite(tick_3bar_avg) and tick_3bar_avg >= tick_min
-    )
-    if not tick_ok:
-        return GateVerdict(
-            passed=False,
-            reason=f"Call rejected: NYSE_TICK ({tick_close}) below +{tick_min:.0f}",
+    eff_mode: CallBreadthMode = call_breadth_mode
+    if call_breadth_mode == "TICK_OR_NON_TICK_FALLBACK":
+        has_tick = (tick_close is not None and math.isfinite(tick_close)) or (
+            tick_3bar_avg is not None and math.isfinite(tick_3bar_avg)
         )
+        if has_tick:
+            eff_mode = "TICK_STRICT"
+        elif breadth_close is not None:
+            eff_mode = "BREADTH_ETF_VWAP"
+        else:
+            eff_mode = "CROSS_INDEX_IMPULSE"
+
+    if eff_mode == "TICK_STRICT":
+        tick_ok = (
+            tick_close is not None and math.isfinite(tick_close) and tick_close >= tick_min
+        ) or (
+            tick_3bar_avg is not None
+            and math.isfinite(tick_3bar_avg)
+            and tick_3bar_avg >= tick_min
+        )
+        if not tick_ok:
+            return GateVerdict(
+                passed=False,
+                reason=f"Call rejected: NYSE_TICK ({tick_close}) below +{tick_min:.0f}",
+            )
+    else:
+        if vix_rising_2bars:
+            return GateVerdict(
+                passed=False,
+                reason="Call rejected: VIX rising over prior 2 bars",
+            )
+        if not (math.isfinite(primary_vwap) and primary_spot > primary_vwap):
+            return GateVerdict(
+                passed=False,
+                reason="Call rejected: primary symbol not strictly above VWAP",
+            )
+        if not (
+            paired_spot is not None
+            and paired_vwap is not None
+            and math.isfinite(paired_vwap)
+            and paired_spot > paired_vwap
+        ):
+            return GateVerdict(
+                passed=False,
+                reason="Call rejected: paired index not strictly above VWAP",
+            )
+        if (
+            primary_ret_nbar is None
+            or not math.isfinite(primary_ret_nbar)
+            or primary_ret_nbar < call_impulse_min_ret_pct
+        ):
+            return GateVerdict(
+                passed=False,
+                reason=(
+                    f"Call rejected: primary impulse ({primary_ret_nbar}) < "
+                    f"{call_impulse_min_ret_pct:.6f}"
+                ),
+            )
+        if (
+            paired_ret_nbar is None
+            or not math.isfinite(paired_ret_nbar)
+            or paired_ret_nbar < call_impulse_min_ret_pct
+        ):
+            return GateVerdict(
+                passed=False,
+                reason=(
+                    f"Call rejected: paired impulse ({paired_ret_nbar}) < "
+                    f"{call_impulse_min_ret_pct:.6f}"
+                ),
+            )
+        if eff_mode == "BREADTH_ETF_VWAP":
+            if not (
+                breadth_close is not None
+                and breadth_vwap is not None
+                and math.isfinite(breadth_close)
+                and math.isfinite(breadth_vwap)
+                and breadth_close > breadth_vwap
+            ):
+                return GateVerdict(
+                    passed=False,
+                    reason="Call rejected: breadth ETF not strictly above VWAP",
+                )
+            if (
+                breadth_ret_nbar is None
+                or not math.isfinite(breadth_ret_nbar)
+                or breadth_ret_nbar <= 0.0
+            ):
+                return GateVerdict(
+                    passed=False,
+                    reason=f"Call rejected: breadth ETF impulse ({breadth_ret_nbar}) <= 0",
+                )
 
     primary_ok = (math.isfinite(primary_vwap) and primary_spot > primary_vwap) or (
         primary_reclaim_pivot is not None and primary_spot > primary_reclaim_pivot
@@ -791,6 +911,14 @@ class SetupStateMachine:
             tick_close=ctx.tick_close,
             tick_3bar_avg=ctx.tick_3bar_avg,
             tick_min=self.config.call_tick_min,
+            vix_rising_2bars=ctx.vix_rising_2bars,
+            call_breadth_mode=self.config.call_breadth_mode,
+            call_impulse_min_ret_pct=self.config.call_impulse_min_ret_pct,
+            primary_ret_nbar=ctx.primary_ret_nbar,
+            paired_ret_nbar=ctx.paired_ret_nbar,
+            breadth_close=ctx.breadth_close,
+            breadth_vwap=ctx.breadth_vwap,
+            breadth_ret_nbar=ctx.breadth_ret_nbar,
         )
 
         # 1. PUT_SETUP_A — Failed Relief Bounce into Resistance
@@ -1001,10 +1129,14 @@ class SetupStateMachine:
                 and ctx.close_5m > ctx.intraday_vwap
                 and ctx.low_5m >= ctx.prev_low_5m * (1.0 - 0.0005)
             )
+            call_b_rvol_ok = self.config.call_setup_b_min_rvol <= 0.0 or (
+                math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.call_setup_b_min_rvol
+            )
             path1_ready = (
                 self._vwap_pullback_fired_session.get(sym) != sess_key
                 and touched_vwap
                 and bullish_hold
+                and call_b_rvol_ok
             )
             orh = ctx.liquidity.orh_15
             path2_ready = (

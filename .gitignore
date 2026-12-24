@@ -11,3 +11,4 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 .chain_mmap_cache/
+tools/theta_terminal/

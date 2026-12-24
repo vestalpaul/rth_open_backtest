@@ -3052,6 +3052,87 @@ def test_thetadata_ohlcv_chunking_merge_indices_tick_redaction_and_fast_fail(
     assert "<REDACTED>" in combined
 
 
+def test_sync_index_symbol_permission_denied_falls_back_to_1m_price(
+    tmp_path: Path,
+) -> None:
+    """Index=VALUE PERMISSION_DENIED on OHLC falls back once to 1m price aggregation."""
+
+    class _GrpcPermDeniedError(Exception):
+        def code(self) -> str:
+            return "StatusCode.PERMISSION_DENIED"
+
+    class _ValueTierClient:
+        def __init__(self, *, deny_price: bool = False) -> None:
+            self.ohlc_calls = 0
+            self.price_calls: list[dict[str, Any]] = []
+            self.deny_price = deny_price
+
+        def index_history_ohlc(self, **kwargs: Any) -> pd.DataFrame:
+            del kwargs
+            self.ohlc_calls += 1
+            raise _GrpcPermDeniedError("requires STANDARD subscription")
+
+        def index_history_price(self, **kwargs: Any) -> pd.DataFrame:
+            self.price_calls.append(dict(kwargs))
+            if self.deny_price:
+                raise _GrpcPermDeniedError("requires VALUE subscription")
+            c_s: date = kwargs["start_date"]
+            if c_s == date(2025, 6, 2):
+                return pd.DataFrame(
+                    [
+                        {"timestamp": "2025-06-02 09:30:00", "price": 19.5},
+                        {"timestamp": "2025-06-02 09:31:00", "price": 19.8},
+                        {"timestamp": "2025-06-02 09:32:00", "price": 19.2},
+                        {"timestamp": "2025-06-02 09:34:00", "price": 19.4},
+                        {"timestamp": "2025-06-02 16:00:00", "price": 25.0},
+                    ]
+                )
+            return pd.DataFrame(
+                [
+                    {"timestamp": "2025-07-01 09:35:00", "price": 18.0},
+                    {"timestamp": "2025-07-01 09:37:00", "price": 18.3},
+                ]
+            )
+
+    out_dir = tmp_path / "ohlcv_5m"
+    client = _ValueTierClient()
+    saved_path, row_cnt = download_thetadata_ohlcv.sync_index_symbol(
+        client,
+        "VIX",
+        interval="5m",
+        start_date=date(2025, 6, 2),
+        end_date=date(2025, 7, 5),
+        out_dir=out_dir,
+        rth_only=True,
+    )
+    assert saved_path is not None
+    assert row_cnt == 2
+    assert client.ohlc_calls == 1
+    assert len(client.price_calls) == 2
+    assert all(call["interval"] == "1m" for call in client.price_calls)
+
+    vix_5m = RthBarStore(out_dir, timeframe="5m", rth_only=True).load_symbol("$VIX", tz=ET_TZ)
+    t0 = pd.Timestamp("2025-06-02 09:30:00", tz=ET_TZ)
+    assert float(vix_5m.loc[t0, "open"]) == pytest.approx(19.5)
+    assert float(vix_5m.loc[t0, "high"]) == pytest.approx(19.8)
+    assert float(vix_5m.loc[t0, "low"]) == pytest.approx(19.2)
+    assert float(vix_5m.loc[t0, "close"]) == pytest.approx(19.4)
+    assert float(vix_5m.loc[t0, "volume"]) == pytest.approx(0.0)
+    assert pd.Timestamp("2025-06-02 16:00:00", tz=ET_TZ) not in vix_5m.index
+
+    free_client = _ValueTierClient(deny_price=True)
+    with pytest.raises(_GrpcPermDeniedError):
+        download_thetadata_ohlcv.sync_index_symbol(
+            free_client,
+            "VIX",
+            interval="5m",
+            start_date=date(2025, 6, 2),
+            end_date=date(2025, 6, 5),
+            out_dir=tmp_path / "ohlcv_5m_free",
+            rth_only=True,
+        )
+
+
 def test_parquet_low_ram_cold_build_parity_canonical_custom_and_unsorted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

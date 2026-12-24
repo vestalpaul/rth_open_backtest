@@ -6,10 +6,19 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal, cast
 
 DailyTrendBias = Literal["BEARISH", "BULLISH", "NEUTRAL"]
+DailyTrendMode = Literal["STATIC", "CAUSAL_SMA"]
+CallBreadthMode = Literal[
+    "TICK_STRICT",
+    "CROSS_INDEX_IMPULSE",
+    "BREADTH_ETF_VWAP",
+    "TICK_OR_NON_TICK_FALLBACK",
+]
+SameBarSymbolPriority = Literal["ALPHABETICAL", "PRIMARY_ORDER"]
 ExecutionVehicle = Literal["ETF", "INDEX_CASH_SETTLED"]
 DteTierName = Literal["0_DTE", "1_2_DTE", "3_5_DTE"]
 EodUnlockedFlattenMode = Literal["OFF", "SELECTIVE", "ALL"]
@@ -212,6 +221,14 @@ class Layer1Config:
     pin_alignment_deadband_dollars: float = 0.25
     min_vix_entry_call: float | None = None
     counter_trend_sizing_mult: float = 1.0
+    daily_trend_mode: DailyTrendMode = "STATIC"
+    daily_sma_fast_sessions: int = 20
+    daily_sma_slow_sessions: int = 50
+    min_atm_iv_entry_put: float | None = None
+    block_put_setup_a_in_bull_trend: bool = False
+    bull_trend_put_min_vix: float | None = None
+    block_calls_in_bear_trend: bool = False
+    disable_put_wall_magnet_boost_in_bull_trend: bool = False
 
     def __post_init__(self) -> None:
         if self.min_vix_entry is not None and (
@@ -253,6 +270,36 @@ class Layer1Config:
                 "counter_trend_sizing_mult must be finite and > 0, "
                 f"got {self.counter_trend_sizing_mult}"
             )
+        if self.daily_trend_mode not in ("STATIC", "CAUSAL_SMA"):
+            raise ValueError(f"Invalid daily_trend_mode: {self.daily_trend_mode}")
+        if (
+            isinstance(self.daily_sma_fast_sessions, bool)
+            or self.daily_sma_fast_sessions < 5
+        ):
+            raise ValueError(
+                f"daily_sma_fast_sessions must be int >= 5, got {self.daily_sma_fast_sessions}"
+            )
+        if (
+            isinstance(self.daily_sma_slow_sessions, bool)
+            or self.daily_sma_slow_sessions < self.daily_sma_fast_sessions
+        ):
+            raise ValueError(
+                f"daily_sma_slow_sessions ({self.daily_sma_slow_sessions}) must be int >= "
+                f"daily_sma_fast_sessions ({self.daily_sma_fast_sessions})"
+            )
+        if self.min_atm_iv_entry_put is not None and (
+            not math.isfinite(self.min_atm_iv_entry_put) or self.min_atm_iv_entry_put <= 0.0
+        ):
+            raise ValueError(
+                f"min_atm_iv_entry_put must be finite and > 0, got {self.min_atm_iv_entry_put}"
+            )
+        if self.bull_trend_put_min_vix is not None and (
+            not math.isfinite(self.bull_trend_put_min_vix) or self.bull_trend_put_min_vix < 0.0
+        ):
+            raise ValueError(
+                "bull_trend_put_min_vix must be finite and >= 0, "
+                f"got {self.bull_trend_put_min_vix}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
@@ -261,6 +308,14 @@ class Layer1Config:
         raw_min_vix = data.get("min_vix_entry", base.min_vix_entry)
         raw_max_vix = data.get("max_vix_entry", base.max_vix_entry)
         raw_min_vix_call = data.get("min_vix_entry_call", base.min_vix_entry_call)
+        raw_min_atm_iv_put = data.get("min_atm_iv_entry_put", base.min_atm_iv_entry_put)
+        raw_bull_put_min_vix = data.get("bull_trend_put_min_vix", base.bull_trend_put_min_vix)
+        raw_sma_fast = data.get("daily_sma_fast_sessions", base.daily_sma_fast_sessions)
+        raw_sma_slow = data.get("daily_sma_slow_sessions", base.daily_sma_slow_sessions)
+        if isinstance(raw_sma_fast, bool):
+            raise ValueError(f"daily_sma_fast_sessions must be an int, got bool {raw_sma_fast}")
+        if isinstance(raw_sma_slow, bool):
+            raise ValueError(f"daily_sma_slow_sessions must be an int, got bool {raw_sma_slow}")
         return cls(
             gex_dte_min=int(data.get("gex_dte_min", base.gex_dte_min)),
             gex_dte_max=int(data.get("gex_dte_max", base.gex_dte_max)),
@@ -329,6 +384,32 @@ class Layer1Config:
             counter_trend_sizing_mult=float(
                 data.get("counter_trend_sizing_mult", base.counter_trend_sizing_mult)
             ),
+            daily_trend_mode=cast(
+                DailyTrendMode, str(data.get("daily_trend_mode", base.daily_trend_mode))
+            ),
+            daily_sma_fast_sessions=int(raw_sma_fast),
+            daily_sma_slow_sessions=int(raw_sma_slow),
+            min_atm_iv_entry_put=(
+                float(raw_min_atm_iv_put) if raw_min_atm_iv_put is not None else None
+            ),
+            block_put_setup_a_in_bull_trend=bool(
+                data.get(
+                    "block_put_setup_a_in_bull_trend",
+                    base.block_put_setup_a_in_bull_trend,
+                )
+            ),
+            bull_trend_put_min_vix=(
+                float(raw_bull_put_min_vix) if raw_bull_put_min_vix is not None else None
+            ),
+            block_calls_in_bear_trend=bool(
+                data.get("block_calls_in_bear_trend", base.block_calls_in_bear_trend)
+            ),
+            disable_put_wall_magnet_boost_in_bull_trend=bool(
+                data.get(
+                    "disable_put_wall_magnet_boost_in_bull_trend",
+                    base.disable_put_wall_magnet_boost_in_bull_trend,
+                )
+            ),
         )
 
 
@@ -355,6 +436,12 @@ class Layer2Config:
     defer_vwap_pullback_latch_until_accepted: bool = False
     rolling_anchor_lookback_sessions: int | None = None
     wire_profile_and_reclaim_context: bool = False
+    rvol_epoch_reset_dates: tuple[str, ...] = ()
+    strict_rvol_warmup: bool = False
+    call_breadth_mode: CallBreadthMode = "TICK_STRICT"
+    call_setup_b_min_rvol: float = 0.0
+    call_impulse_lookback_bars: int = 3
+    call_impulse_min_ret_pct: float = 0.0008
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
@@ -369,6 +456,44 @@ class Layer2Config:
                 "rolling_anchor_lookback_sessions must be >= 5 when set, "
                 f"got {self.rolling_anchor_lookback_sessions}"
             )
+        if isinstance(self.rvol_epoch_reset_dates, (str, bytes)):
+            raise ValueError("rvol_epoch_reset_dates must be a sequence of ISO date strings")
+        norm_resets = tuple(
+            sorted(
+                {
+                    date.fromisoformat(str(s).strip()).isoformat()
+                    for s in self.rvol_epoch_reset_dates
+                }
+            )
+        )
+        object.__setattr__(self, "rvol_epoch_reset_dates", norm_resets)
+        if self.call_breadth_mode not in (
+            "TICK_STRICT",
+            "CROSS_INDEX_IMPULSE",
+            "BREADTH_ETF_VWAP",
+            "TICK_OR_NON_TICK_FALLBACK",
+        ):
+            raise ValueError(f"Invalid call_breadth_mode: {self.call_breadth_mode}")
+        if not math.isfinite(self.call_setup_b_min_rvol) or self.call_setup_b_min_rvol < 0.0:
+            raise ValueError(
+                f"call_setup_b_min_rvol must be finite and >= 0, got {self.call_setup_b_min_rvol}"
+            )
+        if (
+            isinstance(self.call_impulse_lookback_bars, bool)
+            or self.call_impulse_lookback_bars < 1
+        ):
+            raise ValueError(
+                "call_impulse_lookback_bars must be int >= 1, "
+                f"got {self.call_impulse_lookback_bars}"
+            )
+        if (
+            not math.isfinite(self.call_impulse_min_ret_pct)
+            or self.call_impulse_min_ret_pct < 0.0
+        ):
+            raise ValueError(
+                "call_impulse_min_ret_pct must be finite and >= 0, "
+                f"got {self.call_impulse_min_ret_pct}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer2Config:
@@ -378,6 +503,19 @@ class Layer2Config:
             "rolling_anchor_lookback_sessions",
             base.rolling_anchor_lookback_sessions,
         )
+        if isinstance(raw_rolling_lb, bool):
+            raise ValueError(
+                "rolling_anchor_lookback_sessions must be an int or None, "
+                f"got bool {raw_rolling_lb}"
+            )
+        raw_resets = data.get("rvol_epoch_reset_dates", base.rvol_epoch_reset_dates)
+        if isinstance(raw_resets, (str, bytes)) or not isinstance(raw_resets, (list, tuple)):
+            raise ValueError("rvol_epoch_reset_dates must be a list or tuple of ISO date strings")
+        raw_imp_lb = data.get("call_impulse_lookback_bars", base.call_impulse_lookback_bars)
+        if isinstance(raw_imp_lb, bool):
+            raise ValueError(
+                f"call_impulse_lookback_bars must be an int, got bool {raw_imp_lb}"
+            )
         return cls(
             rvol_lookback_sessions=int(
                 data.get("rvol_lookback_sessions", base.rvol_lookback_sessions)
@@ -433,6 +571,20 @@ class Layer2Config:
                     base.wire_profile_and_reclaim_context,
                 )
             ),
+            rvol_epoch_reset_dates=tuple(str(d) for d in raw_resets),
+            strict_rvol_warmup=bool(
+                data.get("strict_rvol_warmup", base.strict_rvol_warmup)
+            ),
+            call_breadth_mode=cast(
+                CallBreadthMode, str(data.get("call_breadth_mode", base.call_breadth_mode))
+            ),
+            call_setup_b_min_rvol=float(
+                data.get("call_setup_b_min_rvol", base.call_setup_b_min_rvol)
+            ),
+            call_impulse_lookback_bars=int(raw_imp_lb),
+            call_impulse_min_ret_pct=float(
+                data.get("call_impulse_min_ret_pct", base.call_impulse_min_ret_pct)
+            ),
         )
 
 
@@ -474,6 +626,7 @@ class Layer3Config:
     iv_rank_lookback_sessions: int = 60
     iv_rank_min_periods: int = 20
     max_implied_chart_stop_pct: float | None = None
+    vp_composite_lookback_sessions: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -522,6 +675,14 @@ class Layer3Config:
                 "max_implied_chart_stop_pct must be finite and > 0, "
                 f"got {self.max_implied_chart_stop_pct}"
             )
+        if self.vp_composite_lookback_sessions is not None and (
+            isinstance(self.vp_composite_lookback_sessions, bool)
+            or self.vp_composite_lookback_sessions < 5
+        ):
+            raise ValueError(
+                "vp_composite_lookback_sessions must be int >= 5 when set, "
+                f"got {self.vp_composite_lookback_sessions}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer3Config:
@@ -533,6 +694,13 @@ class Layer3Config:
         raw_max_chart_stop = data.get(
             "max_implied_chart_stop_pct", base.max_implied_chart_stop_pct
         )
+        raw_vp_comp_lb = data.get(
+            "vp_composite_lookback_sessions", base.vp_composite_lookback_sessions
+        )
+        if isinstance(raw_vp_comp_lb, bool):
+            raise ValueError(
+                f"vp_composite_lookback_sessions must be an int or None, got bool {raw_vp_comp_lb}"
+            )
         raw_tiers = data.get("contract_tiers")
         tiers = (
             {
@@ -657,6 +825,9 @@ class Layer3Config:
             max_implied_chart_stop_pct=(
                 float(raw_max_chart_stop) if raw_max_chart_stop is not None else None
             ),
+            vp_composite_lookback_sessions=(
+                int(raw_vp_comp_lb) if raw_vp_comp_lb is not None else None
+            ),
         )
 
 
@@ -726,6 +897,8 @@ class RiskLimitsConfig:
     eod_unlocked_flatten_max_dte: int = 2
     eod_unlocked_morning_hold_min: float = 180.0
     selective_trend_require_wall_magnet: bool = False
+    max_concurrent_same_direction: int | None = None
+    same_bar_symbol_priority: SameBarSymbolPriority = "ALPHABETICAL"
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -823,6 +996,18 @@ class RiskLimitsConfig:
                 "eod_unlocked_morning_hold_min must be finite and >= 0, "
                 f"got {self.eod_unlocked_morning_hold_min}"
             )
+        if self.max_concurrent_same_direction is not None and (
+            isinstance(self.max_concurrent_same_direction, bool)
+            or self.max_concurrent_same_direction < 1
+        ):
+            raise ValueError(
+                "max_concurrent_same_direction must be int >= 1 when set, "
+                f"got {self.max_concurrent_same_direction}"
+            )
+        if self.same_bar_symbol_priority not in ("ALPHABETICAL", "PRIMARY_ORDER"):
+            raise ValueError(
+                f"Invalid same_bar_symbol_priority: {self.same_bar_symbol_priority}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
@@ -831,14 +1016,22 @@ class RiskLimitsConfig:
         optional_float_fields = frozenset(
             {"debit_spread_hard_stop_pct", "single_contract_ratchet_arm_pct"}
         )
+        optional_int_fields = frozenset({"max_concurrent_same_direction"})
         kwargs: dict[str, Any] = {}
         for k, default_val in asdict(base).items():
             if k not in data:
                 kwargs[k] = default_val
             elif k in optional_float_fields:
                 kwargs[k] = float(data[k]) if data[k] is not None else None
+            elif k in optional_int_fields:
+                val = data[k]
+                if val is not None and isinstance(val, bool):
+                    raise ValueError(f"{k} must be an int or None, got bool {val}")
+                kwargs[k] = int(val) if val is not None else None
             elif k == "eod_unlocked_flatten_mode":
                 kwargs[k] = cast(EodUnlockedFlattenMode, str(data[k]))
+            elif k == "same_bar_symbol_priority":
+                kwargs[k] = cast(SameBarSymbolPriority, str(data[k]))
             elif isinstance(default_val, bool):
                 kwargs[k] = bool(data[k])
             elif isinstance(default_val, int):
@@ -916,7 +1109,10 @@ class InstitutionalOptionsConfig:
             "optional_fib_tiebreaker_enabled": self.optional_fib_tiebreaker_enabled,
             "shadow_mode_log_inside_hvn": self.shadow_mode_log_inside_hvn,
             "layer1": asdict(self.layer1),
-            "layer2": asdict(self.layer2),
+            "layer2": {
+                **asdict(self.layer2),
+                "rvol_epoch_reset_dates": list(self.layer2.rvol_epoch_reset_dates),
+            },
             "layer3": {
                 **{k: v for k, v in asdict(self.layer3).items() if k != "contract_tiers"},
                 "contract_tiers": {k: asdict(v) for k, v in self.layer3.contract_tiers.items()},

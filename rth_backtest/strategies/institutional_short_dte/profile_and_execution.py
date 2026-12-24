@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Literal, cast
@@ -20,6 +20,7 @@ from rth_backtest.options.chain_store import (
 )
 from rth_backtest.options.pricing import OptionRight, to_et_timestamp, trading_session_dte
 from rth_backtest.strategies.institutional_short_dte.config import (
+    DailyTrendBias,
     DteTierName,
     ExecutionVehicle,
     InstitutionalOptionsConfig,
@@ -159,6 +160,7 @@ class OpenOptionPosition:
     max_hold_minutes: int | None = None
     dte_trading_at_entry: int | None = None
     profit_ratchet_active: bool = False
+    entry_structure: Literal["long_option", "debit_spread"] | None = None
 
 
 @dataclass(frozen=True)
@@ -584,6 +586,54 @@ class IncrementalVolumeProfile:
             lvn_std_mult=self.lvn_std_mult,
             lvn_percentile=self.lvn_percentile,
         )
+
+    def merge_from(self, other: IncrementalVolumeProfile) -> None:
+        """Merge accumulated bars/buckets from ``other`` into ``self``."""
+        if not other._has_bars:
+            return
+        if not self._has_bars:
+            self._has_bars = True
+            self._min_price = other._min_price
+            self._max_price = other._max_price
+        else:
+            if other._min_price < self._min_price:
+                self._min_price = other._min_price
+            if other._max_price > self._max_price:
+                self._max_price = other._max_price
+        if self._fast_pow2 and other._fast_pow2 and self.bucket_size == other.bucket_size:
+            dst = self._bucket_vols
+            for k, v in other._bucket_vols.items():
+                dst[k] = dst.get(k, 0.0) + v
+            self._doji_bars.extend(other._doji_bars)
+        else:
+            self._raw_highs.extend(other._raw_highs)
+            self._raw_lows.extend(other._raw_lows)
+            self._raw_closes.extend(other._raw_closes)
+            self._raw_vols.extend(other._raw_vols)
+
+
+def merge_incremental_volume_profiles(
+    profiles: Sequence[IncrementalVolumeProfile],
+    *,
+    bucket_size: float = 0.25,
+    value_area_pct: float = 0.70,
+    hvn_std_mult: float = 1.0,
+    lvn_std_mult: float = 0.5,
+    lvn_percentile: float = 25.0,
+    proportional: bool = True,
+) -> VolumeProfile:
+    """Combine multiple ``IncrementalVolumeProfile`` instances into one ``VolumeProfile``."""
+    merged = IncrementalVolumeProfile(
+        bucket_size=bucket_size,
+        value_area_pct=value_area_pct,
+        hvn_std_mult=hvn_std_mult,
+        lvn_std_mult=lvn_std_mult,
+        lvn_percentile=lvn_percentile,
+        proportional=proportional,
+    )
+    for prof in profiles:
+        merged.merge_from(prof)
+    return merged.snapshot()
 
 
 def check_inside_hvn(
@@ -1316,22 +1366,35 @@ def compute_asymmetric_position_size(
     entry_limit_price: float,
     config: InstitutionalOptionsConfig,
     has_gex_wall_magnet: bool = True,
+    effective_daily_bias: DailyTrendBias | None = None,
 ) -> SizingDecision:
     """Compute asymmetric Put/Call integer contract count with Positive-GEX haircut."""
     risk = config.risk
+    bias: DailyTrendBias = (
+        effective_daily_bias if effective_daily_bias is not None else config.daily_trend_bias
+    )
+    eff_wall_magnet = (
+        False
+        if (
+            direction == "PUT"
+            and bias == "BULLISH"
+            and config.layer1.disable_put_wall_magnet_boost_in_bull_trend
+        )
+        else has_gex_wall_magnet
+    )
     base_alloc = risk.put_alloc_pct if direction == "PUT" else risk.call_alloc_pct
     mult = (
         config.layer1.positive_gex_sizing_mult
         if gex_regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
         else 1.0
     )
-    if direction == "PUT" and not has_gex_wall_magnet:
+    if direction == "PUT" and not eff_wall_magnet:
         if gex_regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY"):
             mult = min(mult, risk.dead_zone_put_sizing_mult)
         else:
             mult *= risk.dead_zone_put_sizing_mult
-    if (config.daily_trend_bias == "BEARISH" and direction == "CALL") or (
-        config.daily_trend_bias == "BULLISH" and direction == "PUT"
+    if (bias == "BEARISH" and direction == "CALL") or (
+        bias == "BULLISH" and direction == "PUT"
     ):
         mult *= config.layer1.counter_trend_sizing_mult
     eff_alloc = base_alloc * mult
