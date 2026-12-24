@@ -1,7 +1,7 @@
 # Active Context — rth_open_backtest
 
 ## Repo & Git State
-- **Branch:** `main` (tracking `origin/main`; Wave 4 uncommitted, ready for Gate D commit approval)
+- **Branch:** `main` (tracking `origin/main`; Wave 4 Gate C & `/learn` customization updates recorded)
 - **Latest Milestone:** **Wave 4 Gate C COMPLETE (`NOT PROMOTED — 3/4 Gates`)** — Built `data/ohlcv_5m/RSP_5m.csv` (`32,093`r/`415`s, `2025-04-15..2026-12-09`, HF IEX `1m->5m` + 2 EW proxy days `2026-11-25/27`; `86.19%` `RSP>VWAP` overlap agreement), ran `12×6` disjoint WFA (`walk_forward_short_dte.py`) on real ThetaData `$VIX`, continuous `390d` `C00_uga_control` & consensus `C01_cap1_primary` replays, and wrote `outputs/wave4_wfa_validation_report.md`. Zero `.py`/`pyproject.toml` edits during Gate C.
 
 ## Active Modules & Data

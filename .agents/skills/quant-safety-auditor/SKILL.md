@@ -35,9 +35,9 @@ Act as a cold-eyes, adversarial quantitative systems and security auditor review
 1. Record pre-audit file sizes/timestamps across `rth_backtest/`, `tests/`, root `*.py`, and `.agents/` (excluding `.agents/brain/handoff.md`) for the final read-only proof.
 2. Map the active components in scope:
    - **Config & hygiene:** `pyproject.toml`, `.gitignore`, `.env.example`
-   - **Data & broker sync:** `rth_backtest/bar_store.py`, `rth_backtest/schwab_sync.py`, `download_schwab_5m.py`, `download_thetadata_chains.py`
+   - **Data & broker sync:** `rth_backtest/bar_store.py`, `rth_backtest/schwab_sync.py`, `rth_backtest/thetadata_client.py`, `download_schwab_5m.py`, `download_thetadata_chains.py`, `download_thetadata_ohlcv.py`, `thetadata_cli.py`
    - **Core equities engine & WFA:** `rth_backtest/engine.py`, `rth_backtest/validation.py`, `rth_backtest/analytics.py`, `rth_backtest/visualize.py`, `backtest_rth_reversal.py`, `walk_forward_sweep.py`, `visualize_backtest.py`
-   - **Options pricing, chain cache & short-DTE strategy:** `rth_backtest/options/{pricing,chain_store,execution}.py`, `rth_backtest/strategies/institutional_short_dte/{config,regime,signals,profile_and_execution,telemetry,runner}.py`, `backtest_short_dte_options.py`
+   - **Options pricing, chain cache & short-DTE strategy/WFA:** `rth_backtest/options/{pricing,chain_store,execution}.py`, `rth_backtest/strategies/institutional_short_dte/{config,regime,signals,profile_and_execution,telemetry,runner,walk_forward}.py`, `backtest_short_dte_options.py`, `walk_forward_short_dte.py`
    - **Test suite:** `tests/conftest.py`, `tests/test_*.py`
 
 ---
@@ -69,6 +69,7 @@ Compare `GATE_A_HASH` against `.agents/brain/gateBHandoff.md`, then branch stric
 
 Inspect `pyproject.toml` and changed `.py` files for audit-bypass patterns:
 - `0` suppressions (`# noqa`, `# type: ignore`, `# pyright: ignore`, overly broad `ruff` ignores, or weakened `basedpyright` settings beyond `reportMissingTypeStubs = "none"`).
+- Every root `*.py` module is registered in both `[tool.setuptools].py-modules` and `[tool.basedpyright].include` in `pyproject.toml`.
 - No silent exception swallowing (`except Exception: pass` masking schema, `NaN`, or I/O failures).
 - No hidden `sys.path` mutations or undeclared direct third-party imports missing from `pyproject.toml`.
 
@@ -77,13 +78,13 @@ Inspect `pyproject.toml` and changed `.py` files for audit-bypass patterns:
 ## Phase 2: Broker Credential, OAuth & Data-Feed Safety Audit
 
 Audit downloader/cache modules, `.gitignore`, and `.env.example`:
-1. **Secret & artifact hygiene:** Verify `.gitignore` blocks `.env`, `schwab_token.json`, `data/`, `outputs/`, `*.csv`, `*.png`, `*.html`, `.chain_mmap_cache/`. Confirm zero hardcoded keys, secrets, tokens, or account numbers in tracked files.
-2. **Trace/log & HTTP-error leakage:** Trace every `print()`, logger, and `raise ...` path in `schwab_sync.py`, `download_schwab_5m.py`, and `download_thetadata_chains.py` to confirm `SCHWAB_API_KEY`, `SCHWAB_APP_SECRET`, `THETADATA_API_KEY`, OAuth codes, tokens, and unredacted HTTP 4xx/5xx `response.text` bodies can never leak to stdout or tracebacks.
-3. **Read-only API surface & shared-App-Key OAuth warning:** Confirm zero order-placement or account-mutation calls. Verify missing `token_path` prints a clear shared-App-Key refresh-token rotation warning BEFORE invoking `easy_client(...)`.
+1. **Secret & artifact hygiene:** Verify `.gitignore` blocks `.env`, `schwab_token.json`, `data/`, `outputs/`, `*.csv`, `*.png`, `*.html`, `.chain_mmap_cache/`, `tools/theta_terminal/`. Confirm zero hardcoded keys, secrets, tokens, or account numbers in tracked files.
+2. **Trace/log, HTTP-error & session-UUID leakage:** Trace every `print()`, logger, and `raise ...` path in `schwab_sync.py`, `thetadata_client.py`, `download_schwab_5m.py`, `download_thetadata_chains.py`, `download_thetadata_ohlcv.py`, and `thetadata_cli.py` to confirm `SCHWAB_API_KEY`, `SCHWAB_APP_SECRET`, `THETADATA_API_KEY` (`api_key`), `session_uuid` (raw and URL-encoded, linear-time regex), OAuth codes/tokens, and unredacted HTTP 4xx/5xx bodies never leak, and `--processes > 1` reuses a single `existing_authorized_client` session.
+3. **Read-only API surface & non-OAuth token safety:** Confirm zero order-placement or account-mutation calls, clear shared-App-Key warning before any interactive `easy_client(...)`, and `client_from_token_file` fast-fail on unattended scripted pulls.
 4. **Feed, merge, internals & cache integrity (offline mocks/ephemeral probes):**
    - `100 req/min` monotonic sliding-window rate limit and bounded retries on 429/5xx/network errors.
    - Strict RTH filtering (`need_extended_hours_data=False`, `09:30–15:55` `America/New_York`), duplicate/corrupt OHLCV removal, resilient incremental CSV merging, and uniform UTC (`+00:00`) serialization across DST transitions.
-   - `SIGNED_INTERNAL_SYMBOLS` negative/zero preservation in `bar_store.py` & `schwab_sync.py`.
+   - `SIGNED_INTERNAL_SYMBOLS` negative/zero preservation in `bar_store.py` & `schwab_sync.py`, plus Schwab-priority overlap preservation when merging external OHLCV backfills (`download_thetadata_ohlcv.py`).
    - Parquet CSR `mmap` v2 sidecar cache (`chain_store.py`): schema versioning, custom DTE persistence, and Windows lock-nonce fallback safety without corrupting or leaking temp files.
 
 ---
@@ -98,7 +99,8 @@ Perform BOTH static inspection and dynamic ephemeral `python -c` probes:
    - Signal on closed bar `i` fills at bar `i + 1` open; sizing uses strictly causal pre-entry `volumes[i]`; bar completion settlement (`t + bar_len` or strict `<`) prevents early P&L or concurrency release.
 2. **Institutional Short-DTE Options causality & backward compatibility:**
    - `compute_rolling_multi_anchor_avwaps` derives anchor dates strictly from completed prior sessions (`k=0` uses `d_0` open).
-   - Session-rollover IV Rank (`prior_session_atm_ivs`) rolls strictly at session boundary with zero same-day lookahead.
+   - Session-rollover IV Rank (`prior_session_atm_ivs`) seeds causally from pre-`start_date` chains and rolls strictly at session boundary with zero same-day lookahead; `compute_causal_daily_trend_regime` shifts daily closes by `shift(1)` (invariant to `+/-25%` same-day shocks).
+   - Feed-epoch boundaries (`2026-06-01` IEX-to-SIP) partition 20-session `rvol_5m` and rolling `comp_vp` without cross-scale contamination; `$TICK`, `breadth_5m`, and `N`-bar return lookbacks enforce same-session `bar_date` isolation across overnight gaps and missing-sidecar sessions.
    - Intraday OI/GEX walls/max-pain, volume-profile context, and signal state latches use strictly causal bars up to `i`.
    - `single_contract_ratchet_arm_pct` arms only after non-stopped 5m bar close (`next-bar` active).
    - New opt-in strategy knobs default to backward-compatible legacy behavior; 34-column `TradeTelemetryRecord` schema preserved unless explicitly migrating.
@@ -107,7 +109,7 @@ Perform BOTH static inspection and dynamic ephemeral `python -c` probes:
    - Violently corrupt all bars with `session_date > T` (OHLC `×10`, volume `×100`, NaNs/gaps) — and probe mutating `volumes[i + 1]` on entry bars — then re-run and assert bit-identical outputs `<= T`. Any drift is `CRITICAL` or `HIGH`.
 4. **Walk-Forward Fold Isolation & Precompute Equivalence:**
    - Precomputed features match non-precomputed execution bit-for-bit.
-   - `train_end < test_start`, disjoint OOS (`step_days < test_days` rejected), IS selection never touches OOS dates, independent per-fold portfolio reset, safe WFE (`OOS_cagr / IS_cagr`) on zero/negative IS CAGR.
+   - `train_end < test_start`, disjoint OOS (`step_days < test_days` or overlapping/reversed `QuarterSlice` bounds rejected, unique `candidate_id` enforced), IS selection never touches OOS dates, independent per-fold/per-quarter portfolio reset (`END_OF_BACKTEST` clamped to `< 16:00 ET` RTH bars with zero cross-quarter overnight double-count), and safe WFE on zero/negative IS return.
 
 ---
 
@@ -122,14 +124,14 @@ Inspect line-by-line and run targeted ephemeral `python -c` probes against:
 2. **Options pricing, DTE & short-DTE stop hierarchy:**
    - Black-Scholes `252d` synthetic vs `365d` `calendar_years_to_expiry` parity; Friday `trading_session_dte()` (`Fri -> Mon`) stop/time-gate parity.
    - Stop precedence: `CHART_STOP` / `HARD_PREMIUM_STOP` / `PROFIT_RATCHET_STOP` / `BREAKEVEN_STOP` evaluate before `EOD_UNLOCKED_FLATTEN`, which evaluates before `TIME_STOP` / `MAX_HOLD_FLATTEN`.
-   - Debit-spread leg pricing & `debit_spread_hard_stop_pct`, 1-lot vs multi-lot scaling/breakeven behavior, and DST / zero-volume / half-day / empty-trade / visualizer edge cases.
+   - Debit-spread leg pricing & `debit_spread_hard_stop_pct`, immutable at-entry `entry_structure` (`option_structure`/`instrument`) preservation across mid-trade `RUNNER_LOCK` leg conversions, SQLite `NaN`-RVOL sanitization on warmup trades, 1-lot vs multi-lot scaling/breakeven behavior, and DST / zero-volume / half-day / empty-trade / visualizer edge cases.
 
 ---
 
 ## Phase 5: Test Suite Mutation-Integrity Audit
 
 - Verify every new/modified test genuinely exercises the invariant it claims to prove (no vacuous 0-trade passes or untouched branches).
-- Run in-memory mutation-sensitivity probes via ephemeral `python -c` monkeypatching (never editing files) to confirm key unit tests fail (`AssertionError`) when their underlying production invariant is broken.
+- Run in-memory mutation-sensitivity probes via ephemeral `python -c` monkeypatching (confirming patches bind to live call sites or function `__code__`, never editing files) across high-risk invariants: `shift(1)` removal under **opposing-direction** shocks, same-session `bar_date` removal across overnight gaps, mid-trade `entry_structure` overwrite, `< 16:00 ET` RTH `END_OF_BACKTEST` clamp removal, and WFA overlap/duplicate-ID guards.
 - Catalog high-value regression blind spots.
 
 ---

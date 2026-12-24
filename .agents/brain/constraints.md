@@ -1,7 +1,7 @@
 # Hard Constraints — rth_open_backtest
 
 ## Shared Schwab App Key OAuth Token Rotation Invariant
-- **Rule:** Always reuse `./schwab_token.json` via `--token-path`; NEVER launch a fresh `schwab-py` browser OAuth flow without explicit `"yes"` confirmation in chat.
+- **Rule:** Always reuse `./schwab_token.json` via `--token-path` and inject `schwab.auth.client_from_token_file` (never `easy_client`) in automated/scripted pulls so expired tokens fail fast without launching browser OAuth unless the user gives explicit `"yes"` confirmation in chat.
 - **Break Condition:** Completing browser OAuth rotates the refresh token for the shared App Key and invalidates sibling apps (`schwab_autotrader`, `Stock Analyzer`, `SchwabQuantAndroid`).
 - **Maintenance Tax:** Re-authenticating all sibling Schwab workspaces and Android Keystore vault.
 
@@ -24,3 +24,8 @@
 - **Rule:** Authenticate `ThetaClient` once in `main()` and propagate its `session_uuid` to `--processes > 1` workers via `ThetaClient(existing_authorized_client=...)` (never re-call `ThetaClient(api_key=...)` per worker), redacting both `api_key` and `session_uuid`.
 - **Break Condition:** Per-worker `auth_user` logins revoke sibling workers' and `main()`'s `session_uuid` (`UNAUTHENTICATED`), permanently failing `(N-1)/N` expirations and aborting subsequent symbols.
 - **Maintenance Tax:** Hours of degraded 1-worker throughput, partial symbol backfills, and mandatory retry sweeps.
+
+## Feed-Epoch, Sliced-Warmup & RTH Session-Boundary Invariant
+- **Rule:** Partition rolling volume features (`rvol_5m`, rolling `comp_vp`) across feed-scale boundaries (`2026-06-01` IEX-to-SIP), seed session-rollover state (`prior_session_atm_ivs`) causally before `--start-date`, guard cross-session sidecar/impulse lookbacks (`$TICK`, `breadth_5m`, `N`-bar returns) by `bar_date`, clamp `END_OF_BACKTEST` flattens to `< 16:00 ET` RTH bars, and preserve immutable at-entry `entry_structure` across mid-trade `RUNNER_LOCK` leg mutations.
+- **Break Condition:** Cross-feed `~35x` RVOL spikes, unseeded `None` IV Rank on sliced/WFA windows, overnight-gap or post-close (`20:00 ET`) price leakage, or winning single-leg runners misattributed to `debit_spread`.
+- **Maintenance Tax:** Invalidated OOT/WFA attribution, survivorship-biased option-structure splits, and full multi-quarter backtest re-runs.
