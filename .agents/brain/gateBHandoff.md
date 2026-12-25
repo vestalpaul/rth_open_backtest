@@ -1,20 +1,25 @@
-# Gate B Handoff — Wave 4 Remediation Re-Audit (`MED-W4-1/2`, `LOW-W4-1/2/3a/3b`)
+# Gate B Handoff — Wave 6B Equities Isolation, Date Slicing, Modified-Sharpe WFA & 2-Sleeve Combiner
 
-- **Gate B Mode:** `Mode A: Full Quant & Mutation Audit (Wave 4 Remediation Re-Audit)`
-- **GATE_A_HASH:** `GATE_A_HASH=E0AC6B40D21E4AD313B02C5F1F18A0CD6A4D0A5AF80214C5C28E64FD2ECE24BB FILES=40`
-- **Gate A Stamp (Python 3.14.9, `.venv`):** `39` `.py` files, `0` suppressions, `ruff check --no-cache .` `0` errors, `basedpyright` `0 errors, 0 warnings, 0 notes`, `pytest -v` `108/108 PASS` (`232.18s`, 3 upstream deprecation warnings).
-- **Prior Findings Addressed:** `MED-W4-1` (`M2` `-25%` crash + intraday crash), `MED-W4-2` (`M5` cross-session `N`-bar + 5-session `breadth_5m` replay), `LOW-W4-1` (duplicate/blank `candidate_id` guard), `LOW-W4-2` (`NaN` RVOL SQLite `0.0` round-trip), `LOW-W4-3a` (compact 2×3 CLI fixture, `72->6` runs), `LOW-W4-3b` (`END_OF_BACKTEST` RTH clamp).
-- **Backward Compatibility:** Strategy/risk defaults & 34-col `TradeTelemetryRecord` schema unchanged; zero OAuth/secret access; `108/108` tests preserved.
+- **Gate B Mode:** `Mode A: Full Quant & Mutation Audit`
+- **GATE_A_HASH:** `GATE_A_HASH=51FC3F66784E2A5B13B55F9AAE33E17FA83BAC5F8FD6E61C4F0A5CBAF85ED16E FILES=42`
+- **Gate A Stamp (Py 3.14.9, `.venv`):** `41` `.py` files, `0` suppressions, `ruff check --no-cache .` `0` errors, `basedpyright` `0 errors, 0 warnings, 0 notes`, `pytest -v` `120/120 PASS` (`602.72s`, 3 upstream deprecation warnings).
+- **Backward Compatibility:** All defaults (`exclude_internals=False`, `start_date=None`, `end_date=None`, `use_modified_sharpe=False`) preserve legacy behavior; `116/116` pre-existing tests pass unchanged + `4` new Wave 6B tests (`120/120`); `10/10` root `.py` modules registered in `pyproject.toml`.
 
-## Protected Critical-Path Files Touched
-- `rth_backtest/strategies/institutional_short_dte/runner.py` (`L2667-L2676`): clamp `END_OF_BACKTEST` flatten to final RTH bar via `sym_5m_arrays[sym].is_rth` (fallback `len(df5) - 1`).
-- `rth_backtest/strategies/institutional_short_dte/walk_forward.py` (`L93-L108`, `L417-L422`, `L562-L598`): add & enforce `validate_unique_candidates` in `evaluate_candidates_by_quarter` and `run_short_dte_walk_forward`.
+## Modified & New Files (`path:line` Ranges)
+- `rth_backtest/bar_store.py`: `L56-L88,L422,L462-L463` (`is_market_internal_symbol`, `resolve_symbol_list`, `load_universe(exclude_internals=False)`)
+- `rth_backtest/analytics.py`: `L567-L583` (`compute_modified_sharpe_from_daily_returns`)
+- `rth_backtest/engine.py`: `L10,L291-L316,L908-L1026` (`validate_session_date_bounds`, `PreparedBacktestUniverse` causal date slicing)
+- `rth_backtest/validation.py`: `L5,L20-L27,L46-L88,L216-L505` (`WalkForwardConfig.use_modified_sharpe`, `ValidationSuite` date bounds, Modified Sharpe ranking, `mod_sharpe_ratio`/`is_mod_sharpe`/`oos_mod_sharpe`)
+- `rth_backtest/portfolio_combine.py` (`[NEW]`, `538` lines): `AlignmentMode`, `SleeveSpec`, `CombinedPortfolioResult`, `combine_portfolio_sleeves`, `load_sleeve_from_dir`
+- `backtest_rth_reversal.py`: `L22,L35,L43,L113-L141,L183-L196`; `walk_forward_sweep.py`: `L11-L17,L37,L95-L128,L135-L174`
+- `combine_portfolio_sleeves.py` (`[NEW]`, `114` lines): thin CLI + `--render-tearsheet`; `pyproject.toml`: `L36,L66`; `tests/test_validation.py`: `L6-L39,L138-L666` (4 orthogonal Wave 6B tests)
 
-## Supporting Modified Ranges
-- `rth_backtest/strategies/institutional_short_dte/__init__.py` (`L129`, `L244`): export `validate_unique_candidates`.
-- `tests/test_institutional_short_dte.py` (`L11`, `L15`, `L85`, `L96`, `L5917-L5946`, `L6046-L6054`, `L6131-L6147`, `L6188-L6475`, `L6546-L6771`): close `MED-W4-1`, `MED-W4-2`, `LOW-W4-1`, `LOW-W4-2`, `LOW-W4-3a`, `LOW-W4-3b`.
-
-## Key Audit Focus (`M1..M10` — `10/10` Mutation Kill Verification)
-1. **`M2` (`MED-W4-1`):** Opposing `-25%` crash on `target_d` asserts `trend_crash[target_d] == "BULLISH"` & `days[23] == "BEARISH"`, plus intraday `>= 14:00 ET` `-25%` crash keeps `BULL_TREND_PUT_SETUP_A_BLOCKED` firing.
-2. **`M5` (`MED-W4-2`):** Direct `_same_session_nbar_return` boundary unit test + 5-session (`d0..d4`) `BREADTH_ETF_VWAP` replay (`+100%` `d1` gap & falling bars, omitted `d2` breadth, real `d3` `CALL` entry, `d4` corruption without `end_date` truncation).
-3. **`M9` (`LOW-W4-3b`) & `M10` (`LOW-W4-1`):** `19:55 ET` sentinel (`999.0`) on `3_5_DTE` `END_OF_BACKTEST` clamps exit to `16:00:00 ET` & `spot_exit < 900.0`; duplicate/blank `candidate_id`s raise `ValueError` in both WFA entrypoints; `LOW-W4-2` reloads `rvol_5m_at_entry == 0.0` from SQLite; `LOW-W4-3a` CLI fixture asserts non-empty folds/summaries.
+## Key Audit Focus (`M1..M8`)
+- `M1`: `is_market_internal_symbol` / `exclude_internals=True` omission (`$VIX` or `$TICK` leaking into unscoped universe loads in `bar_store.py`)
+- `M2`: Pre-`start_date` feature truncation in `PreparedBacktestUniverse` (computing `prepare_features` on sliced bars instead of full warmup history in `engine.py`)
+- `M3`: Post-`end_date` candidate/date leak in `PreparedBacktestUniverse` or `ValidationSuite` (`engine.py` / `validation.py`)
+- `M4`: Raw `sharpe_ratio` (`mean / std`) used instead of `compute_modified_sharpe_from_daily_returns` (`mean * std` when `mean < 0`) when `use_modified_sharpe=True` (`analytics.py` / `validation.py`)
+- `M5`: Missing `weight` scaling on `daily_pnl` or `initial_capital` breaking dollar conservation in `combine_portfolio_sleeves` (`portfolio_combine.py`)
+- `M6`: `"intersection"` vs `"union"` date-set mixup or duplicate `session_date` silently accepted in `SleeveSpec` (`portfolio_combine.py`)
+- `M7`: Previous-day vs current-day compounding denominator (`pnl / equity` instead of `pnl / prev_equity`) in combined `daily_return` (`portfolio_combine.py`)
+- `M8`: `--tickers-file` ignored in `backtest_rth_reversal.py` or `walk_forward_sweep.py`

@@ -7,6 +7,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -285,6 +286,32 @@ def prepare_features(df: pd.DataFrame, cfg: StrategyConfig | None = None) -> pd.
 
     feat["valid_session"] = feat["atr14"].notna() & feat["rth_open"].notna()
     return feat
+
+
+def validate_session_date_bounds(
+    start_date: str | None,
+    end_date: str | None,
+) -> tuple[str | None, str | None]:
+    """Validate optional ISO ``YYYY-MM-DD`` bounds and enforce ``start_date <= end_date``."""
+
+    def _norm(value: str | None, label: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{label} must be a YYYY-MM-DD string or None")
+        s = value.strip()
+        if len(s) != 10:
+            raise ValueError(f"{label} must be formatted as YYYY-MM-DD, got '{value}'")
+        norm = date.fromisoformat(s).isoformat()
+        if norm != s:
+            raise ValueError(f"{label} must be formatted as YYYY-MM-DD, got '{value}'")
+        return norm
+
+    s_norm = _norm(start_date, "start_date")
+    e_norm = _norm(end_date, "end_date")
+    if s_norm is not None and e_norm is not None and s_norm > e_norm:
+        raise ValueError(f"start_date must be <= end_date (got {s_norm} > {e_norm})")
+    return s_norm, e_norm
 
 
 def get_valid_session_dates(universe: Mapping[str, pd.DataFrame]) -> list[str]:
@@ -878,19 +905,36 @@ class PreparedBacktestUniverse:
             self._valid_dates_cache[key] = get_valid_session_dates(feat_map)
         return self._feature_cache[key]
 
-    def valid_session_dates(self, cfg: StrategyConfig | None = None) -> list[str]:
-        """Return sorted post-warmup trading session dates for ``cfg.feature_key``."""
+    def valid_session_dates(
+        self,
+        cfg: StrategyConfig | None = None,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[str]:
+        """Return sorted post-warmup session dates for ``cfg.feature_key``, optionally sliced."""
+        s_norm, e_norm = validate_session_date_bounds(start_date, end_date)
         resolved = self._resolve_cfg(cfg)
         self.get_features(resolved)
-        return list(self._valid_dates_cache[resolved.feature_key])
+        dates = self._valid_dates_cache[resolved.feature_key]
+        if s_norm is None and e_norm is None:
+            return list(dates)
+        return [
+            d
+            for d in dates
+            if (s_norm is None or d >= s_norm) and (e_norm is None or d <= e_norm)
+        ]
 
     def generate_candidates(
         self,
         cfg: StrategyConfig | None = None,
         *,
         p_cfg: PortfolioConfig | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> list[TradeRecord]:
-        """Generate all candidate trades across the universe using cached causal features."""
+        """Generate candidate trades using full causal warmup, then slice to date bounds."""
+        s_norm, e_norm = validate_session_date_bounds(start_date, end_date)
         resolved = self._resolve_cfg(cfg)
         feat_map = self.get_features(resolved)
         max_notional = (
@@ -910,7 +954,14 @@ class PreparedBacktestUniverse:
                     max_notional=max_notional,
                 )
             )
-        return all_candidates
+        if s_norm is None and e_norm is None:
+            return all_candidates
+        return [
+            c
+            for c in all_candidates
+            if (s_norm is None or c.session_date >= s_norm)
+            and (e_norm is None or c.session_date <= e_norm)
+        ]
 
     def evaluate_candidates(
         self,
@@ -919,17 +970,34 @@ class PreparedBacktestUniverse:
         *,
         session_dates: Sequence[str] | None = None,
         cfg: StrategyConfig | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> PortfolioResult:
         """Apply portfolio constraints and couple ``peak_concurrent`` into analytics."""
+        s_norm, e_norm = validate_session_date_bounds(start_date, end_date)
         resolved_p = p_cfg or PortfolioConfig()
         if cfg is not None:
             self._resolve_cfg(cfg)
-        dates = (
-            list(session_dates)
-            if session_dates is not None
-            else self.valid_session_dates(cfg)
+        if session_dates is not None:
+            dates = [
+                str(d)
+                for d in session_dates
+                if (s_norm is None or str(d) >= s_norm) and (e_norm is None or str(d) <= e_norm)
+            ]
+        else:
+            dates = self.valid_session_dates(cfg, start_date=s_norm, end_date=e_norm)
+        if s_norm is not None or e_norm is not None:
+            filtered_candidates = [
+                c
+                for c in candidates
+                if (s_norm is None or c.session_date >= s_norm)
+                and (e_norm is None or c.session_date <= e_norm)
+            ]
+        else:
+            filtered_candidates = list(candidates)
+        accepted, rejected, peak_concurrent = apply_portfolio_constraints(
+            filtered_candidates, resolved_p
         )
-        accepted, rejected, peak_concurrent = apply_portfolio_constraints(candidates, resolved_p)
         return compute_portfolio_analytics(
             accepted=accepted,
             rejected=rejected,
@@ -942,12 +1010,20 @@ class PreparedBacktestUniverse:
         self,
         cfg: StrategyConfig | None = None,
         p_cfg: PortfolioConfig | None = None,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> PortfolioResult:
         """Run end-to-end candidate generation, portfolio constraints, and analytics."""
+        s_norm, e_norm = validate_session_date_bounds(start_date, end_date)
         resolved = self._resolve_cfg(cfg)
         resolved_p = p_cfg or PortfolioConfig()
-        candidates = self.generate_candidates(resolved, p_cfg=resolved_p)
-        return self.evaluate_candidates(candidates, resolved_p, cfg=resolved)
+        candidates = self.generate_candidates(
+            resolved, p_cfg=resolved_p, start_date=s_norm, end_date=e_norm
+        )
+        return self.evaluate_candidates(
+            candidates, resolved_p, cfg=resolved, start_date=s_norm, end_date=e_norm
+        )
 
 
 def generate_universe_candidates(

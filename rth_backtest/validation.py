@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import product
@@ -16,9 +17,14 @@ from rth_backtest.analytics import (
     PortfolioResult,
     RejectedTradeRecord,
     TradeRecord,
+    compute_modified_sharpe_from_daily_returns,
     compute_portfolio_analytics,
 )
-from rth_backtest.engine import PreparedBacktestUniverse, StrategyConfig
+from rth_backtest.engine import (
+    PreparedBacktestUniverse,
+    StrategyConfig,
+    validate_session_date_bounds,
+)
 
 MIN_DISP_GRID: tuple[float, ...] = (0.20, 0.25, 0.30, 0.35)
 MIN_RVOL_GRID: tuple[float, ...] = (1.25, 1.50, 1.75, 2.00)
@@ -37,8 +43,21 @@ class WalkForwardConfig:
     step_days: int = 20
     anchored: bool = False
     min_is_trades: int = 10
+    use_modified_sharpe: bool = False
 
     def __post_init__(self) -> None:
+        for field_name, val in (
+            ("train_days", self.train_days),
+            ("test_days", self.test_days),
+            ("step_days", self.step_days),
+            ("min_is_trades", self.min_is_trades),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{field_name} must be an integer (not bool)")
+        if not isinstance(self.anchored, bool):
+            raise ValueError("anchored must be a bool")
+        if not isinstance(self.use_modified_sharpe, bool):
+            raise ValueError("use_modified_sharpe must be a bool")
         if self.train_days <= 0 or self.test_days <= 0 or self.step_days <= 0:
             raise ValueError("train_days, test_days, and step_days must be positive integers")
         if self.step_days < self.test_days:
@@ -47,6 +66,24 @@ class WalkForwardConfig:
             )
         if self.min_is_trades < 0:
             raise ValueError("min_is_trades must be non-negative")
+
+
+def _score_sharpe_key(val: float, *, modified: bool) -> float:
+    """Return a deterministic rounded Sharpe ranking key."""
+    if not math.isfinite(val):
+        return 0.0
+    if modified and val < 0.0:
+        return float(f"{val:.4g}")
+    return round(val, 4)
+
+
+def _result_modified_sharpe(res: PortfolioResult) -> float:
+    """Compute Israelsen Modified Sharpe from a ``PortfolioResult`` equity curve."""
+    if res.equity_curve.empty or "daily_return" not in res.equity_curve.columns:
+        return 0.0
+    return compute_modified_sharpe_from_daily_returns(
+        res.equity_curve["daily_return"].to_numpy(dtype=float)
+    )
 
 
 def build_sensitivity_configs(base_cfg: StrategyConfig | None = None) -> list[StrategyConfig]:
@@ -176,10 +213,15 @@ class ValidationSuite:
         *,
         grid_configs: Sequence[StrategyConfig] | None = None,
         sweep_options: bool = False,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> None:
+        s_norm, e_norm = validate_session_date_bounds(start_date, end_date)
         self.prepared_universe = prepared_universe
         self.base_cfg = base_cfg or StrategyConfig(timeframe=prepared_universe.timeframe)
         self.p_cfg = p_cfg or PortfolioConfig()
+        self.start_date: str | None = s_norm
+        self.end_date: str | None = e_norm
         if grid_configs is not None:
             self.grid_configs: list[StrategyConfig] = list(grid_configs)
         elif sweep_options:
@@ -191,7 +233,10 @@ class ValidationSuite:
     def _get_candidates(self, cfg: StrategyConfig) -> list[TradeRecord]:
         if cfg not in self._candidate_cache:
             self._candidate_cache[cfg] = self.prepared_universe.generate_candidates(
-                cfg, p_cfg=self.p_cfg
+                cfg,
+                p_cfg=self.p_cfg,
+                start_date=self.start_date,
+                end_date=self.end_date,
             )
         return self._candidate_cache[cfg]
 
@@ -207,6 +252,8 @@ class ValidationSuite:
             self.p_cfg,
             session_dates=session_dates,
             cfg=cfg,
+            start_date=self.start_date,
+            end_date=self.end_date,
         )
 
     def run_sensitivity_sweep(
@@ -221,7 +268,13 @@ class ValidationSuite:
         rows: list[dict[str, float | int | str]] = []
         for cfg in configs:
             candidates = self._get_candidates(cfg)
-            res = self.prepared_universe.evaluate_candidates(candidates, self.p_cfg, cfg=cfg)
+            res = self.prepared_universe.evaluate_candidates(
+                candidates,
+                self.p_cfg,
+                cfg=cfg,
+                start_date=self.start_date,
+                end_date=self.end_date,
+            )
             s = res.summary
             rows.append(
                 {
@@ -243,6 +296,7 @@ class ValidationSuite:
                     "total_return_pct": s.total_return_pct,
                     "cagr_pct": s.cagr_pct,
                     "sharpe_ratio": s.sharpe_ratio,
+                    "mod_sharpe_ratio": _result_modified_sharpe(res),
                     "sortino_ratio": s.sortino_ratio,
                     "calmar_ratio": s.calmar_ratio,
                     "max_drawdown_pct": s.max_drawdown_pct,
@@ -279,7 +333,12 @@ class ValidationSuite:
                 slippage_atr_mult=self.base_cfg.slippage_atr_mult * mult,
                 options=stressed_opt,
             )
-            res = self.prepared_universe.run(stressed_cfg, self.p_cfg)
+            res = self.prepared_universe.run(
+                stressed_cfg,
+                self.p_cfg,
+                start_date=self.start_date,
+                end_date=self.end_date,
+            )
             s = res.summary
             rows.append(
                 {
@@ -305,28 +364,51 @@ class ValidationSuite:
         wf_cfg: WalkForwardConfig,
     ) -> tuple[StrategyConfig, PortfolioResult]:
         """Unified fold scorer: qualified >= min_is_trades -> fallback_nonempty -> baseline."""
-        qualified: list[tuple[float, float, StrategyConfig, PortfolioResult]] = []
-        fallback_nonempty: list[tuple[float, float, StrategyConfig, PortfolioResult]] = []
+        qualified: list[tuple[float, float, int, StrategyConfig, PortfolioResult]] = []
+        fallback_nonempty: list[tuple[float, float, int, StrategyConfig, PortfolioResult]] = []
 
-        for cfg in configs:
+        for idx, cfg in enumerate(configs):
             is_res = self._evaluate_subset(cfg, train_dates)
             is_trades = is_res.summary.trades
             is_sharpe = is_res.summary.sharpe_ratio
+            is_mod_sharpe = _result_modified_sharpe(is_res)
             is_pnl = is_res.summary.net_pnl
 
             if is_trades >= wf_cfg.min_is_trades:
-                qualified.append((is_sharpe, is_pnl, cfg, is_res))
+                if wf_cfg.use_modified_sharpe:
+                    qualified.append(
+                        (
+                            _score_sharpe_key(is_mod_sharpe, modified=True),
+                            round(is_pnl, 2),
+                            -idx,
+                            cfg,
+                            is_res,
+                        )
+                    )
+                else:
+                    qualified.append((is_sharpe, is_pnl, -idx, cfg, is_res))
             elif is_trades > 0:
-                fallback_nonempty.append((is_pnl, is_sharpe, cfg, is_res))
+                if wf_cfg.use_modified_sharpe:
+                    fallback_nonempty.append(
+                        (
+                            round(is_pnl, 2),
+                            _score_sharpe_key(is_mod_sharpe, modified=True),
+                            -idx,
+                            cfg,
+                            is_res,
+                        )
+                    )
+                else:
+                    fallback_nonempty.append((is_pnl, is_sharpe, -idx, cfg, is_res))
 
         if qualified:
-            qualified.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            _, _, best_cfg, best_is_res = qualified[0]
+            qualified.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            _, _, _, best_cfg, best_is_res = qualified[0]
             return best_cfg, best_is_res
 
         if fallback_nonempty:
-            fallback_nonempty.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            _, _, best_cfg, best_is_res = fallback_nonempty[0]
+            fallback_nonempty.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            _, _, _, best_cfg, best_is_res = fallback_nonempty[0]
             return best_cfg, best_is_res
 
         baseline_cfg = self.base_cfg if self.base_cfg in configs else configs[0]
@@ -344,7 +426,11 @@ class ValidationSuite:
         if not configs:
             raise ValueError("grid_configs must not be empty")
 
-        session_dates = self.prepared_universe.valid_session_dates(self.base_cfg)
+        session_dates = self.prepared_universe.valid_session_dates(
+            self.base_cfg,
+            start_date=self.start_date,
+            end_date=self.end_date,
+        )
         folds = build_walk_forward_folds(session_dates, wf_cfg)
 
         fold_rows: list[dict[str, float | int | str]] = []
@@ -383,10 +469,12 @@ class ValidationSuite:
                     "selected_target_delta": best_cfg.options.primary_target_delta,
                     "is_trades": best_is_res.summary.trades,
                     "is_sharpe": best_is_res.summary.sharpe_ratio,
+                    "is_mod_sharpe": _result_modified_sharpe(best_is_res),
                     "is_cagr_pct": is_cagr,
                     "is_net_pnl": best_is_res.summary.net_pnl,
                     "oos_trades": oos_res.summary.trades,
                     "oos_sharpe": oos_res.summary.sharpe_ratio,
+                    "oos_mod_sharpe": _result_modified_sharpe(oos_res),
                     "oos_cagr_pct": oos_cagr,
                     "oos_net_pnl": oos_res.summary.net_pnl,
                     "oos_max_dd_pct": oos_res.summary.max_drawdown_pct,
@@ -409,7 +497,12 @@ class ValidationSuite:
 
     def run_all(self, wf_cfg: WalkForwardConfig | None = None) -> ValidationSuiteResult:
         """Execute baseline, sensitivity sweep, friction stress test, and disjoint WFA."""
-        baseline = self.prepared_universe.run(self.base_cfg, self.p_cfg)
+        baseline = self.prepared_universe.run(
+            self.base_cfg,
+            self.p_cfg,
+            start_date=self.start_date,
+            end_date=self.end_date,
+        )
         grid_df = self.run_sensitivity_sweep()
         stress_df = self.run_friction_stress_test()
         folds_df, stitched_oos = self.run_walk_forward(wf_cfg=wf_cfg)

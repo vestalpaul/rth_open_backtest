@@ -8,8 +8,13 @@ from pathlib import Path
 from typing import cast
 
 from rth_backtest.analytics import PortfolioConfig
-from rth_backtest.bar_store import RthBarStore
-from rth_backtest.engine import ENGINE_TIMEFRAMES, PreparedBacktestUniverse, StrategyConfig
+from rth_backtest.bar_store import RthBarStore, resolve_symbol_list
+from rth_backtest.engine import (
+    ENGINE_TIMEFRAMES,
+    PreparedBacktestUniverse,
+    StrategyConfig,
+    validate_session_date_bounds,
+)
 from rth_backtest.options import (
     INSTRUMENT_TYPES,
     HistoricalChainFileAdapter,
@@ -29,6 +34,7 @@ from rth_backtest.validation import (
     build_sensitivity_configs,
     build_walk_forward_folds,
 )
+from rth_backtest.visualize import generate_tearsheets
 
 __all__ = [
     "FRICTION_MULTIPLIERS",
@@ -86,13 +92,52 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional historical option chain CSV/Parquet directory.",
     )
+    parser.add_argument(
+        "--tickers",
+        nargs="+",
+        default=None,
+        help="Optional explicit ticker symbols to load.",
+    )
+    parser.add_argument(
+        "--tickers-file",
+        type=Path,
+        default=None,
+        help="Optional file containing one ticker symbol per line (# comments ignored).",
+    )
+    parser.add_argument(
+        "--start-date",
+        type=str,
+        default=None,
+        help="Optional inclusive evaluation start date (YYYY-MM-DD); warmup remains causal.",
+    )
+    parser.add_argument(
+        "--end-date",
+        type=str,
+        default=None,
+        help="Optional inclusive evaluation end date (YYYY-MM-DD).",
+    )
+    parser.add_argument(
+        "--modified-sharpe",
+        action="store_true",
+        help="Rank qualified IS folds using Israelsen (2005) Modified Sharpe.",
+    )
+    parser.add_argument(
+        "--render-tearsheet",
+        action="store_true",
+        help="Render PNG and HTML tearsheets after saving validation artifacts.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint running baseline, 48-combo sweep, friction stress test, and WFA."""
     args = parse_args(argv)
-    universe = RthBarStore(args.data_dir, timeframe=args.timeframe, rth_only=True).load_universe()
+    start_date, end_date = validate_session_date_bounds(args.start_date, args.end_date)
+    symbols = resolve_symbol_list(args.tickers, args.tickers_file)
+    universe = RthBarStore(args.data_dir, timeframe=args.timeframe, rth_only=True).load_universe(
+        symbols,
+        exclude_internals=(symbols is None),
+    )
     opt_cfg = OptionsConfig(
         instrument=cast(InstrumentType, args.instrument),
         dte_days=int(args.dte_days),
@@ -109,6 +154,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         step_days=args.step_days,
         anchored=args.anchored,
         min_is_trades=args.min_is_trades,
+        use_modified_sharpe=bool(args.modified_sharpe),
     )
 
     chain_port = HistoricalChainFileAdapter(args.chain_dir) if args.chain_dir is not None else None
@@ -118,9 +164,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_cfg=base_cfg,
         p_cfg=p_cfg,
         sweep_options=bool(args.sweep_options),
+        start_date=start_date,
+        end_date=end_date,
     )
     result = suite.run_all(wf_cfg=wf_cfg)
-    result.to_artifacts().save(args.out_dir)
+    artifacts = result.to_artifacts()
+    artifacts.save(args.out_dir)
+    if args.render_tearsheet:
+        generate_tearsheets(args.out_dir, artifacts)
 
     oos_s = result.stitched_oos.summary
     top_sharpe = float(result.sensitivity_grid["sharpe_ratio"].iloc[0])

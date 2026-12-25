@@ -53,6 +53,39 @@ def is_signed_internal_symbol(symbol: str) -> bool:
     return symbol.strip().upper() in SIGNED_INTERNAL_SYMBOLS
 
 
+def is_market_internal_symbol(symbol: str) -> bool:
+    """Return True when ``symbol`` is a market internal or index sidecar (e.g. ``$VIX``)."""
+    return symbol.strip().startswith("$") or is_signed_internal_symbol(symbol)
+
+
+def resolve_symbol_list(
+    tickers: Sequence[str] | None,
+    tickers_file: Path | None,
+) -> list[str] | None:
+    """Resolve an explicit ticker list from CLI args or a newline-delimited ticker file."""
+    if tickers is not None:
+        resolved = list(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
+        if not resolved:
+            raise ValueError("tickers must contain at least one non-empty symbol")
+        return resolved
+
+    if tickers_file is not None:
+        path = Path(tickers_file)
+        if not path.is_file():
+            raise FileNotFoundError(f"Tickers file not found: {path}")
+        symbols: list[str] = []
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            cleaned = raw_line.split("#", 1)[0].strip().upper()
+            if cleaned:
+                symbols.append(cleaned)
+        deduped = list(dict.fromkeys(symbols))
+        if not deduped:
+            raise ValueError(f"No valid ticker symbols found in {path}")
+        return deduped
+
+    return None
+
+
 def validate_timeframe(timeframe: str) -> Timeframe:
     """Validate and narrow a timeframe string to a supported RTH/daily timeframe."""
     if timeframe not in SUPPORTED_TIMEFRAMES:
@@ -386,6 +419,7 @@ class RthBarStore:
         *,
         resample_from: Timeframe | None = None,
         tz: tzinfo = UTC,
+        exclude_internals: bool = False,
     ) -> dict[str, pd.DataFrame]:
         """Load universe OHLCV DataFrames, optionally resampling from ``resample_from``."""
         if not self.data_dir.exists():
@@ -425,6 +459,8 @@ class RthBarStore:
         universe = {}
         for path in csv_files:
             sym = path.stem.removesuffix(f"_{source_tf}").upper()
+            if exclude_internals and is_market_internal_symbol(sym):
+                continue
             df = self.load_symbol(sym, timeframe=source_tf, tz=tz)
             if df.empty:
                 continue

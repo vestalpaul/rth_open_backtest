@@ -19,7 +19,7 @@ from rth_backtest.analytics import (
     compute_portfolio_analytics,
     trades_to_dataframe,
 )
-from rth_backtest.bar_store import ET_TZ, RthBarStore
+from rth_backtest.bar_store import ET_TZ, RthBarStore, resolve_symbol_list
 from rth_backtest.engine import (
     ENGINE_TIMEFRAMES,
     EngineTimeframe,
@@ -32,6 +32,7 @@ from rth_backtest.engine import (
     prepare_features,
     run_portfolio_backtest,
     run_ticker_backtest,
+    validate_session_date_bounds,
 )
 from rth_backtest.options import (
     INSTRUMENT_TYPES,
@@ -39,6 +40,7 @@ from rth_backtest.options import (
     InstrumentType,
     OptionsConfig,
 )
+from rth_backtest.visualize import generate_tearsheets
 
 __all__ = [
     "ET_TZ",
@@ -108,6 +110,35 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional historical option chain CSV/Parquet directory.",
     )
+    parser.add_argument(
+        "--tickers",
+        nargs="+",
+        default=None,
+        help="Optional explicit ticker symbols to load.",
+    )
+    parser.add_argument(
+        "--tickers-file",
+        type=Path,
+        default=None,
+        help="Optional file containing one ticker symbol per line (# comments ignored).",
+    )
+    parser.add_argument(
+        "--start-date",
+        type=str,
+        default=None,
+        help="Optional inclusive evaluation start date (YYYY-MM-DD); warmup remains causal.",
+    )
+    parser.add_argument(
+        "--end-date",
+        type=str,
+        default=None,
+        help="Optional inclusive evaluation end date (YYYY-MM-DD).",
+    )
+    parser.add_argument(
+        "--render-tearsheet",
+        action="store_true",
+        help="Render PNG and HTML tearsheets after saving backtest artifacts.",
+    )
     return parser.parse_args(argv)
 
 
@@ -149,12 +180,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         options=opt_cfg,
     )
 
+    start_date, end_date = validate_session_date_bounds(args.start_date, args.end_date)
+    symbols = resolve_symbol_list(args.tickers, args.tickers_file)
     p_cfg = PortfolioConfig(initial_capital=args.initial_capital)
     chain_port = HistoricalChainFileAdapter(args.chain_dir) if args.chain_dir is not None else None
-    universe = RthBarStore(args.data_dir, timeframe=cfg.timeframe, rth_only=True).load_universe()
+    universe = RthBarStore(args.data_dir, timeframe=cfg.timeframe, rth_only=True).load_universe(
+        symbols,
+        exclude_internals=(symbols is None),
+    )
     prepared = PreparedBacktestUniverse(universe, timeframe=cfg.timeframe, chain_port=chain_port)
-    result = prepared.run(cfg, p_cfg)
-    BacktestArtifacts.from_portfolio_result(result).save(args.out_dir)
+    result = prepared.run(cfg, p_cfg, start_date=start_date, end_date=end_date)
+    artifacts = BacktestArtifacts.from_portfolio_result(result)
+    artifacts.save(args.out_dir)
+    if args.render_tearsheet:
+        generate_tearsheets(args.out_dir, artifacts)
 
     s = result.summary
     print(

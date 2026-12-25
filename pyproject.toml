@@ -33,6 +33,7 @@ py-modules = [
     "download_thetadata_chains",
     "download_thetadata_ohlcv",
     "thetadata_cli",
+    "combine_portfolio_sleeves",
 ]
 
 [tool.setuptools.packages.find]
@@ -62,6 +63,7 @@ include = [
     "download_thetadata_chains.py",
     "download_thetadata_ohlcv.py",
     "thetadata_cli.py",
+    "combine_portfolio_sleeves.py",
     "tests",
 ]
 exclude = [".venv", "**/__pycache__"]

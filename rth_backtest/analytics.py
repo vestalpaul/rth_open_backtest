@@ -564,6 +564,23 @@ def compute_kpis_from_frames(
     )
 
 
+def compute_modified_sharpe_from_daily_returns(daily_returns: np.ndarray) -> float:
+    """Compute annualized Israelsen (2005) Modified Sharpe Ratio from daily returns."""
+    raw = np.asarray(daily_returns, dtype=float).ravel()
+    arr = raw[np.isfinite(raw)]
+    if len(arr) < 2:
+        return 0.0
+    std_ret = float(np.std(arr, ddof=1))
+    if not math.isfinite(std_ret) or std_ret <= 0.0:
+        return 0.0
+    mean_ret = float(np.mean(arr))
+    if not math.isfinite(mean_ret):
+        return 0.0
+    if mean_ret >= 0.0:
+        return float(math.sqrt(252.0) * mean_ret / std_ret)
+    return float(math.sqrt(252.0) * (mean_ret * std_ret))
+
+
 def pivot_sensitivity_grid(
     grid_df: pd.DataFrame,
     vwap_mode: VwapMode,
