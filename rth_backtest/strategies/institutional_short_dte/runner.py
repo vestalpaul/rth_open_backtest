@@ -1882,7 +1882,14 @@ class InstitutionalShortDteRunner:
                             del active_positions[sym]
                             continue
 
-                    arm_pct = self.config.risk.single_contract_ratchet_arm_pct
+                    arm_pct = (
+                        self.config.risk.call_single_contract_ratchet_arm_pct
+                        if (
+                            act.position.direction == "CALL"
+                            and self.config.risk.call_single_contract_ratchet_arm_pct is not None
+                        )
+                        else self.config.risk.single_contract_ratchet_arm_pct
+                    )
                     if (
                         arm_pct is not None
                         and act.position.initial_contracts == 1
@@ -1941,6 +1948,7 @@ class InstitutionalShortDteRunner:
             paired_vwap: float | None = None
             paired_pdl: float | None = None
             paired_ret_nbar: float | None = None
+            paired_session_open: float | None = None
             if paired_sym in sym_5m_arrays:
                 p_arr = sym_5m_arrays[paired_sym]
                 p_idx = int(np.searchsorted(p_arr.ts_ns, bar_close_ns, side="left")) - 1
@@ -1950,6 +1958,8 @@ class InstitutionalShortDteRunner:
                     if not math.isnan(p_vw):
                         paired_vwap = p_vw
                     p_inv_cur = p_arr.liq_by_date.get(bar_date)
+                    if p_arr.dates[p_idx] == bar_date and p_inv_cur is not None:
+                        paired_session_open = p_inv_cur.session_open
                     paired_ret_nbar = _same_session_nbar_return(
                         p_arr.closes,
                         p_arr.dates,
@@ -2079,6 +2089,11 @@ class InstitutionalShortDteRunner:
                 breadth_close=breadth_close,
                 breadth_vwap=breadth_vwap,
                 breadth_ret_nbar=breadth_ret_nbar,
+                primary_session_open=sym_today_open.get(sym),
+                paired_session_open=paired_session_open,
+                breadth_session_open=(
+                    breadth_session_open.get(bar_date) if breadth_close is not None else None
+                ),
             )
 
             signals = setup_sm.evaluate_bar(ctx)
@@ -2250,6 +2265,11 @@ class InstitutionalShortDteRunner:
                 elif (
                     self.config.layer1.require_positive_gex_pin_alignment
                     and gex_state.regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+                    and not (
+                        sig.direction == "CALL"
+                        and eff_daily_bias == "BULLISH"
+                        and self.config.layer1.exempt_bull_trend_calls_from_positive_gex
+                    )
                 ):
                     pin_center = (
                         gex_state.intraday_max_pain

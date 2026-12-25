@@ -124,13 +124,14 @@ Inspect line-by-line and run targeted ephemeral `python -c` probes against:
 2. **Options pricing, DTE & short-DTE stop hierarchy:**
    - Black-Scholes `252d` synthetic vs `365d` `calendar_years_to_expiry` parity; Friday `trading_session_dte()` (`Fri -> Mon`) stop/time-gate parity.
    - Stop precedence: `CHART_STOP` / `HARD_PREMIUM_STOP` / `PROFIT_RATCHET_STOP` / `BREAKEVEN_STOP` evaluate before `EOD_UNLOCKED_FLATTEN`, which evaluates before `TIME_STOP` / `MAX_HOLD_FLATTEN`.
-   - Debit-spread leg pricing & `debit_spread_hard_stop_pct`, immutable at-entry `entry_structure` (`option_structure`/`instrument`) preservation across mid-trade `RUNNER_LOCK` leg conversions, SQLite `NaN`-RVOL sanitization on warmup trades, 1-lot vs multi-lot scaling/breakeven behavior, and DST / zero-volume / half-day / empty-trade / visualizer edge cases.
+   - Debit-spread leg pricing, strict delta-band / per-leg spread caps with `$0.05` single-leg fallback & `debit_spread_hard_stop_pct`, immutable at-entry `entry_structure` (`option_structure`/`instrument`) preservation across mid-trade `RUNNER_LOCK` leg conversions, directional `PUT`/`CALL` `POSITIVE_GEX` & 1-lot ratchet symmetry, Israelsen Modified Sharpe negative-mean ranking (`mean * std` when `mean < 0`), SQLite `NaN`-RVOL sanitization on warmup trades, and DST / zero-volume / half-day / empty-trade / visualizer edge cases.
 
 ---
 
 ## Phase 5: Test Suite Mutation-Integrity Audit
 
 - Verify every new/modified test genuinely exercises the invariant it claims to prove (no vacuous 0-trade passes or untouched branches).
+- For conjunctive or sequential guards (`guard_A` then `guard_B`), verify each mutant on an orthogonal input where all sibling guards pass so downstream rejections cannot mask a surviving mutant.
 - Run in-memory mutation-sensitivity probes via ephemeral `python -c` monkeypatching (confirming patches bind to live call sites or function `__code__`, never editing files) across high-risk invariants: `shift(1)` removal under **opposing-direction** shocks, same-session `bar_date` removal across overnight gaps, mid-trade `entry_structure` overwrite, `< 16:00 ET` RTH `END_OF_BACKTEST` clamp removal, and WFA overlap/duplicate-ID guards.
 - Catalog high-value regression blind spots.
 

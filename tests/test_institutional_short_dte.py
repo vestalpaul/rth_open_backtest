@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -59,6 +60,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_target_ladder,
     build_wave4_hypothesis_grid,
     build_wave5_hypothesis_grid,
+    build_wave6a_hypothesis_grid,
     check_anti_chase_cancel,
     check_overextension_guard,
     compute_anchored_vwap,
@@ -7651,6 +7653,1185 @@ def test_wave5_wfa_modified_sharpe_quarter_scaled_floor_and_cli_grid(
     )
     res_dirty = run_short_dte_walk_forward(
         two_cands, q_syn, wf_cfg_mod, {"SPY": spy_corrupt, "QQQ": qqq_5m}, vix_5m=vix_5m
+    )
+    pd.testing.assert_series_equal(res_clean.folds_df.iloc[0], res_dirty.folds_df.iloc[0])
+
+
+def test_wave6a_config_validation_and_json_roundtrip() -> None:
+    """Validate Wave 6A defaults, JSON round-trip, and strict bool/NaN/Inf/bounds checks."""
+    base = InstitutionalOptionsConfig()
+    assert base.layer1.exempt_bull_trend_calls_from_positive_gex is False
+    assert base.layer2.enable_call_setup_a is True
+    assert base.layer2.call_breadth_allow_vwap_trend_pullback is False
+    assert base.layer2.call_setup_b_buffered_stop is False
+    assert base.layer3.allow_high_iv_call_debit_spread is True
+    assert base.layer3.call_wall_front_run_positive_gex_only is False
+    assert base.risk.call_single_contract_ratchet_arm_pct is None
+    assert base.risk.call_single_contract_ratchet_floor_pct is None
+    assert ShortDteWalkForwardConfig().defensive_fallback_when_eligible_negative is False
+
+    cfg = InstitutionalOptionsConfig(
+        layer1=Layer1Config(exempt_bull_trend_calls_from_positive_gex=True),
+        layer2=Layer2Config(
+            enable_call_setup_a=False,
+            call_breadth_allow_vwap_trend_pullback=True,
+            call_setup_b_buffered_stop=True,
+        ),
+        layer3=Layer3Config(
+            allow_high_iv_call_debit_spread=False,
+            call_wall_front_run_positive_gex_only=True,
+        ),
+        risk=RiskLimitsConfig(
+            single_contract_ratchet_arm_pct=0.40,
+            single_contract_ratchet_floor_pct=0.20,
+            call_single_contract_ratchet_arm_pct=0.25,
+            call_single_contract_ratchet_floor_pct=0.12,
+        ),
+    )
+    assert InstitutionalOptionsConfig.from_json(cfg.to_json()) == cfg
+
+    # Valid floor=0.0 edge case
+    assert RiskLimitsConfig(
+        call_single_contract_ratchet_arm_pct=0.25,
+        call_single_contract_ratchet_floor_pct=0.0,
+    ).call_single_contract_ratchet_floor_pct == 0.0
+
+    # Strict bool rejection for all 6 new boolean config flags + WFA flag
+    for bad_bool_like in (1, 0, "true"):
+        bad_v = cast(Any, bad_bool_like)
+        with pytest.raises(ValueError):
+            Layer1Config(exempt_bull_trend_calls_from_positive_gex=bad_v)
+        with pytest.raises(ValueError):
+            Layer1Config.from_dict({"exempt_bull_trend_calls_from_positive_gex": bad_v})
+        with pytest.raises(ValueError):
+            Layer2Config(enable_call_setup_a=bad_v)
+        with pytest.raises(ValueError):
+            Layer2Config.from_dict({"enable_call_setup_a": bad_v})
+        with pytest.raises(ValueError):
+            Layer2Config(call_breadth_allow_vwap_trend_pullback=bad_v)
+        with pytest.raises(ValueError):
+            Layer2Config.from_dict({"call_breadth_allow_vwap_trend_pullback": bad_v})
+        with pytest.raises(ValueError):
+            Layer2Config(call_setup_b_buffered_stop=bad_v)
+        with pytest.raises(ValueError):
+            Layer2Config.from_dict({"call_setup_b_buffered_stop": bad_v})
+        with pytest.raises(ValueError):
+            Layer3Config(allow_high_iv_call_debit_spread=bad_v)
+        with pytest.raises(ValueError):
+            Layer3Config.from_dict({"allow_high_iv_call_debit_spread": bad_v})
+        with pytest.raises(ValueError):
+            Layer3Config(call_wall_front_run_positive_gex_only=bad_v)
+        with pytest.raises(ValueError):
+            Layer3Config.from_dict({"call_wall_front_run_positive_gex_only": bad_v})
+        with pytest.raises(ValueError):
+            ShortDteWalkForwardConfig(defensive_fallback_when_eligible_negative=bad_v)
+
+    # Reject bool for optional float ratchet fields in __post_init__ & from_dict
+    for b_val in (True, False):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(call_single_contract_ratchet_arm_pct=cast(Any, b_val))
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"call_single_contract_ratchet_arm_pct": b_val})
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(call_single_contract_ratchet_floor_pct=cast(Any, b_val))
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"call_single_contract_ratchet_floor_pct": b_val})
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"single_contract_ratchet_arm_pct": b_val})
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"debit_spread_hard_stop_pct": b_val})
+
+    # Reject NaN/Inf/sign violations
+    for bad_arm in (0.0, -0.10, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(call_single_contract_ratchet_arm_pct=bad_arm)
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"call_single_contract_ratchet_arm_pct": bad_arm})
+    for bad_floor in (-0.01, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(
+                call_single_contract_ratchet_arm_pct=0.25,
+                call_single_contract_ratchet_floor_pct=bad_floor,
+            )
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict(
+                {
+                    "call_single_contract_ratchet_arm_pct": 0.25,
+                    "call_single_contract_ratchet_floor_pct": bad_floor,
+                }
+            )
+
+    # Enforce eff_call_floor < eff_call_arm (direct and cross-fallback)
+    for base_arm, base_floor, call_arm, call_floor in (
+        (None, 0.20, 0.25, 0.25),
+        (None, 0.20, 0.25, 0.30),
+        (None, 0.20, 0.20, None),
+        (None, 0.20, 0.15, None),
+        (0.30, 0.20, None, 0.30),
+        (0.30, 0.20, None, 0.35),
+    ):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(
+                single_contract_ratchet_arm_pct=base_arm,
+                single_contract_ratchet_floor_pct=base_floor,
+                call_single_contract_ratchet_arm_pct=call_arm,
+                call_single_contract_ratchet_floor_pct=call_floor,
+            )
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict(
+                {
+                    "single_contract_ratchet_arm_pct": base_arm,
+                    "single_contract_ratchet_floor_pct": base_floor,
+                    "call_single_contract_ratchet_arm_pct": call_arm,
+                    "call_single_contract_ratchet_floor_pct": call_floor,
+                }
+            )
+
+
+def test_wave6a_call_vwap_trend_pullback_buffered_stop_and_setup_a_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Isolate M1 session_trend_ok, M2 enable_call_setup_a, M3 buffered stops & d0..d4 replay."""
+    # 1. M1 unit isolation on evaluate_call_alignment_gate (BREADTH_ETF_VWAP, neg N-bar returns)
+    base_gate_kw: dict[str, Any] = {
+        "primary_spot": 601.0,
+        "primary_vwap": 600.5,
+        "primary_reclaim_pivot": None,
+        "paired_spot": 501.0,
+        "paired_vwap": 500.5,
+        "paired_reclaim_pivot": None,
+        "vix_close": 16.0,
+        "vix_vwap": 17.0,
+        "tick_close": None,
+        "tick_3bar_avg": None,
+        "vix_rising_2bars": False,
+        "call_breadth_mode": "BREADTH_ETF_VWAP",
+        "primary_ret_nbar": -0.002,
+        "paired_ret_nbar": -0.002,
+        "breadth_close": 201.0,
+        "breadth_vwap": 200.5,
+        "breadth_ret_nbar": -0.001,
+        "call_breadth_allow_vwap_trend_pullback": True,
+        "primary_session_open": 600.0,
+        "paired_session_open": 500.0,
+        "breadth_session_open": 200.0,
+    }
+    assert evaluate_call_alignment_gate(**base_gate_kw).passed is True
+    assert evaluate_call_alignment_gate(
+        **{**base_gate_kw, "call_breadth_allow_vwap_trend_pullback": False}
+    ).passed is False
+    # Break each individual session_open / breadth VWAP condition independently
+    assert evaluate_call_alignment_gate(
+        **{**base_gate_kw, "primary_session_open": 601.0}
+    ).passed is False
+    assert evaluate_call_alignment_gate(
+        **{**base_gate_kw, "paired_session_open": 501.0}
+    ).passed is False
+    assert evaluate_call_alignment_gate(
+        **{**base_gate_kw, "breadth_session_open": 201.0}
+    ).passed is False
+    assert evaluate_call_alignment_gate(
+        **{**base_gate_kw, "breadth_vwap": 201.5}
+    ).passed is False
+
+    # 2. M2 unit isolation: enable_call_setup_a=True emits, False clears & suppresses
+    liq_a = SessionLiquidityLevels(
+        as_of_et=_ts("2026-06-18 09:50:00"),
+        session_date="2026-06-18",
+        pdh=506.0, pdl=500.0, pdc=501.0, onh=None, onl=None,
+        orh_15=503.0, orl_15=499.0, or_mid=501.0, ibh_60=None, ibl_60=None,
+        unfilled_gap_zones=(),
+    )
+
+    def _call_ctx(
+        ts_str: str,
+        *,
+        o: float,
+        h: float,
+        lo: float,
+        c: float,
+        prev_lo: float,
+        prev_c: float,
+        vwap: float,
+        rvol: float = 1.5,
+        liq_obj: SessionLiquidityLevels = liq_a,
+    ) -> ClosedBarContext:
+        return ClosedBarContext(
+            symbol="SPY",
+            bar_timestamp_et=_ts(ts_str),
+            is_closed_bar=True,
+            open_5m=o, high_5m=h, low_5m=lo, close_5m=c, volume_5m=100_000.0,
+            prev_open_5m=prev_c, prev_high_5m=prev_c + 0.1,
+            prev_low_5m=prev_lo, prev_close_5m=prev_c,
+            rvol_5m=rvol,
+            intraday_vwap=vwap,
+            vwap_plus1=vwap + 3.0, vwap_minus1=vwap - 3.0,
+            vwap_plus2=vwap + 6.0, vwap_minus2=vwap - 6.0,
+            liquidity=liq_obj,
+            paired_spot=405.0, paired_vwap=400.0,
+            vix_close=15.0, vix_vwap=16.0, vix_rising_2bars=False,
+            tick_close=600.0, tick_3bar_avg=500.0,
+        )
+
+    sm_a_on = SetupStateMachine(Layer2Config(enable_call_setup_a=True, rvol_reclaim_min=1.2))
+    sm_a_on.evaluate_bar(
+        _call_ctx(
+            "2026-06-18 09:50:00",
+            o=500.2, h=500.3, lo=499.5, c=499.8, prev_lo=500.0, prev_c=500.2, vwap=500.5,
+        )
+    )
+    sigs_a_on = sm_a_on.evaluate_bar(
+        _call_ctx(
+            "2026-06-18 09:55:00",
+            o=500.0, h=501.6, lo=499.9, c=501.5, prev_lo=499.5, prev_c=499.8, vwap=500.8,
+        )
+    )
+    assert any(s.setup_type == "CALL_SETUP_A" for s in sigs_a_on)
+
+    sm_a_off = SetupStateMachine(Layer2Config(enable_call_setup_a=False, rvol_reclaim_min=1.2))
+    sm_a_off.evaluate_bar(
+        _call_ctx(
+            "2026-06-18 09:50:00",
+            o=500.2, h=500.3, lo=499.5, c=499.8, prev_lo=500.0, prev_c=500.2, vwap=500.5,
+        )
+    )
+    sigs_a_off = sm_a_off.evaluate_bar(
+        _call_ctx(
+            "2026-06-18 09:55:00",
+            o=500.0, h=501.6, lo=499.9, c=501.5, prev_lo=499.5, prev_c=499.8, vwap=500.8,
+        )
+    )
+    assert not any(s.setup_type == "CALL_SETUP_A" for s in sigs_a_off)
+
+    # 3. M3 unit isolation: exact buffered stops for BOTH Path 1 (VWAP) and Path 2 (ORH_15)
+    buf_pct = 0.0005
+    sm_b_buf = SetupStateMachine(
+        Layer2Config(
+            enable_call_setup_a=False,
+            call_setup_b_buffered_stop=True,
+            chart_stop_buffer_pct=buf_pct,
+        )
+    )
+    p1_sigs = sm_b_buf.evaluate_bar(
+        _call_ctx(
+            "2026-06-18 10:00:00",
+            o=500.3, h=501.2, lo=500.0, c=501.0, prev_lo=499.8, prev_c=500.4, vwap=500.1,
+        )
+    )
+    p1_sig = next(s for s in p1_sigs if s.setup_type == "CALL_SETUP_B")
+    assert p1_sig.reference_level_name == "Intraday_VWAP"
+    assert p1_sig.chart_invalidation_level == pytest.approx(
+        min(500.0, 499.8, 500.1) - 501.0 * buf_pct
+    )
+
+    sm_b_p2 = SetupStateMachine(
+        Layer2Config(
+            enable_call_setup_a=False,
+            call_setup_b_buffered_stop=True,
+            chart_stop_buffer_pct=buf_pct,
+        )
+    )
+    liq_p2 = replace(liq_a, orh_15=502.0, or_mid=500.5)
+    p2_sigs = sm_b_p2.evaluate_bar(
+        _call_ctx(
+            "2026-06-18 10:05:00",
+            o=501.9, h=502.7, lo=501.7, c=502.5, prev_lo=501.5, prev_c=501.8, vwap=500.0,
+            rvol=1.5, liq_obj=liq_p2,
+        )
+    )
+    p2_sig = next(s for s in p2_sigs if s.setup_type == "CALL_SETUP_B")
+    assert p2_sig.reference_level_name == "ORH_15"
+    assert p2_sig.chart_invalidation_level == pytest.approx(
+        min(501.7, 502.0) - 502.5 * buf_pct
+    )
+
+    # 4. Multi-session runner replay (d0..d4) with Hide-the-Future bit-identity
+    d0, d1, d2, d3, d4 = (
+        date(2026, 6, 15),
+        date(2026, 6, 16),
+        date(2026, 6, 17),
+        date(2026, 6, 18),
+        date(2026, 6, 19),
+    )
+    spy_d3 = _make_rth_bars([d3], base_price=600.0, step_per_bar=0.25, volume=200_000.0)
+    # Craft a 2-bar pullback on d3 after 09:30..10:00 rally that stays > VWAP & > session_open
+    # but produces primary_ret_nbar < 0.0 and touches VWAP on bullish hold bar 10:10.
+    # Bar 2 high=607.5 sets ORH_15 well above bars 3..7 so Path 2 never triggers prematurely.
+    d3_t0 = to_et_timestamp(datetime.combine(d3, time(9, 30, 0)))
+    d3_shape = [
+        (600.0, 601.5, 599.9, 601.4, 150_000.0),  # 09:30 (open=600.0)
+        (601.4, 602.8, 601.3, 602.6, 150_000.0),  # 09:35
+        (603.8, 607.5, 603.5, 603.6, 150_000.0),  # 09:40 (red candle, ORH_15=607.5)
+        (603.8, 605.4, 604.9, 605.3, 150_000.0),  # 09:45 (above VWAP*1.001)
+        (605.3, 606.6, 605.2, 606.4, 150_000.0),  # 09:50 (above VWAP*1.001)
+        (606.4, 606.8, 605.3, 605.5, 150_000.0),  # 09:55 (above VWAP*1.001)
+        (605.5, 605.6, 604.0, 604.2, 150_000.0),  # 10:00 (red pullback)
+        (604.2, 605.0, 604.1, 604.9, 250_000.0),  # 10:05 (closes 10:10 ET, ret_3bar < 0)
+    ]
+    for b_idx, vals in enumerate(d3_shape):
+        ts_b = cast(pd.Timestamp, d3_t0 + pd.Timedelta(minutes=b_idx * 5))
+        spy_d3.loc[ts_b, ["open", "high", "low", "close", "volume"]] = list(vals)
+    for b_idx in range(8, 78):
+        ts_b = cast(pd.Timestamp, d3_t0 + pd.Timedelta(minutes=b_idx * 5))
+        spy_d3.loc[ts_b, ["open", "high", "low", "close", "volume"]] = [
+            605.5, 605.8, 605.3, 605.6, 150_000.0,
+        ]
+
+    spy_all = pd.concat(
+        [
+            _make_rth_bars([d0], base_price=300.0, step_per_bar=0.0, volume=100_000.0),
+            _make_rth_bars([d1], base_price=600.0, step_per_bar=-1.0, volume=100_000.0),
+            _make_rth_bars([d2], base_price=580.0, step_per_bar=0.25, volume=100_000.0),
+            spy_d3,
+            _make_rth_bars([d4], base_price=620.0, step_per_bar=0.0, volume=100_000.0),
+        ]
+    ).sort_index()
+    qqq_all = pd.concat(
+        [
+            _make_rth_bars([d0], base_price=260.0, step_per_bar=0.0, volume=100_000.0),
+            _make_rth_bars([d1], base_price=520.0, step_per_bar=-0.8, volume=100_000.0),
+            _make_rth_bars([d2], base_price=500.0, step_per_bar=0.25, volume=100_000.0),
+            _make_rth_bars([d3], base_price=520.0, step_per_bar=0.25, volume=200_000.0),
+            _make_rth_bars([d4], base_price=540.0, step_per_bar=0.0, volume=100_000.0),
+        ]
+    ).sort_index()
+    rsp_all = pd.concat(
+        [
+            _make_rth_bars([d0], base_price=100.0, step_per_bar=0.0, volume=50_000.0),
+            _make_rth_bars([d1], base_price=200.0, step_per_bar=-0.3, volume=50_000.0),
+            # d2 intentionally omitted from RSP
+            _make_rth_bars([d3], base_price=200.0, step_per_bar=0.10, volume=50_000.0),
+            _make_rth_bars([d4], base_price=210.0, step_per_bar=0.0, volume=50_000.0),
+        ]
+    ).sort_index()
+    vix_all = pd.concat(
+        [
+            _make_rth_bars([d_i], base_price=19.0, step_per_bar=-0.05, volume=0.0)
+            for d_i in (d0, d1, d2, d3, d4)
+        ]
+    ).sort_index()
+
+    captured_ctxs: list[ClosedBarContext] = []
+    captured_sigs: list[SetupSignal] = []
+    orig_eval = SetupStateMachine.evaluate_bar
+
+    def _spy_eval(self: SetupStateMachine, ctx: ClosedBarContext) -> tuple[SetupSignal, ...]:
+        out = orig_eval(self, ctx)
+        if ctx.symbol == "SPY":
+            captured_ctxs.append(ctx)
+            captured_sigs.extend(out)
+        return out
+
+    cfg_pb_off = InstitutionalOptionsConfig(
+        account_equity=500_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+        layer2=Layer2Config(
+            rvol_min_periods=1,
+            call_breadth_mode="BREADTH_ETF_VWAP",
+            call_impulse_lookback_bars=3,
+            enable_call_setup_a=False,
+            defer_vwap_pullback_latch_until_accepted=True,
+            call_breadth_allow_vwap_trend_pullback=False,
+            call_setup_b_buffered_stop=True,
+            chart_stop_buffer_pct=buf_pct,
+        ),
+        risk=RiskLimitsConfig(eod_unlocked_flatten_mode="ALL", runner_lock_call_gain_pct=10.0),
+    )
+    cfg_pb_on = replace(
+        cfg_pb_off,
+        layer2=replace(cfg_pb_off.layer2, call_breadth_allow_vwap_trend_pullback=True),
+    )
+
+    monkeypatch.setattr(SetupStateMachine, "evaluate_bar", _spy_eval)
+    res_off = InstitutionalShortDteRunner(cfg_pb_off).run(
+        {"SPY": spy_all, "QQQ": qqq_all}, vix_5m=vix_all, tick_1m=None, breadth_5m=rsp_all
+    )
+    sigs_off_d3 = [s for s in captured_sigs if s.timestamp_et.date() == d3]
+    ctxs_off_d2 = [c for c in captured_ctxs if c.bar_timestamp_et.date() == d2]
+    captured_ctxs.clear()
+    captured_sigs.clear()
+    res_on = InstitutionalShortDteRunner(cfg_pb_on).run(
+        {"SPY": spy_all, "QQQ": qqq_all}, vix_5m=vix_all, tick_1m=None, breadth_5m=rsp_all
+    )
+    ctxs_on_d3 = [c for c in captured_ctxs if c.bar_timestamp_et.date() == d3]
+    sigs_on_d3 = [s for s in captured_sigs if s.timestamp_et.date() == d3]
+    monkeypatch.setattr(SetupStateMachine, "evaluate_bar", orig_eval)
+
+    # d1 overnight +100% gap & red fade -> 0 CALLs
+    assert not any(
+        t.entry_time.date() == d1 and t.direction == "long" for t in res_on.portfolio.trades
+    )
+    # d2 missing RSP -> breadth_session_open is None & 0 CALLs
+    assert ctxs_off_d2
+    assert all(c.breadth_session_open is None for c in ctxs_off_d2)
+    assert not any(
+        t.entry_time.date() == d2 and t.direction == "long" for t in res_on.portfolio.trades
+    )
+    # d3 10:10 ET close bar: negative N-bar return blocked when False, admitted when True
+    pb_ts = to_et_timestamp(datetime.combine(d3, time(10, 10, 0)))
+    pb_ctx = next(c for c in ctxs_on_d3 if c.bar_timestamp_et == pb_ts)
+    assert pb_ctx.primary_ret_nbar is not None and pb_ctx.primary_ret_nbar < 0.0
+    assert pb_ctx.primary_session_open == pytest.approx(600.0)
+    assert pb_ctx.paired_session_open == pytest.approx(520.0)
+    assert pb_ctx.breadth_session_open == pytest.approx(200.0)
+    assert not any(s.timestamp_et == pb_ts and s.direction == "CALL" for s in sigs_off_d3)
+    pb_sig = next(
+        s for s in sigs_on_d3 if s.timestamp_et == pb_ts and s.setup_type == "CALL_SETUP_B"
+    )
+    assert pb_sig.chart_invalidation_level == pytest.approx(
+        min(pb_ctx.low_5m, pb_ctx.prev_low_5m, pb_ctx.intraday_vwap)
+        - pb_ctx.close_5m * buf_pct
+    )
+    assert not any(
+        t.entry_time.date() == d3 and t.direction == "long" for t in res_off.portfolio.trades
+    )
+    assert any(
+        t.entry_time.date() == d3 and t.direction == "long" for t in res_on.portfolio.trades
+    )
+
+    # d4 violent future corruption -> d0..d3 trades & rejections bit-identical
+    spy_corrupt = spy_all.copy()
+    qqq_corrupt = qqq_all.copy()
+    rsp_corrupt = rsp_all.copy()
+    ohlc = ["open", "high", "low", "close"]
+    spy_corrupt.loc[pd.DatetimeIndex(spy_corrupt.index).date == d4, ohlc] *= 10.0
+    spy_corrupt.loc[pd.DatetimeIndex(spy_corrupt.index).date == d4, "volume"] *= 100.0
+    qqq_corrupt.loc[pd.DatetimeIndex(qqq_corrupt.index).date == d4, ohlc] *= 10.0
+    qqq_corrupt.loc[pd.DatetimeIndex(qqq_corrupt.index).date == d4, "volume"] *= 100.0
+    rsp_corrupt.loc[pd.DatetimeIndex(rsp_corrupt.index).date == d4, ohlc] *= 0.01
+    res_corrupt = InstitutionalShortDteRunner(cfg_pb_on).run(
+        {"SPY": spy_corrupt, "QQQ": qqq_corrupt},
+        vix_5m=vix_all,
+        tick_1m=None,
+        breadth_5m=rsp_corrupt,
+    )
+    assert [t for t in res_corrupt.portfolio.trades if t.entry_time.date() <= d3] == [
+        t for t in res_on.portfolio.trades if t.entry_time.date() <= d3
+    ]
+    assert [r for r in res_corrupt.portfolio.rejected_trades if r.entry_time.date() <= d3] == [
+        r for r in res_on.portfolio.rejected_trades if r.entry_time.date() <= d3
+    ]
+
+
+def test_wave6a_bull_positive_gex_call_exemption_wall_symmetry_and_ratchet() -> None:
+    """Isolate M4 pin exemption, M5 sizing haircut, M6 wall symmetry, M7 spread, M8 ratchet."""
+    # 1. M4: POSITIVE_GEX_AGAINST_PIN bull-call exemption at $200k with -25% crash invariance
+    days: list[date] = []
+    cur = date(2026, 5, 1)
+    while len(days) < 24:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur += timedelta(days=1)
+    target_d = days[22]
+    spy_up = pd.concat(
+        [
+            _make_rth_bars([d_i], base_price=500.0 + i * 1.5, step_per_bar=0.05, volume=150_000.0)
+            for i, d_i in enumerate(days)
+        ]
+    ).sort_index()
+    qqq_up = pd.concat(
+        [
+            _make_rth_bars([d_i], base_price=400.0 + i * 1.2, step_per_bar=0.05, volume=150_000.0)
+            for i, d_i in enumerate(days)
+        ]
+    ).sort_index()
+    vix_dn = pd.concat(
+        [_make_rth_bars([d_i], base_price=15.0, step_per_bar=-0.02, volume=0.0) for d_i in days]
+    ).sort_index()
+
+    class _PosGexPinPort:
+        def __init__(self, pin_offset: float) -> None:
+            self._pin_offset = pin_offset
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            c_exp = ts.date() + timedelta(days=2)
+            k0 = round(spot_price)
+            contracts: list[OptionContract] = [
+                # 3 strikes so compute_gex_profile populates intraday_max_pain = k0 + pin_offset
+                _make_contract(
+                    as_of_et=ts, underlying=underlying, spot=spot_price, expiration=c_exp,
+                    right="C", strike=k0 + self._pin_offset, bid=3.00, ask=3.04, iv=0.18,
+                    delta=0.60 if self._pin_offset < 0 else 0.30, gamma=0.08, oi=250_000,
+                ),
+                _make_contract(
+                    as_of_et=ts, underlying=underlying, spot=spot_price, expiration=c_exp,
+                    right="C", strike=k0 + self._pin_offset * 2.0, bid=1.50, ask=1.52, iv=0.18,
+                    delta=0.65 if self._pin_offset < 0 else 0.20, gamma=0.02, oi=1_000,
+                ),
+                _make_contract(
+                    as_of_et=ts, underlying=underlying, spot=spot_price, expiration=c_exp,
+                    right="P", strike=k0, bid=2.00, ask=2.02, iv=0.18,
+                    delta=-0.50, gamma=0.02, oi=1_000,
+                ),
+            ]
+            if self._pin_offset > 0:
+                contracts.append(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=c_exp,
+                        right="P", strike=k0 + self._pin_offset, bid=2.00, ask=2.02, iv=0.18,
+                        delta=-0.50, gamma=0.08, oi=100_000,
+                    )
+                )
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=tuple(contracts),
+            )
+
+    cfg_m4_off = InstitutionalOptionsConfig(
+        account_equity=200_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+        layer1=Layer1Config(
+            daily_trend_mode="CAUSAL_SMA",
+            daily_sma_fast_sessions=5,
+            daily_sma_slow_sessions=10,
+            require_positive_gex_pin_alignment=True,
+            exempt_bull_trend_calls_from_positive_gex=False,
+        ),
+        layer2=Layer2Config(
+            defer_vwap_pullback_latch_until_accepted=True,
+            call_breadth_mode="CROSS_INDEX_IMPULSE",
+            call_impulse_lookback_bars=3,
+            call_impulse_min_ret_pct=0.0001,
+        ),
+    )
+    cfg_m4_on = replace(
+        cfg_m4_off,
+        layer1=replace(cfg_m4_off.layer1, exempt_bull_trend_calls_from_positive_gex=True),
+    )
+    res_m4_off = InstitutionalShortDteRunner(cfg_m4_off, chain_port=_PosGexPinPort(-5.0)).run(
+        {"SPY": spy_up, "QQQ": qqq_up},
+        vix_5m=vix_dn,
+        start_date=target_d.isoformat(),
+        end_date=target_d.isoformat(),
+    )
+    assert any(
+        r.reject_reason == "POSITIVE_GEX_AGAINST_PIN"
+        for r in res_m4_off.portfolio.rejected_trades
+    )
+
+    res_m4_on = InstitutionalShortDteRunner(cfg_m4_on, chain_port=_PosGexPinPort(-5.0)).run(
+        {"SPY": spy_up, "QQQ": qqq_up},
+        vix_5m=vix_dn,
+        start_date=target_d.isoformat(),
+        end_date=target_d.isoformat(),
+    )
+    assert not any(
+        r.reject_reason == "POSITIVE_GEX_AGAINST_PIN"
+        for r in res_m4_on.portfolio.rejected_trades
+    )
+    assert any(t.direction == "long" for t in res_m4_on.portfolio.trades)
+
+    # Opposing -25% intraday crash (>= 14:00 ET) on target_d: target_d stays BULLISH, d+1 BEARISH
+    spy_crash = spy_up.copy()
+    ic_mask = (
+        (pd.DatetimeIndex(spy_crash.index).date == target_d)
+        & (pd.DatetimeIndex(spy_crash.index).time >= time(14, 0, 0))
+    )
+    spy_crash.loc[ic_mask, ["open", "high", "low", "close"]] *= 0.75
+    t_crash = compute_causal_daily_trend_regime(
+        spy_crash, fast_sessions=5, slow_sessions=10, fallback_bias="BEARISH"
+    )
+    assert t_crash[target_d.isoformat()] == "BULLISH"
+    assert t_crash[days[23].isoformat()] == "BEARISH"
+    res_m4_crash = InstitutionalShortDteRunner(cfg_m4_on, chain_port=_PosGexPinPort(-5.0)).run(
+        {"SPY": spy_crash, "QQQ": qqq_up},
+        vix_5m=vix_dn,
+        start_date=target_d.isoformat(),
+        end_date=target_d.isoformat(),
+    )
+    assert not any(
+        r.reject_reason == "POSITIVE_GEX_AGAINST_PIN"
+        for r in res_m4_crash.portfolio.rejected_trades
+    )
+
+    # NEUTRAL CALL must STILL be blocked by POSITIVE_GEX_AGAINST_PIN
+    cfg_m4_neutral = replace(
+        cfg_m4_on,
+        daily_trend_bias="NEUTRAL",
+        layer1=replace(cfg_m4_on.layer1, daily_trend_mode="STATIC"),
+    )
+    res_m4_neu = InstitutionalShortDteRunner(cfg_m4_neutral, chain_port=_PosGexPinPort(-5.0)).run(
+        {"SPY": spy_up, "QQQ": qqq_up},
+        vix_5m=vix_dn,
+        start_date=target_d.isoformat(),
+        end_date=target_d.isoformat(),
+    )
+    assert any(
+        r.reject_reason == "POSITIVE_GEX_AGAINST_PIN"
+        for r in res_m4_neu.portfolio.rejected_trades
+    )
+
+    # BULLISH PUT must STILL be blocked by POSITIVE_GEX_AGAINST_PIN (pin above spot)
+    spy_dn_day = pd.concat(
+        [
+            _make_rth_bars(
+                [d_i],
+                base_price=500.0 + i * 1.5,
+                step_per_bar=(-0.05 if d_i == target_d else 0.05),
+                volume=150_000.0,
+            )
+            for i, d_i in enumerate(days)
+        ]
+    ).sort_index()
+    qqq_dn_day = pd.concat(
+        [
+            _make_rth_bars(
+                [d_i],
+                base_price=400.0 + i * 1.2,
+                step_per_bar=(-0.05 if d_i == target_d else 0.05),
+                volume=150_000.0,
+            )
+            for i, d_i in enumerate(days)
+        ]
+    ).sort_index()
+    vix_up_day = pd.concat(
+        [_make_rth_bars([d_i], base_price=16.0, step_per_bar=0.02, volume=0.0) for d_i in days]
+    ).sort_index()
+    res_m4_put = InstitutionalShortDteRunner(cfg_m4_on, chain_port=_PosGexPinPort(5.0)).run(
+        {"SPY": spy_dn_day, "QQQ": qqq_dn_day},
+        vix_5m=vix_up_day,
+        start_date=target_d.isoformat(),
+        end_date=target_d.isoformat(),
+    )
+    assert any(
+        r.reject_reason == "POSITIVE_GEX_AGAINST_PIN" and r.direction == "short"
+        for r in res_m4_put.portfolio.rejected_trades
+    )
+
+    # 2. M5: 0.65x POSITIVE_GEX sizing haircut exemption at $50k equity on $5.00 call
+    cfg_m5_base = InstitutionalOptionsConfig(
+        account_equity=50_000.0,
+        layer1=Layer1Config(
+            require_positive_gex_pin_alignment=False,
+            positive_gex_sizing_mult=0.65,
+            exempt_bull_trend_calls_from_positive_gex=False,
+        ),
+        risk=RiskLimitsConfig(put_alloc_pct=0.010, call_alloc_pct=0.010),
+    )
+    cfg_m5_ex = replace(
+        cfg_m5_base,
+        layer1=replace(cfg_m5_base.layer1, exempt_bull_trend_calls_from_positive_gex=True),
+    )
+    sz_off = compute_asymmetric_position_size(
+        account_equity=50_000.0, direction="CALL", gex_regime="POSITIVE_GEX",
+        entry_limit_price=5.0, config=cfg_m5_base, effective_daily_bias="BULLISH",
+    )
+    sz_on = compute_asymmetric_position_size(
+        account_equity=50_000.0, direction="CALL", gex_regime="POSITIVE_GEX",
+        entry_limit_price=5.0, config=cfg_m5_ex, effective_daily_bias="BULLISH",
+    )
+    sz_neu = compute_asymmetric_position_size(
+        account_equity=50_000.0, direction="CALL", gex_regime="POSITIVE_GEX",
+        entry_limit_price=5.0, config=cfg_m5_ex, effective_daily_bias="NEUTRAL",
+    )
+    sz_bear = compute_asymmetric_position_size(
+        account_equity=50_000.0, direction="CALL", gex_regime="POSITIVE_GEX",
+        entry_limit_price=5.0, config=cfg_m5_ex, effective_daily_bias="BEARISH",
+    )
+    sz_put = compute_asymmetric_position_size(
+        account_equity=50_000.0, direction="PUT", gex_regime="POSITIVE_GEX",
+        entry_limit_price=5.0, config=cfg_m5_ex, effective_daily_bias="BULLISH",
+    )
+    assert sz_off.accepted is False and sz_off.contracts == 0
+    assert sz_on.accepted is True and sz_on.contracts == 1
+    assert sz_neu.accepted is False and sz_neu.contracts == 0
+    assert sz_bear.accepted is False and sz_bear.contracts == 0
+    assert sz_put.accepted is False and sz_put.contracts == 0
+
+    # 3. M6: call_wall_front_run_positive_gex_only symmetry in build_target_ladder
+    empty_vp = VolumeProfile(
+        buckets=(),
+        volumes=(),
+        poc=0.0,
+        vah=0.0,
+        val=0.0,
+        hvns=(),
+        lvns=(),
+        total_volume=0.0,
+        mean_volume=0.0,
+        std_volume=0.0,
+    )
+    as_of_w = _ts("2026-06-18 10:00:00")
+
+    def _gex(regime: str, call_wall: float) -> GexRegimeState:
+        return GexRegimeState(
+            as_of_et=as_of_w, underlying="SPY", spot_price=600.0, per_strike=(),
+            total_gex=1.0 if "POSITIVE" in regime else -1.0,
+            intraday_total_gex=1.0 if "POSITIVE" in regime else -1.0,
+            put_wall=590.0, call_wall=call_wall, gamma_flip=595.0,
+            regime=cast(Any, regime), sizing_multiplier=1.0, used_vix_proxy=False,
+            intraday_call_wall=call_wall,
+        )
+
+    l3_w_off = Layer3Config(
+        front_run_intraday_walls_t1=True,
+        call_wall_front_run_positive_gex_only=False,
+        min_wall_t1_room_em_mult=0.15,
+        vp_front_run_dollars=0.35,
+    )
+    l3_w_on = replace(l3_w_off, call_wall_front_run_positive_gex_only=True)
+    # NEGATIVE_GEX tight wall
+    assert build_target_ladder(
+        "CALL", 600.0, 10.0, empty_vp, empty_vp, _gex("NEGATIVE_GEX", 601.0), None, config=l3_w_off
+    ) is None
+    assert build_target_ladder(
+        "CALL", 600.0, 10.0, empty_vp, empty_vp, _gex("NEGATIVE_GEX", 601.0), None, config=l3_w_on
+    ) is not None
+    # POSITIVE_GEX above-wall (spot >= intraday_call_wall)
+    assert build_target_ladder(
+        "CALL", 600.0, 10.0, empty_vp, empty_vp, _gex("POSITIVE_GEX", 599.0), None, config=l3_w_off
+    ) is None
+    assert build_target_ladder(
+        "CALL", 600.0, 10.0, empty_vp, empty_vp, _gex("POSITIVE_GEX", 599.0), None, config=l3_w_on
+    ) is not None
+    # POSITIVE_GEX tight below-wall -> blocked in both modes
+    assert build_target_ladder(
+        "CALL", 600.0, 10.0, empty_vp, empty_vp, _gex("POSITIVE_GEX", 601.0), None, config=l3_w_off
+    ) is None
+    assert build_target_ladder(
+        "CALL", 600.0, 10.0, empty_vp, empty_vp, _gex("POSITIVE_GEX", 601.0), None, config=l3_w_on
+    ) is None
+    # POSITIVE_GEX below-wall with room -> front-runs wall - 0.35
+    lad_room = build_target_ladder(
+        "CALL", 600.0, 10.0, empty_vp, empty_vp, _gex("POSITIVE_GEX", 603.0), None, config=l3_w_on
+    )
+    assert isinstance(lad_room, TargetLadder) and lad_room.t1 == pytest.approx(602.65)
+
+    # 4. M7: allow_high_iv_call_debit_spread=False vs PUT spread preservation
+    c_exp = date(2026, 6, 20)
+    chain_m7 = OptionChainSnapshot(
+        as_of_et=as_of_w,
+        underlying="SPY",
+        spot_price=600.0,
+        contracts=(
+            _make_contract(
+                as_of_et=as_of_w, underlying="SPY", spot=600.0, expiration=c_exp,
+                right="C", strike=598.0, bid=4.98, ask=5.02, iv=0.25, delta=0.62, oi=5000,
+            ),
+            _make_contract(
+                as_of_et=as_of_w, underlying="SPY", spot=600.0, expiration=c_exp,
+                right="C", strike=605.0, bid=1.99, ask=2.01, iv=0.25, delta=0.30, oi=5000,
+            ),
+            _make_contract(
+                as_of_et=as_of_w, underlying="SPY", spot=600.0, expiration=c_exp,
+                right="P", strike=602.0, bid=4.98, ask=5.02, iv=0.25, delta=-0.60, oi=5000,
+            ),
+            _make_contract(
+                as_of_et=as_of_w, underlying="SPY", spot=600.0, expiration=c_exp,
+                right="P", strike=595.0, bid=1.99, ask=2.01, iv=0.25, delta=-0.30, oi=5000,
+            ),
+        ),
+    )
+    cfg_m7_both = InstitutionalOptionsConfig(
+        layer3=Layer3Config(
+            allow_high_iv_call_debit_spread=True, allow_high_iv_put_debit_spread=True
+        )
+    )
+    cfg_m7_no_call = InstitutionalOptionsConfig(
+        layer3=Layer3Config(
+            allow_high_iv_call_debit_spread=False, allow_high_iv_put_debit_spread=True
+        )
+    )
+    p_c_on, _ = select_option_contract_with_reason(
+        symbol="SPY", direction="CALL", chain=chain_m7, config=cfg_m7_both, vix_value=30.0
+    )
+    p_c_off, _ = select_option_contract_with_reason(
+        symbol="SPY", direction="CALL", chain=chain_m7, config=cfg_m7_no_call, vix_value=30.0
+    )
+    p_p_on, _ = select_option_contract_with_reason(
+        symbol="SPY", direction="PUT", chain=chain_m7, config=cfg_m7_no_call, vix_value=30.0
+    )
+    assert p_c_on is not None and p_c_on.position_spec.structure == "debit_spread"
+    assert p_c_off is not None and p_c_off.position_spec.structure == "long_option"
+    assert p_p_on is not None and p_p_on.position_spec.structure == "debit_spread"
+
+    # 5. M8: Direction-aware 1-lot profit ratchet (CALL 0.25/0.12 vs PUT 0.40/0.20)
+    risk_m8 = RiskLimitsConfig(
+        single_contract_ratchet_arm_pct=0.40,
+        single_contract_ratchet_floor_pct=0.20,
+        call_single_contract_ratchet_arm_pct=0.25,
+        call_single_contract_ratchet_floor_pct=0.12,
+    )
+    t_entry = _ts("2026-06-18 10:00:00")
+    pos_c = OpenOptionPosition(
+        trade_id="W6A_C1",
+        symbol="SPY",
+        vehicle="ETF",
+        direction="CALL",
+        entry_timestamp_et=t_entry,
+        dte_at_entry=2,
+        right="C",
+        long_strike=600.0,
+        expiration=c_exp,
+        entry_fill_price=2.00,
+        initial_contracts=1,
+        remaining_contracts=1,
+        chart_invalidation_level=595.0,
+        t1_price=603.0,
+        t2_price=606.0,
+        short_strike=None,
+        mfe_pct=0.28,
+        profit_ratchet_active=True,
+    )
+    pos_p = replace(
+        pos_c,
+        trade_id="W6A_P1",
+        direction="PUT",
+        right="P",
+        chart_invalidation_level=605.0,
+        t1_price=597.0,
+        t2_price=594.0,
+    )
+    # Armed CALL at +15% stays open (> 0.12); at +11% exits PROFIT_RATCHET_STOP
+    t_check = _ts("2026-06-18 10:10:00")
+    assert not evaluate_three_layer_stops(
+        pos_c, as_of_et=t_check,
+        current_mark_mid=2.30, current_bid=2.28, spot_5m_close=None,
+        is_5m_bar_close=False, config=risk_m8,
+    ).triggered
+    dec_c_hit = evaluate_three_layer_stops(
+        pos_c, as_of_et=t_check,
+        current_mark_mid=2.22, current_bid=2.20, spot_5m_close=None,
+        is_5m_bar_close=False, config=risk_m8,
+    )
+    assert dec_c_hit.triggered and dec_c_hit.layer == "PROFIT_RATCHET_STOP"
+    # Armed PUT at +15% fires PROFIT_RATCHET_STOP (<= 0.20)
+    dec_p_hit = evaluate_three_layer_stops(
+        pos_p, as_of_et=t_check,
+        current_mark_mid=2.30, current_bid=2.28, spot_5m_close=None,
+        is_5m_bar_close=False, config=risk_m8,
+    )
+    assert dec_p_hit.triggered and dec_p_hit.layer == "PROFIT_RATCHET_STOP"
+
+    # End-to-end runner arming: +28% MFE arms 1-lot CALL (>=0.25) but NOT 1-lot PUT (<0.40)
+    class _RatchetPort:
+        def __init__(self, right: OptionRight) -> None:
+            self._right: OptionRight = right
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            exp_r = ts.date() + timedelta(days=2)
+            px = 2.00
+            if ts.time() >= time(10, 0, 0) and ts.time() < time(10, 10, 0):
+                px = 2.56  # +28% MFE
+            elif ts.time() >= time(10, 10, 0):
+                px = 2.22  # +11% pullback
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_r,
+                        right=self._right, strike=600.0, bid=px - 0.01, ask=px + 0.01, iv=0.22,
+                        delta=0.60 if self._right == "C" else -0.50, oi=5000,
+                    ),
+                ),
+            )
+
+    r_day = date(2026, 6, 18)
+    spy_c_r = _make_rth_bars([r_day], base_price=600.0, step_per_bar=0.05, volume=150_000.0)
+    ts_r0 = to_et_timestamp(datetime.combine(r_day, time(9, 45, 0)))
+    qqq_c_r = _make_rth_bars([r_day], base_price=500.0, step_per_bar=0.05, volume=150_000.0)
+    vix_c_r = _make_rth_bars([r_day], base_price=16.0, step_per_bar=-0.02, volume=0.0)
+    cfg_r_c = InstitutionalOptionsConfig(
+        account_equity=30_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+        layer2=Layer2Config(
+            defer_vwap_pullback_latch_until_accepted=True,
+            call_breadth_mode="CROSS_INDEX_IMPULSE",
+            call_impulse_lookback_bars=3,
+            call_impulse_min_ret_pct=0.0001,
+        ),
+        risk=RiskLimitsConfig(
+            call_alloc_pct=0.012,  # $30k * 0.012 * 0.65 = $234 -> exactly 1 contract at ~$2.01
+            put_alloc_pct=0.010,  # $300 -> exactly 1 contract at ~$2.01
+            single_contract_ratchet_arm_pct=0.40,
+            single_contract_ratchet_floor_pct=0.20,
+            call_single_contract_ratchet_arm_pct=0.25,
+            call_single_contract_ratchet_floor_pct=0.12,
+            call_t1_gain_pct=0.90,
+            put_t1_gain_pct=0.90,
+            historical_intrabar_bs_reprice=False,
+        ),
+    )
+    res_r_c = InstitutionalShortDteRunner(cfg_r_c, chain_port=_RatchetPort("C")).run(
+        {"SPY": spy_c_r, "QQQ": qqq_c_r}, vix_5m=vix_c_r
+    )
+    assert any(
+        t.contracts == 1 and t.exit_reason == "PROFIT_RATCHET_STOP"
+        for t in res_r_c.portfolio.trades
+    )
+
+    spy_p_r = _make_rth_bars([r_day], base_price=600.0, step_per_bar=-0.05, volume=150_000.0)
+    px_rp = float(spy_p_r.loc[ts_r0, "open"])
+    spy_p_r.loc[ts_r0, ["open", "high", "low", "close", "volume"]] = [
+        px_rp + 0.15, px_rp + 0.25, px_rp - 0.5, px_rp - 0.4, 250_000.0,
+    ]
+    qqq_p_r = _make_rth_bars([r_day], base_price=500.0, step_per_bar=-0.05, volume=150_000.0)
+    vix_p_r = _make_rth_bars([r_day], base_price=19.0, step_per_bar=0.02, volume=0.0)
+    res_r_p = InstitutionalShortDteRunner(cfg_r_c, chain_port=_RatchetPort("P")).run(
+        {"SPY": spy_p_r, "QQQ": qqq_p_r}, vix_5m=vix_p_r
+    )
+    assert res_r_p.portfolio.trades
+    assert not any(t.exit_reason == "PROFIT_RATCHET_STOP" for t in res_r_p.portfolio.trades)
+
+
+def test_wave6a_wfa_defensive_negative_pool_fallback_csv_columns_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Isolate M9 defensive WFA fallback, CSV columns, Wave 6A grid, CLI, and Q3 invariance."""
+    from rth_backtest.analytics import PortfolioConfig, compute_portfolio_analytics
+    from rth_backtest.strategies.institutional_short_dte.runner import InstitutionalBacktestResult
+    from rth_backtest.strategies.institutional_short_dte.telemetry import CallEfficiencyAlert
+    from rth_backtest.strategies.institutional_short_dte.walk_forward import QuarterCandidateEval
+
+    def _mk_trade(d_str: str, net_pnl: float) -> TradeRecord:
+        ts = _ts(f"{d_str} 10:00:00")
+        return TradeRecord(
+            symbol="SPY", direction="short", session_date=d_str,
+            trigger_time=ts, entry_time=ts, exit_time=ts,
+            entry_price=2.0, entry_fill_price=2.0, stop_price=2.5,
+            risk_per_share=2.0, atr14=5.0, session_rvol=1.2, bar_rvol=1.2,
+            vwap_dist_atr=0.0, disp_atr=0.0, shares=100, risk_shares=100,
+            max_vol_shares=100, volume_capped=False, planned_dollar_risk=200.0,
+            actual_dollar_risk=200.0, gross_pnl=net_pnl, commission=0.0,
+            net_pnl=net_pnl, r_multiple=net_pnl / 200.0, mfe_r=0.5, mae_r=0.5,
+            bars_held=1, scale1_hit=False, scale2_hit=False,
+            exit_reason="STOP", entry_notional=200.0, contracts=1,
+        )
+
+    def _mk_ev(
+        cid: str, rank: int, q: QuarterSlice, pnls: list[float]
+    ) -> QuarterCandidateEval:
+        sd = date.fromisoformat(q.start_date)
+        ds = [(sd + timedelta(days=i)).isoformat() for i in range(max(2, len(pnls)))]
+        tr = [_mk_trade(ds[i], p) for i, p in enumerate(pnls)]
+        port = compute_portfolio_analytics(
+            tr, [], ds, PortfolioConfig(initial_capital=50_000.0)
+        )
+        one_l = compute_one_lot_metrics(tr, ds, 50_000.0)
+        res = InstitutionalBacktestResult(
+            portfolio=port,
+            telemetry_records=[],
+            ab_comparison=pd.DataFrame(),
+            direction_audit=pd.DataFrame(),
+            call_efficiency_alert=CallEfficiencyAlert(
+                triggered=False, rolling_avg_efficiency=None, sample_count=0,
+                threshold=0.80, warning_message=None,
+            ),
+            vix_vwap_mode="TWAP_FALLBACK",
+        )
+        return QuarterCandidateEval(
+            candidate_id=cid, complexity_rank=rank, quarter=q, result=res, one_lot_metrics=one_l
+        )
+
+    q1 = QuarterSlice("Q1", "2026-01-01", "2026-01-25")
+    q2 = QuarterSlice("Q2", "2026-02-01", "2026-02-05")
+    base_cfg = InstitutionalOptionsConfig(account_equity=50_000.0, macro_catalysts_et=())
+
+    # Pool A: all >= eff_min_trades (10) candidates negative; sparse candidate positive
+    c_a = (
+        ShortDteCandidateSpec("A_neg_dense", 0, "neg", base_cfg),
+        ShortDteCandidateSpec("B_pos_sparse", 1, "pos", base_cfg),
+    )
+    cache_a = {
+        ("A_neg_dense", "Q1"): _mk_ev("A_neg_dense", 0, q1, [-20.0, -10.0] * 6),
+        ("B_pos_sparse", "Q1"): _mk_ev("B_pos_sparse", 1, q1, [30.0, 20.0, 25.0]),
+        ("A_neg_dense", "Q2"): _mk_ev("A_neg_dense", 0, q2, [0.0, 0.0]),
+        ("B_pos_sparse", "Q2"): _mk_ev("B_pos_sparse", 1, q2, [0.0, 0.0]),
+    }
+    wfa_a_off = run_short_dte_walk_forward(
+        c_a, (q1, q2),
+        ShortDteWalkForwardConfig(
+            train_quarters=1, anchored=True, min_is_trades=10, use_modified_sharpe=True,
+            defensive_fallback_when_eligible_negative=False,
+        ),
+        quarter_cache=cache_a,
+    )
+    wfa_a_on = run_short_dte_walk_forward(
+        c_a, (q1, q2),
+        ShortDteWalkForwardConfig(
+            train_quarters=1, anchored=True, min_is_trades=10, use_modified_sharpe=True,
+            defensive_fallback_when_eligible_negative=True,
+        ),
+        quarter_cache=cache_a,
+    )
+    assert wfa_a_off.folds_df.iloc[0]["selected_candidate_id"] == "A_neg_dense"
+    assert wfa_a_off.folds_df.iloc[0]["selection_mode"] == "min_is_trades"
+    assert wfa_a_on.folds_df.iloc[0]["selected_candidate_id"] == "B_pos_sparse"
+    assert wfa_a_on.folds_df.iloc[0]["selection_mode"] == "defensive_negative_is_fallback"
+
+    # Verify new CSV/DataFrame columns
+    assert "one_lot_mod_sharpe" in wfa_a_on.candidate_quarter_matrix.columns
+    assert {"eff_min_trades", "is_1lot_mod_sharpe", "oos_1lot_mod_sharpe"}.issubset(
+        wfa_a_on.folds_df.columns
+    )
+    assert int(wfa_a_on.folds_df.iloc[0]["eff_min_trades"]) == 10
+
+    # Pool B: all trades > 0 negative -> falls back to 0-trade $0.00 candidate under modified Sharpe
+    c_b = (
+        ShortDteCandidateSpec("A_neg_dense", 0, "neg", base_cfg),
+        ShortDteCandidateSpec("Z_zero", 1, "zero", base_cfg),
+    )
+    cache_b = {
+        ("A_neg_dense", "Q1"): _mk_ev("A_neg_dense", 0, q1, [-20.0, -10.0] * 6),
+        ("Z_zero", "Q1"): _mk_ev("Z_zero", 1, q1, []),
+        ("A_neg_dense", "Q2"): _mk_ev("A_neg_dense", 0, q2, [0.0, 0.0]),
+        ("Z_zero", "Q2"): _mk_ev("Z_zero", 1, q2, []),
+    }
+    wfa_b = run_short_dte_walk_forward(
+        c_b, (q1, q2),
+        ShortDteWalkForwardConfig(
+            train_quarters=1, anchored=True, min_is_trades=10, use_modified_sharpe=True,
+            defensive_fallback_when_eligible_negative=True,
+        ),
+        quarter_cache=cache_b,
+    )
+    assert wfa_b.folds_df.iloc[0]["selected_candidate_id"] == "Z_zero"
+    assert wfa_b.folds_df.iloc[0]["selection_mode"] == "defensive_negative_is_fallback"
+
+    # Pool C (M9 guard): mixed pool with >=1 positive active candidate excludes 2-trade fluke
+    c_c = (
+        ShortDteCandidateSpec("A_neg_dense", 0, "neg", base_cfg),
+        ShortDteCandidateSpec("B_pos_dense", 1, "pos_active", base_cfg),
+        ShortDteCandidateSpec("F_fluke_2t", 2, "fluke", base_cfg),
+    )
+    cache_c = {
+        ("A_neg_dense", "Q1"): _mk_ev("A_neg_dense", 0, q1, [-20.0, -10.0] * 6),
+        ("B_pos_dense", "Q1"): _mk_ev("B_pos_dense", 1, q1, [15.0, -5.0] * 6),
+        ("F_fluke_2t", "Q1"): _mk_ev("F_fluke_2t", 2, q1, [200.0, 210.0]),
+        ("A_neg_dense", "Q2"): _mk_ev("A_neg_dense", 0, q2, [0.0, 0.0]),
+        ("B_pos_dense", "Q2"): _mk_ev("B_pos_dense", 1, q2, [0.0, 0.0]),
+        ("F_fluke_2t", "Q2"): _mk_ev("F_fluke_2t", 2, q2, [0.0, 0.0]),
+    }
+    wfa_c = run_short_dte_walk_forward(
+        c_c, (q1, q2),
+        ShortDteWalkForwardConfig(
+            train_quarters=1, anchored=True, min_is_trades=10, use_modified_sharpe=True,
+            defensive_fallback_when_eligible_negative=True,
+        ),
+        quarter_cache=cache_c,
+    )
+    assert wfa_c.folds_df.iloc[0]["selected_candidate_id"] == "B_pos_dense"
+    assert wfa_c.folds_df.iloc[0]["selection_mode"] == "min_is_trades"
+
+    # build_wave6a_hypothesis_grid invariants
+    base_w6 = replace(base_cfg, risk=replace(base_cfg.risk, allow_selective_trend_window=False))
+    w5_grid = build_wave5_hypothesis_grid(base_w6)
+    w6_grid = build_wave6a_hypothesis_grid(base_w6)
+    assert len(w6_grid) == 12
+    assert [s.complexity_rank for s in w6_grid] == list(range(12))
+    assert len({s.candidate_id for s in w6_grid}) == 12
+    assert w6_grid[0].candidate_id == "W6_C00_w5_c01_ungated_control"
+    assert w6_grid[0].config == w5_grid[1].config
+    assert w6_grid[1].candidate_id == "W6_C01_w5_c10_consensus_control"
+    assert w6_grid[1].config == w5_grid[10].config
+    assert w6_grid[2].candidate_id == "W6_C02_w5_c09_rsp_breadth_control"
+    assert w6_grid[2].config == w5_grid[9].config
+    assert w6_grid[3].config.layer2.enable_call_setup_a is False
+    assert w6_grid[3].config.layer2.call_setup_b_buffered_stop is True
+    assert w6_grid[3].config.layer3.call_wall_front_run_positive_gex_only is True
+    assert w6_grid[4].config.layer1.exempt_bull_trend_calls_from_positive_gex is True
+    assert w6_grid[4].config.layer1.min_vix_entry_call == pytest.approx(11.5)
+    assert w6_grid[5].config.layer2.call_breadth_allow_vwap_trend_pullback is True
+    assert w6_grid[6].config.layer2.call_breadth_mode == "BREADTH_ETF_VWAP"
+    assert w6_grid[7].config.layer3.allow_high_iv_call_debit_spread is False
+    assert w6_grid[7].config.risk.call_single_contract_ratchet_arm_pct == pytest.approx(0.25)
+    assert w6_grid[7].config.risk.call_single_contract_ratchet_floor_pct == pytest.approx(0.12)
+    assert w6_grid[7].config.risk.allow_selective_trend_window is False
+    assert w6_grid[8].config.layer2.call_breadth_mode == "BREADTH_ETF_VWAP"
+    assert w6_grid[9].config.risk.allow_selective_trend_window is True
+    assert w6_grid[10].config.risk.allow_selective_trend_window is True
+    assert w6_grid[10].config.layer2.call_breadth_mode == "BREADTH_ETF_VWAP"
+    assert w6_grid[11].candidate_id == "W6_C11_c09_vix20_bull_put_override"
+    assert w6_grid[11].config.layer1.bull_trend_put_min_vix == pytest.approx(20.0)
+
+    # Compact 2x3 --grid wave6a --defensive-is-fallback CLI smoke + Q3 invariance
+    q_syn = (
+        QuarterSlice("Q1", "2026-06-15", "2026-06-16"),
+        QuarterSlice("Q2", "2026-06-17", "2026-06-18"),
+        QuarterSlice("Q3", "2026-06-19", "2026-06-22"),
+    )
+    all_d = [
+        date(2026, 6, 15), date(2026, 6, 16),
+        date(2026, 6, 17), date(2026, 6, 18),
+        date(2026, 6, 19), date(2026, 6, 22),
+    ]
+    spy_5m = _make_rth_bars(all_d, base_price=690.0, step_per_bar=-0.02, volume=150_000.0)
+    qqq_5m = _make_rth_bars(all_d, base_price=626.0, step_per_bar=-0.02, volume=150_000.0)
+    vix_5m = _make_rth_bars(all_d, base_price=21.0, step_per_bar=0.01, volume=0.0)
+    two_cands = (w6_grid[0], w6_grid[4])
+    monkeypatch.setattr(wfa_cli_mod, "DEFAULT_WAVE4_QUARTERS", q_syn)
+    monkeypatch.setattr(wfa_cli_mod, "build_wave6a_hypothesis_grid", lambda _cfg: two_cands)
+
+    d_5m = tmp_path / "ohlcv_5m"
+    store_5m = RthBarStore(d_5m, timeframe="5m", rth_only=False)
+    store_5m.save_symbol("SPY", spy_5m)
+    store_5m.save_symbol("QQQ", qqq_5m)
+    store_5m.save_symbol("$VIX", vix_5m)
+    out_wfa = tmp_path / "w6_out"
+    rc = wfa_cli_main(
+        [
+            "--data-dir", str(d_5m),
+            "--out-dir", str(out_wfa),
+            "--vix-symbol", "$VIX",
+            "--grid", "wave6a",
+            "--train-quarters-rolling", "1",
+            "--min-is-trades", "15",
+            "--min-is-trades-per-quarter", "6",
+            "--modified-sharpe",
+            "--defensive-is-fallback",
+        ]
+    )
+    assert rc == 0
+    mat_df = pd.read_csv(out_wfa / "candidate_quarter_matrix.csv")
+    anch_df = pd.read_csv(out_wfa / "wfa_anchored_5fold.csv")
+    assert "one_lot_mod_sharpe" in mat_df.columns
+    assert {"eff_min_trades", "is_1lot_mod_sharpe", "oos_1lot_mod_sharpe"}.issubset(
+        anch_df.columns
+    )
+
+    spy_corrupt = spy_5m.copy()
+    q3_mask = pd.DatetimeIndex(spy_corrupt.index).date >= date(2026, 6, 19)
+    spy_corrupt.loc[q3_mask, ["open", "high", "low", "close"]] *= 10.0
+    wf_cfg_w6 = ShortDteWalkForwardConfig(
+        train_quarters=1, anchored=True, min_is_trades=15,
+        min_is_trades_per_quarter=6, use_modified_sharpe=True,
+        defensive_fallback_when_eligible_negative=True,
+    )
+    res_clean = run_short_dte_walk_forward(
+        two_cands, q_syn, wf_cfg_w6, {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+    )
+    res_dirty = run_short_dte_walk_forward(
+        two_cands, q_syn, wf_cfg_w6, {"SPY": spy_corrupt, "QQQ": qqq_5m}, vix_5m=vix_5m
     )
     pd.testing.assert_series_equal(res_clean.folds_df.iloc[0], res_dirty.folds_df.iloc[0])
 

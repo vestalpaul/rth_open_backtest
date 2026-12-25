@@ -815,10 +815,20 @@ def build_target_ladder(
             and gex_state is not None
             and gex_state.intraday_call_wall is not None
         ):
-            wall_t1 = gex_state.intraday_call_wall - front_run
-            if (wall_t1 - spot) <= 0.0 or (wall_t1 - spot) < min_wall_room:
-                return None
-            t1_cands.append(wall_t1)
+            if cfg.call_wall_front_run_positive_gex_only:
+                if (
+                    gex_state.regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+                    and gex_state.intraday_call_wall > spot
+                ):
+                    wall_t1 = gex_state.intraday_call_wall - front_run
+                    if (wall_t1 - spot) <= 0.0 or (wall_t1 - spot) < min_wall_room:
+                        return None
+                    t1_cands.append(wall_t1)
+            else:
+                wall_t1 = gex_state.intraday_call_wall - front_run
+                if (wall_t1 - spot) <= 0.0 or (wall_t1 - spot) < min_wall_room:
+                    return None
+                t1_cands.append(wall_t1)
         valid_t1 = [c for c in t1_cands if c > spot]
         t1 = min(valid_t1) if valid_t1 else (spot + 0.5 * em_1sigma)
 
@@ -1020,7 +1030,8 @@ def select_option_contract_with_reason(
         )
     )
     should_use_spread = high_iv and (
-        direction == "CALL" or l3.allow_high_iv_put_debit_spread
+        (direction == "CALL" and l3.allow_high_iv_call_debit_spread)
+        or (direction == "PUT" and l3.allow_high_iv_put_debit_spread)
     )
 
     if should_use_spread:
@@ -1418,9 +1429,17 @@ def compute_asymmetric_position_size(
         else has_gex_wall_magnet
     )
     base_alloc = risk.put_alloc_pct if direction == "PUT" else risk.call_alloc_pct
+    exempt_pos_gex_call = (
+        config.layer1.exempt_bull_trend_calls_from_positive_gex
+        and direction == "CALL"
+        and bias == "BULLISH"
+    )
     mult = (
         config.layer1.positive_gex_sizing_mult
-        if gex_regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+        if (
+            gex_regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+            and not exempt_pos_gex_call
+        )
         else 1.0
     )
     if direction == "PUT" and not eff_wall_magnet:
@@ -1634,12 +1653,26 @@ def evaluate_three_layer_stops(
     )
 
     # 1-contract profit ratchet stop (strictly armed on prior 5m bar close).
+    if position.direction == "CALL":
+        ratchet_arm_pct = (
+            cfg.call_single_contract_ratchet_arm_pct
+            if cfg.call_single_contract_ratchet_arm_pct is not None
+            else cfg.single_contract_ratchet_arm_pct
+        )
+        ratchet_floor_pct = (
+            cfg.call_single_contract_ratchet_floor_pct
+            if cfg.call_single_contract_ratchet_floor_pct is not None
+            else cfg.single_contract_ratchet_floor_pct
+        )
+    else:
+        ratchet_arm_pct = cfg.single_contract_ratchet_arm_pct
+        ratchet_floor_pct = cfg.single_contract_ratchet_floor_pct
     if (
         not is_zero_risk_locked
         and position.initial_contracts == 1
         and position.profit_ratchet_active
-        and cfg.single_contract_ratchet_arm_pct is not None
-        and unrealized_pct <= cfg.single_contract_ratchet_floor_pct + 1e-9
+        and ratchet_arm_pct is not None
+        and unrealized_pct <= ratchet_floor_pct + 1e-9
     ):
         return StopDecision(
             triggered=True,
@@ -1648,7 +1681,7 @@ def evaluate_three_layer_stops(
             is_full_stop=False,
             reason=(
                 f"1-contract profit ratchet stop ({unrealized_pct * 100.0:.1f}% "
-                f"<= {cfg.single_contract_ratchet_floor_pct * 100.0:.1f}%)"
+                f"<= {ratchet_floor_pct * 100.0:.1f}%)"
             ),
         )
 

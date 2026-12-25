@@ -457,6 +457,182 @@ def build_wave5_hypothesis_grid(
     )
 
 
+def build_wave6a_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12 pre-registered Wave 6A hypothesis candidates."""
+    w5 = build_wave5_hypothesis_grid(base_cfg)
+    w6_c00_cfg = w5[1].config
+    w6_c01_cfg = w5[10].config
+    w6_c02_cfg = w5[9].config
+    w6_c03_cfg = replace(
+        w6_c01_cfg,
+        layer2=replace(
+            w6_c01_cfg.layer2,
+            enable_call_setup_a=False,
+            call_setup_b_buffered_stop=True,
+        ),
+        layer3=replace(
+            w6_c01_cfg.layer3,
+            call_wall_front_run_positive_gex_only=True,
+        ),
+    )
+    w6_c04_cfg = replace(
+        w6_c03_cfg,
+        layer1=replace(
+            w6_c03_cfg.layer1,
+            exempt_bull_trend_calls_from_positive_gex=True,
+            min_vix_entry_call=11.5,
+        ),
+    )
+    w6_c05_cfg = replace(
+        w6_c04_cfg,
+        layer2=replace(
+            w6_c04_cfg.layer2,
+            call_breadth_allow_vwap_trend_pullback=True,
+        ),
+    )
+    w6_c06_cfg = replace(
+        w6_c05_cfg,
+        layer2=replace(
+            w6_c05_cfg.layer2,
+            call_breadth_mode="BREADTH_ETF_VWAP",
+        ),
+    )
+    w6_c07_cfg = replace(
+        w6_c05_cfg,
+        layer3=replace(
+            w6_c05_cfg.layer3,
+            allow_high_iv_call_debit_spread=False,
+        ),
+        risk=replace(
+            w6_c05_cfg.risk,
+            call_single_contract_ratchet_arm_pct=0.25,
+            call_single_contract_ratchet_floor_pct=0.12,
+        ),
+    )
+    w6_c08_cfg = replace(
+        w6_c06_cfg,
+        layer3=replace(
+            w6_c06_cfg.layer3,
+            allow_high_iv_call_debit_spread=False,
+        ),
+        risk=replace(
+            w6_c06_cfg.risk,
+            call_single_contract_ratchet_arm_pct=0.25,
+            call_single_contract_ratchet_floor_pct=0.12,
+        ),
+    )
+    w6_c09_cfg = replace(
+        w6_c07_cfg,
+        risk=replace(
+            w6_c07_cfg.risk,
+            allow_selective_trend_window=True,
+        ),
+    )
+    w6_c10_cfg = replace(
+        w6_c08_cfg,
+        risk=replace(
+            w6_c08_cfg.risk,
+            allow_selective_trend_window=True,
+        ),
+    )
+    w6_c11_cfg = replace(
+        w6_c09_cfg,
+        layer1=replace(
+            w6_c09_cfg.layer1,
+            bull_trend_put_min_vix=20.0,
+        ),
+    )
+
+    return (
+        ShortDteCandidateSpec(
+            candidate_id="W6_C00_w5_c01_ungated_control",
+            complexity_rank=0,
+            description="Wave 5 un-gated spread-microstructure control (W5_C01_spread_micro_fix)",
+            config=w6_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C01_w5_c10_consensus_control",
+            complexity_rank=1,
+            description="Wave 5 modal consensus winner control (W5_C10_c07_call_tick_fb)",
+            config=w6_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C02_w5_c09_rsp_breadth_control",
+            complexity_rank=2,
+            description=(
+                "Wave 5 5/6-positive-quarter RSP breadth control (W5_C09_c05_call_breadth_rsp)"
+            ),
+            config=w6_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C03_c10_call_b_only_buffered_stop",
+            complexity_rank=3,
+            description=(
+                "W6_C01 + CALL_SETUP_B only, buffered CALL_B stop, POSITIVE_GEX-only call wall"
+            ),
+            config=w6_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C04_c03_bull_pos_gex_unlock",
+            complexity_rank=4,
+            description=(
+                "W6_C03 + bull CALL POSITIVE_GEX pin/haircut exemption + min_vix_entry_call=11.5"
+            ),
+            config=w6_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C05_c04_vwap_trend_pullback_fb",
+            complexity_rank=5,
+            description=(
+                "W6_C04 + session/VWAP trend pullback alignment (TICK_OR_NON_TICK_FALLBACK)"
+            ),
+            config=w6_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C06_c04_vwap_trend_pullback_rsp",
+            complexity_rank=6,
+            description="W6_C05 with pure RSP BREADTH_ETF_VWAP across all quarters",
+            config=w6_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C07_c05_call_ratchet_single_leg",
+            complexity_rank=7,
+            description="W6_C05 + 1-lot CALL ratchet (0.25/0.12) + single-leg CALL convexity",
+            config=w6_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C08_c06_call_ratchet_single_leg_rsp",
+            complexity_rank=8,
+            description=(
+                "W6_C06 + 1-lot CALL ratchet (0.25/0.12) + single-leg CALL convexity (RSP)"
+            ),
+            config=w6_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C09_c07_selective_morning_window",
+            complexity_rank=9,
+            description=(
+                "W6_C07 + allow_selective_trend_window=True (morning A+ LVN+AVWAP window)"
+            ),
+            config=w6_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C10_c08_selective_morning_window_rsp",
+            complexity_rank=10,
+            description="W6_C08 + allow_selective_trend_window=True (RSP + morning A+ window)",
+            config=w6_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W6_C11_c09_vix20_bull_put_override",
+            complexity_rank=11,
+            description="W6_C09 + bull_trend_put_min_vix=20.0 high-vol shock-put override",
+            config=w6_c11_cfg,
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class ShortDteWalkForwardConfig:
     """Configuration for disjoint quarterly walk-forward validation."""
@@ -466,6 +642,7 @@ class ShortDteWalkForwardConfig:
     min_is_trades: int = 15
     min_is_trades_per_quarter: int | None = None
     use_modified_sharpe: bool = False
+    defensive_fallback_when_eligible_negative: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.train_quarters, bool) or self.train_quarters < 1:
@@ -479,6 +656,11 @@ class ShortDteWalkForwardConfig:
             raise ValueError(
                 "min_is_trades_per_quarter must be int >= 1 when set, "
                 f"got {self.min_is_trades_per_quarter}"
+            )
+        if not isinstance(self.defensive_fallback_when_eligible_negative, bool):
+            raise ValueError(
+                "defensive_fallback_when_eligible_negative must be a bool, "
+                f"got {self.defensive_fallback_when_eligible_negative!r}"
             )
 
 
@@ -740,6 +922,7 @@ def build_candidate_quarter_matrix(
                     "one_lot_net_pnl": ev.one_lot_metrics["one_lot_net_pnl"],
                     "one_lot_pf": ev.one_lot_metrics["one_lot_pf"],
                     "one_lot_sharpe": ev.one_lot_metrics["one_lot_sharpe"],
+                    "one_lot_mod_sharpe": ev.one_lot_metrics["one_lot_mod_sharpe"],
                     "mean_r": ev.one_lot_metrics["mean_r"],
                 }
             )
@@ -824,6 +1007,18 @@ def run_short_dte_walk_forward(
         )
         eligible = [item for item in is_stats if item[1].summary.trades >= eff_min_trades]
         selection_mode = "min_is_trades"
+        if (
+            eligible
+            and wf_cfg.defensive_fallback_when_eligible_negative
+            and all(item[2]["one_lot_net_pnl"] <= 0.0 for item in eligible)
+        ):
+            pos_trades = [item for item in is_stats if item[1].summary.trades > 0]
+            eligible = (
+                pos_trades
+                if any(item[2]["one_lot_net_pnl"] > 0.0 for item in pos_trades)
+                else list(is_stats)
+            )
+            selection_mode = "defensive_negative_is_fallback"
         if not eligible:
             eligible = [item for item in is_stats if item[1].summary.trades > 0]
             selection_mode = "positive_trades_fallback"
@@ -873,6 +1068,7 @@ def run_short_dte_walk_forward(
                 "selected_candidate_id": best_cand.candidate_id,
                 "selected_complexity_rank": best_cand.complexity_rank,
                 "selection_mode": selection_mode,
+                "eff_min_trades": eff_min_trades,
                 "is_trades": is_s.trades,
                 "is_pf": is_s.profit_factor,
                 "is_net_pnl": is_s.net_pnl,
@@ -880,6 +1076,7 @@ def run_short_dte_walk_forward(
                 "is_1lot_net_pnl": best_is_1l["one_lot_net_pnl"],
                 "is_1lot_pf": best_is_1l["one_lot_pf"],
                 "is_1lot_sharpe": best_is_1l["one_lot_sharpe"],
+                "is_1lot_mod_sharpe": best_is_1l["one_lot_mod_sharpe"],
                 "oos_trades": oos_s.trades,
                 "oos_win_rate_pct": oos_s.win_rate_pct,
                 "oos_pf": oos_s.profit_factor,
@@ -889,6 +1086,7 @@ def run_short_dte_walk_forward(
                 "oos_1lot_net_pnl": oos_ev.one_lot_metrics["one_lot_net_pnl"],
                 "oos_1lot_pf": oos_ev.one_lot_metrics["one_lot_pf"],
                 "oos_1lot_sharpe": oos_ev.one_lot_metrics["one_lot_sharpe"],
+                "oos_1lot_mod_sharpe": oos_ev.one_lot_metrics["one_lot_mod_sharpe"],
                 "oos_mean_r": oos_ev.one_lot_metrics["mean_r"],
             }
         )

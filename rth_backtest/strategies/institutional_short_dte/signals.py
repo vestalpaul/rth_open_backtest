@@ -108,6 +108,9 @@ class ClosedBarContext:
     breadth_close: float | None = None
     breadth_vwap: float | None = None
     breadth_ret_nbar: float | None = None
+    primary_session_open: float | None = None
+    paired_session_open: float | None = None
+    breadth_session_open: float | None = None
 
 
 @dataclass(frozen=True)
@@ -703,6 +706,10 @@ def evaluate_call_alignment_gate(
     breadth_close: float | None = None,
     breadth_vwap: float | None = None,
     breadth_ret_nbar: float | None = None,
+    call_breadth_allow_vwap_trend_pullback: bool = False,
+    primary_session_open: float | None = None,
+    paired_session_open: float | None = None,
+    breadth_session_open: float | None = None,
 ) -> GateVerdict:
     """Enforce Section 3.3 Strict Counter-Trend Call Alignment Gate."""
     if (
@@ -764,43 +771,65 @@ def evaluate_call_alignment_gate(
                 passed=False,
                 reason="Call rejected: paired index not strictly above VWAP",
             )
-        if (
-            primary_ret_nbar is None
-            or not math.isfinite(primary_ret_nbar)
-            or primary_ret_nbar < call_impulse_min_ret_pct
+        if eff_mode == "BREADTH_ETF_VWAP" and not (
+            breadth_close is not None
+            and breadth_vwap is not None
+            and math.isfinite(breadth_close)
+            and math.isfinite(breadth_vwap)
+            and breadth_close > breadth_vwap
         ):
             return GateVerdict(
                 passed=False,
-                reason=(
-                    f"Call rejected: primary impulse ({primary_ret_nbar}) < "
-                    f"{call_impulse_min_ret_pct:.6f}"
-                ),
+                reason="Call rejected: breadth ETF not strictly above VWAP",
             )
-        if (
-            paired_ret_nbar is None
-            or not math.isfinite(paired_ret_nbar)
-            or paired_ret_nbar < call_impulse_min_ret_pct
-        ):
-            return GateVerdict(
-                passed=False,
-                reason=(
-                    f"Call rejected: paired impulse ({paired_ret_nbar}) < "
-                    f"{call_impulse_min_ret_pct:.6f}"
-                ),
+        session_trend_ok = (
+            call_breadth_allow_vwap_trend_pullback
+            and math.isfinite(primary_spot)
+            and primary_session_open is not None
+            and math.isfinite(primary_session_open)
+            and primary_spot > primary_session_open
+            and paired_spot is not None
+            and math.isfinite(paired_spot)
+            and paired_session_open is not None
+            and math.isfinite(paired_session_open)
+            and paired_spot > paired_session_open
+            and (
+                eff_mode != "BREADTH_ETF_VWAP"
+                or (
+                    breadth_close is not None
+                    and math.isfinite(breadth_close)
+                    and breadth_session_open is not None
+                    and math.isfinite(breadth_session_open)
+                    and breadth_close > breadth_session_open
+                )
             )
-        if eff_mode == "BREADTH_ETF_VWAP":
-            if not (
-                breadth_close is not None
-                and breadth_vwap is not None
-                and math.isfinite(breadth_close)
-                and math.isfinite(breadth_vwap)
-                and breadth_close > breadth_vwap
+        )
+        if not session_trend_ok:
+            if (
+                primary_ret_nbar is None
+                or not math.isfinite(primary_ret_nbar)
+                or primary_ret_nbar < call_impulse_min_ret_pct
             ):
                 return GateVerdict(
                     passed=False,
-                    reason="Call rejected: breadth ETF not strictly above VWAP",
+                    reason=(
+                        f"Call rejected: primary impulse ({primary_ret_nbar}) < "
+                        f"{call_impulse_min_ret_pct:.6f}"
+                    ),
                 )
             if (
+                paired_ret_nbar is None
+                or not math.isfinite(paired_ret_nbar)
+                or paired_ret_nbar < call_impulse_min_ret_pct
+            ):
+                return GateVerdict(
+                    passed=False,
+                    reason=(
+                        f"Call rejected: paired impulse ({paired_ret_nbar}) < "
+                        f"{call_impulse_min_ret_pct:.6f}"
+                    ),
+                )
+            if eff_mode == "BREADTH_ETF_VWAP" and (
                 breadth_ret_nbar is None
                 or not math.isfinite(breadth_ret_nbar)
                 or breadth_ret_nbar <= 0.0
@@ -919,6 +948,10 @@ class SetupStateMachine:
             breadth_close=ctx.breadth_close,
             breadth_vwap=ctx.breadth_vwap,
             breadth_ret_nbar=ctx.breadth_ret_nbar,
+            call_breadth_allow_vwap_trend_pullback=self.config.call_breadth_allow_vwap_trend_pullback,
+            primary_session_open=ctx.primary_session_open,
+            paired_session_open=ctx.paired_session_open,
+            breadth_session_open=ctx.breadth_session_open,
         )
 
         # 1. PUT_SETUP_A — Failed Relief Bounce into Resistance
@@ -1064,66 +1097,73 @@ class SetupStateMachine:
                         )
 
         # 3. CALL_SETUP_A — Liquidity-Sweep Double-Bottom Reclaim
-        sweep_levels: list[tuple[str, float]] = []
-        if ctx.liquidity.pdl is not None:
-            sweep_levels.append(("PDL", ctx.liquidity.pdl))
-        if ctx.liquidity.onl is not None:
-            sweep_levels.append(("ONL", ctx.liquidity.onl))
-        if ctx.climax_low_B_price is not None:
-            sweep_levels.append(("climax_low_B", ctx.climax_low_B_price))
-
-        sweep_keys = [k for k in list(self._recent_sweeps) if k[0] == sym]
-        call_a_emitted = False
-        reclaim_rvol_ok = (
-            math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.rvol_reclaim_min
-        )
-        for key in sweep_keys:
-            sweep = self._recent_sweeps[key]
-            sweep.bars_elapsed += 1
-            if sweep.bars_elapsed > self.config.sweep_reclaim_max_bars:
+        if not self.config.enable_call_setup_a:
+            for key in [k for k in list(self._recent_sweeps) if k[0] == sym]:
                 del self._recent_sweeps[key]
-                continue
-            reclaimed_both = (
-                ctx.close_5m > sweep.level_price
-                and math.isfinite(ctx.intraday_vwap)
-                and ctx.close_5m > ctx.intraday_vwap
+        else:
+            sweep_levels: list[tuple[str, float]] = []
+            if ctx.liquidity.pdl is not None:
+                sweep_levels.append(("PDL", ctx.liquidity.pdl))
+            if ctx.liquidity.onl is not None:
+                sweep_levels.append(("ONL", ctx.liquidity.onl))
+            if ctx.climax_low_B_price is not None:
+                sweep_levels.append(("climax_low_B", ctx.climax_low_B_price))
+
+            sweep_keys = [k for k in list(self._recent_sweeps) if k[0] == sym]
+            call_a_emitted = False
+            reclaim_rvol_ok = (
+                math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.rvol_reclaim_min
             )
-            if (
-                not call_a_emitted
-                and reclaimed_both
-                and reclaim_rvol_ok
-                and call_ext.passed
-                and call_gate.passed
-            ):
-                lvl_stop = sweep.level_price - self._stop_buffer(sweep.level_name, ctx.close_5m)
-                stop_lvl = max(lvl_stop, ctx.intraday_vwap)
-                signals.append(
-                    SetupSignal(
-                        symbol=sym,
-                        timestamp_et=ctx.bar_timestamp_et,
-                        direction="CALL",
-                        setup_type="CALL_SETUP_A",
-                        reference_level_name=sweep.level_name,
-                        reference_level_price=sweep.level_price,
-                        chart_invalidation_level=stop_lvl,
-                        signal_close=ctx.close_5m,
-                        rvol_5m=ctx.rvol_5m,
-                        reason=f"Liquidity sweep reclaim of {sweep.level_name} + VWAP",
+            for key in sweep_keys:
+                sweep = self._recent_sweeps[key]
+                sweep.bars_elapsed += 1
+                if sweep.bars_elapsed > self.config.sweep_reclaim_max_bars:
+                    del self._recent_sweeps[key]
+                    continue
+                reclaimed_both = (
+                    ctx.close_5m > sweep.level_price
+                    and math.isfinite(ctx.intraday_vwap)
+                    and ctx.close_5m > ctx.intraday_vwap
+                )
+                if (
+                    not call_a_emitted
+                    and reclaimed_both
+                    and reclaim_rvol_ok
+                    and call_ext.passed
+                    and call_gate.passed
+                ):
+                    lvl_stop = sweep.level_price - self._stop_buffer(
+                        sweep.level_name, ctx.close_5m
                     )
-                )
-                del self._recent_sweeps[key]
-                call_a_emitted = True
+                    stop_lvl = max(lvl_stop, ctx.intraday_vwap)
+                    signals.append(
+                        SetupSignal(
+                            symbol=sym,
+                            timestamp_et=ctx.bar_timestamp_et,
+                            direction="CALL",
+                            setup_type="CALL_SETUP_A",
+                            reference_level_name=sweep.level_name,
+                            reference_level_price=sweep.level_price,
+                            chart_invalidation_level=stop_lvl,
+                            signal_close=ctx.close_5m,
+                            rvol_5m=ctx.rvol_5m,
+                            reason=f"Liquidity sweep reclaim of {sweep.level_name} + VWAP",
+                        )
+                    )
+                    del self._recent_sweeps[key]
+                    call_a_emitted = True
 
-        # Detect new sweep (either prior bar swept and same bar can't trigger without >=1 bar,
-        # or bar itself flushes beneath support and closes below -> subsequent 1..6 bars reclaim).
-        for name, lvl in sweep_levels:
-            key = (sym, name)
-            if ctx.low_5m < lvl and ctx.close_5m <= lvl and key not in self._recent_sweeps:
-                self._recent_sweeps[key] = _RecentSweep(
-                    level_name=name,
-                    level_price=lvl,
-                    bars_elapsed=0,
-                )
+            # Detect new sweep (either prior bar swept and same bar can't trigger without >=1 bar,
+            # or bar itself flushes beneath support and closes below -> subsequent 1..6 bars
+            # reclaim).
+            for name, lvl in sweep_levels:
+                key = (sym, name)
+                if ctx.low_5m < lvl and ctx.close_5m <= lvl and key not in self._recent_sweeps:
+                    self._recent_sweeps[key] = _RecentSweep(
+                        level_name=name,
+                        level_price=lvl,
+                        bars_elapsed=0,
+                    )
 
         # 4. CALL_SETUP_B — Post-Catalyst ORB / VWAP Pullback Hold
         if call_ext.passed and call_gate.passed and math.isfinite(ctx.intraday_vwap):
@@ -1157,10 +1197,19 @@ class SetupStateMachine:
             if path1_ready or path2_ready:
                 if path1_ready and not self.config.defer_vwap_pullback_latch_until_accepted:
                     self._vwap_pullback_fired_session[sym] = sess_key
-                stop_candidates = [ctx.intraday_vwap]
-                if ctx.liquidity.or_mid is not None and ctx.liquidity.or_mid < ctx.close_5m:
-                    stop_candidates.append(ctx.liquidity.or_mid)
-                stop_lvl = max(stop_candidates)
+                if self.config.call_setup_b_buffered_stop:
+                    stop_buf = ctx.close_5m * self.config.chart_stop_buffer_pct
+                    if path1_ready:
+                        stop_lvl = (
+                            min(ctx.low_5m, ctx.prev_low_5m, ctx.intraday_vwap) - stop_buf
+                        )
+                    else:
+                        stop_lvl = min(ctx.low_5m, cast(float, orh)) - stop_buf
+                else:
+                    stop_candidates = [ctx.intraday_vwap]
+                    if ctx.liquidity.or_mid is not None and ctx.liquidity.or_mid < ctx.close_5m:
+                        stop_candidates.append(ctx.liquidity.or_mid)
+                    stop_lvl = max(stop_candidates)
                 ref_name = "Intraday_VWAP" if path1_ready else "ORH_15"
                 ref_price = ctx.intraday_vwap if path1_ready else cast(float, orh)
                 signals.append(

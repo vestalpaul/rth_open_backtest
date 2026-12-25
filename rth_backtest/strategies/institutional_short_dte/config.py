@@ -230,6 +230,7 @@ class Layer1Config:
     bull_trend_put_min_vix: float | None = None
     block_calls_in_bear_trend: bool = False
     disable_put_wall_magnet_boost_in_bull_trend: bool = False
+    exempt_bull_trend_calls_from_positive_gex: bool = False
 
     def __post_init__(self) -> None:
         if self.min_vix_entry is not None and (
@@ -301,6 +302,11 @@ class Layer1Config:
                 "bull_trend_put_min_vix must be finite and >= 0, "
                 f"got {self.bull_trend_put_min_vix}"
             )
+        if not isinstance(self.exempt_bull_trend_calls_from_positive_gex, bool):
+            raise ValueError(
+                "exempt_bull_trend_calls_from_positive_gex must be a bool, "
+                f"got {self.exempt_bull_trend_calls_from_positive_gex!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
@@ -317,6 +323,15 @@ class Layer1Config:
             raise ValueError(f"daily_sma_fast_sessions must be an int, got bool {raw_sma_fast}")
         if isinstance(raw_sma_slow, bool):
             raise ValueError(f"daily_sma_slow_sessions must be an int, got bool {raw_sma_slow}")
+        raw_exempt_bull_pos_gex = data.get(
+            "exempt_bull_trend_calls_from_positive_gex",
+            base.exempt_bull_trend_calls_from_positive_gex,
+        )
+        if not isinstance(raw_exempt_bull_pos_gex, bool):
+            raise ValueError(
+                "exempt_bull_trend_calls_from_positive_gex must be a bool, "
+                f"got {raw_exempt_bull_pos_gex!r}"
+            )
         return cls(
             gex_dte_min=int(data.get("gex_dte_min", base.gex_dte_min)),
             gex_dte_max=int(data.get("gex_dte_max", base.gex_dte_max)),
@@ -417,6 +432,7 @@ class Layer1Config:
                     base.disable_put_wall_magnet_boost_in_bull_trend,
                 )
             ),
+            exempt_bull_trend_calls_from_positive_gex=raw_exempt_bull_pos_gex,
         )
 
 
@@ -451,6 +467,9 @@ class Layer2Config:
     call_setup_b_min_rvol: float = 0.0
     call_impulse_lookback_bars: int = 3
     call_impulse_min_ret_pct: float = 0.0008
+    enable_call_setup_a: bool = True
+    call_breadth_allow_vwap_trend_pullback: bool = False
+    call_setup_b_buffered_stop: bool = False
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
@@ -512,6 +531,20 @@ class Layer2Config:
                 "call_impulse_min_ret_pct must be finite and >= 0, "
                 f"got {self.call_impulse_min_ret_pct}"
             )
+        if not isinstance(self.enable_call_setup_a, bool):
+            raise ValueError(
+                f"enable_call_setup_a must be a bool, got {self.enable_call_setup_a!r}"
+            )
+        if not isinstance(self.call_breadth_allow_vwap_trend_pullback, bool):
+            raise ValueError(
+                "call_breadth_allow_vwap_trend_pullback must be a bool, "
+                f"got {self.call_breadth_allow_vwap_trend_pullback!r}"
+            )
+        if not isinstance(self.call_setup_b_buffered_stop, bool):
+            raise ValueError(
+                "call_setup_b_buffered_stop must be a bool, "
+                f"got {self.call_setup_b_buffered_stop!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer2Config:
@@ -538,6 +571,27 @@ class Layer2Config:
         if isinstance(raw_imp_lb, bool):
             raise ValueError(
                 f"call_impulse_lookback_bars must be an int, got bool {raw_imp_lb}"
+            )
+        raw_enable_call_a = data.get("enable_call_setup_a", base.enable_call_setup_a)
+        if not isinstance(raw_enable_call_a, bool):
+            raise ValueError(
+                f"enable_call_setup_a must be a bool, got {raw_enable_call_a!r}"
+            )
+        raw_call_vwap_pb = data.get(
+            "call_breadth_allow_vwap_trend_pullback",
+            base.call_breadth_allow_vwap_trend_pullback,
+        )
+        if not isinstance(raw_call_vwap_pb, bool):
+            raise ValueError(
+                "call_breadth_allow_vwap_trend_pullback must be a bool, "
+                f"got {raw_call_vwap_pb!r}"
+            )
+        raw_call_b_buf = data.get(
+            "call_setup_b_buffered_stop", base.call_setup_b_buffered_stop
+        )
+        if not isinstance(raw_call_b_buf, bool):
+            raise ValueError(
+                f"call_setup_b_buffered_stop must be a bool, got {raw_call_b_buf!r}"
             )
         return cls(
             rvol_lookback_sessions=int(
@@ -612,6 +666,9 @@ class Layer2Config:
             call_impulse_min_ret_pct=float(
                 data.get("call_impulse_min_ret_pct", base.call_impulse_min_ret_pct)
             ),
+            enable_call_setup_a=raw_enable_call_a,
+            call_breadth_allow_vwap_trend_pullback=raw_call_vwap_pb,
+            call_setup_b_buffered_stop=raw_call_b_buf,
         )
 
 
@@ -659,6 +716,8 @@ class Layer3Config:
     debit_spread_fallback_to_long_option: bool = False
     min_contract_iv_put: float | None = None
     apply_chart_stop_geometry_to_spreads: bool = False
+    allow_high_iv_call_debit_spread: bool = True
+    call_wall_front_run_positive_gex_only: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -733,6 +792,16 @@ class Layer3Config:
                 "min_contract_iv_put must be finite and > 0, "
                 f"got {self.min_contract_iv_put}"
             )
+        if not isinstance(self.allow_high_iv_call_debit_spread, bool):
+            raise ValueError(
+                "allow_high_iv_call_debit_spread must be a bool, "
+                f"got {self.allow_high_iv_call_debit_spread!r}"
+            )
+        if not isinstance(self.call_wall_front_run_positive_gex_only, bool):
+            raise ValueError(
+                "call_wall_front_run_positive_gex_only must be a bool, "
+                f"got {self.call_wall_front_run_positive_gex_only!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer3Config:
@@ -774,6 +843,24 @@ class Layer3Config:
         raw_iv_min_p = data.get("iv_rank_min_periods", base.iv_rank_min_periods)
         if isinstance(raw_iv_min_p, bool):
             raise ValueError(f"iv_rank_min_periods must be an int, got bool {raw_iv_min_p}")
+        raw_allow_call_ds = data.get(
+            "allow_high_iv_call_debit_spread",
+            base.allow_high_iv_call_debit_spread,
+        )
+        if not isinstance(raw_allow_call_ds, bool):
+            raise ValueError(
+                "allow_high_iv_call_debit_spread must be a bool, "
+                f"got {raw_allow_call_ds!r}"
+            )
+        raw_call_wall_pos = data.get(
+            "call_wall_front_run_positive_gex_only",
+            base.call_wall_front_run_positive_gex_only,
+        )
+        if not isinstance(raw_call_wall_pos, bool):
+            raise ValueError(
+                "call_wall_front_run_positive_gex_only must be a bool, "
+                f"got {raw_call_wall_pos!r}"
+            )
         raw_tiers = data.get("contract_tiers")
         tiers = (
             {
@@ -921,6 +1008,8 @@ class Layer3Config:
                     base.apply_chart_stop_geometry_to_spreads,
                 )
             ),
+            allow_high_iv_call_debit_spread=raw_allow_call_ds,
+            call_wall_front_run_positive_gex_only=raw_call_wall_pos,
         )
 
 
@@ -992,6 +1081,8 @@ class RiskLimitsConfig:
     selective_trend_require_wall_magnet: bool = False
     max_concurrent_same_direction: int | None = None
     same_bar_symbol_priority: SameBarSymbolPriority = "ALPHABETICAL"
+    call_single_contract_ratchet_arm_pct: float | None = None
+    call_single_contract_ratchet_floor_pct: float | None = None
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -1101,13 +1192,51 @@ class RiskLimitsConfig:
             raise ValueError(
                 f"Invalid same_bar_symbol_priority: {self.same_bar_symbol_priority}"
             )
+        if self.call_single_contract_ratchet_arm_pct is not None and (
+            isinstance(self.call_single_contract_ratchet_arm_pct, bool)
+            or not math.isfinite(self.call_single_contract_ratchet_arm_pct)
+            or self.call_single_contract_ratchet_arm_pct <= 0.0
+        ):
+            raise ValueError(
+                "call_single_contract_ratchet_arm_pct must be finite and > 0, "
+                f"got {self.call_single_contract_ratchet_arm_pct}"
+            )
+        if self.call_single_contract_ratchet_floor_pct is not None and (
+            isinstance(self.call_single_contract_ratchet_floor_pct, bool)
+            or not math.isfinite(self.call_single_contract_ratchet_floor_pct)
+            or self.call_single_contract_ratchet_floor_pct < 0.0
+        ):
+            raise ValueError(
+                "call_single_contract_ratchet_floor_pct must be finite and >= 0, "
+                f"got {self.call_single_contract_ratchet_floor_pct}"
+            )
+        eff_call_arm = (
+            self.call_single_contract_ratchet_arm_pct
+            if self.call_single_contract_ratchet_arm_pct is not None
+            else self.single_contract_ratchet_arm_pct
+        )
+        eff_call_floor = (
+            self.call_single_contract_ratchet_floor_pct
+            if self.call_single_contract_ratchet_floor_pct is not None
+            else self.single_contract_ratchet_floor_pct
+        )
+        if eff_call_arm is not None and eff_call_floor >= eff_call_arm:
+            raise ValueError(
+                f"effective call ratchet floor ({eff_call_floor}) must be < "
+                f"effective call ratchet arm ({eff_call_arm})"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
         """Build ``RiskLimitsConfig`` from a partial mapping."""
         base = cls()
         optional_float_fields = frozenset(
-            {"debit_spread_hard_stop_pct", "single_contract_ratchet_arm_pct"}
+            {
+                "debit_spread_hard_stop_pct",
+                "single_contract_ratchet_arm_pct",
+                "call_single_contract_ratchet_arm_pct",
+                "call_single_contract_ratchet_floor_pct",
+            }
         )
         optional_int_fields = frozenset({"max_concurrent_same_direction"})
         kwargs: dict[str, Any] = {}
@@ -1115,7 +1244,10 @@ class RiskLimitsConfig:
             if k not in data:
                 kwargs[k] = default_val
             elif k in optional_float_fields:
-                kwargs[k] = float(data[k]) if data[k] is not None else None
+                val = data[k]
+                if val is not None and isinstance(val, bool):
+                    raise ValueError(f"{k} must be a float or None, got bool {val}")
+                kwargs[k] = float(val) if val is not None else None
             elif k in optional_int_fields:
                 val = data[k]
                 if val is not None and isinstance(val, bool):

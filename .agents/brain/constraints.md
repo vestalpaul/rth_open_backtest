@@ -6,8 +6,8 @@
 - **Maintenance Tax:** Re-authenticating all sibling Schwab workspaces and Android Keystore vault.
 
 ## Zero-Lookahead & Disjoint Walk-Forward Invariant
-- **Rule:** Keep `shift(1)` on prior-day Daily ATR(14) and 20-session Time-of-Day RVOL, keep 9-EMA strictly causal, and enforce `step_days >= test_days` in WFA folds.
-- **Break Condition:** Future-bar leakage or overlapping OOS test windows inflating Sharpe/WFE metrics.
+- **Rule:** Keep `shift(1)` on prior-day Daily ATR(14), 20-session Time-of-Day RVOL, and `CAUSAL_SMA`, keep 9-EMA strictly causal, enforce `step_days >= test_days` in disjoint WFA folds, rank negative-IS folds with Israelsen Modified Sharpe (`mean * std` when `mean < 0`), and freeze all `.py`/config/gate thresholds during Gate C promotion runs.
+- **Break Condition:** Future-bar leakage, overlapping OOS windows, raw negative-Sharpe (`mean / std`) inversion selecting high-variance losers, or post-hoc Gate C threshold drift.
 - **Maintenance Tax:** Invalidated backtest research and full re-run of 48-combo sweeps and WFA.
 
 ## Conservative Intrabar Fill & Friction Invariant
