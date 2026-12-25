@@ -2289,6 +2289,19 @@ class InstitutionalShortDteRunner:
                     l1_reject_reason = "BULL_TREND_PUT_SETUP_A_BLOCKED"
                 if (
                     l1_reject_reason is None
+                    and sig.setup_type == "PUT_SETUP_B"
+                    and self.config.layer1.block_put_setup_b_in_bull_trend
+                    and eff_daily_bias == "BULLISH"
+                    and (
+                        self.config.layer1.bull_trend_put_min_vix is None
+                        or vix_close is None
+                        or not math.isfinite(vix_close)
+                        or vix_close < self.config.layer1.bull_trend_put_min_vix
+                    )
+                ):
+                    l1_reject_reason = "BULL_TREND_PUT_SETUP_B_BLOCKED"
+                if (
+                    l1_reject_reason is None
                     and sig.direction == "CALL"
                     and self.config.layer1.block_calls_in_bear_trend
                     and eff_daily_bias == "BEARISH"
@@ -2407,7 +2420,10 @@ class InstitutionalShortDteRunner:
                 max_cs_pct = self.config.layer3.max_implied_chart_stop_pct
                 if (
                     max_cs_pct is not None
-                    and not plan.is_spread_substitution
+                    and (
+                        not plan.is_spread_substitution
+                        or self.config.layer3.apply_chart_stop_geometry_to_spreads
+                    )
                     and plan.entry_limit_price > 0.0
                     and math.isfinite(plan.position_spec.entry_delta)
                 ):

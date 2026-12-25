@@ -283,6 +283,180 @@ def build_wave4_hypothesis_grid(
     )
 
 
+def build_wave5_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12 pre-registered Wave 5 hypothesis candidates."""
+    w5_c00_cfg = replace(
+        base_cfg,
+        layer2=replace(
+            base_cfg.layer2,
+            rvol_epoch_reset_dates=("2026-06-01",),
+            strict_rvol_warmup=True,
+        ),
+        layer3=replace(
+            base_cfg.layer3,
+            vp_composite_lookback_sessions=30,
+        ),
+        risk=replace(
+            base_cfg.risk,
+            max_concurrent_same_direction=1,
+            same_bar_symbol_priority="PRIMARY_ORDER",
+        ),
+    )
+    w5_c01_cfg = replace(
+        w5_c00_cfg,
+        layer2=replace(w5_c00_cfg.layer2, call_setup_b_min_rvol=1.0),
+        layer3=replace(
+            w5_c00_cfg.layer3,
+            enforce_debit_spread_delta_band=True,
+            debit_spread_max_leg_spread_dollars=0.12,
+            debit_spread_fallback_to_long_option=True,
+            apply_chart_stop_geometry_to_spreads=True,
+        ),
+    )
+    w5_c02_cfg = replace(
+        w5_c01_cfg,
+        risk=replace(
+            w5_c01_cfg.risk,
+            put_alloc_pct=0.013,
+            dead_zone_put_sizing_mult=1.0,
+        ),
+    )
+    w5_c03_cfg = replace(
+        w5_c01_cfg,
+        layer1=replace(
+            w5_c01_cfg.layer1,
+            daily_trend_mode="CAUSAL_SMA",
+            daily_sma_fast_sessions=20,
+            daily_sma_slow_sessions=50,
+            block_put_setup_a_in_bull_trend=True,
+            block_put_setup_b_in_bull_trend=True,
+            bull_trend_put_min_vix=20.0,
+            disable_put_wall_magnet_boost_in_bull_trend=True,
+            counter_trend_sizing_mult=0.65,
+            min_atm_iv_entry_put=0.14,
+        ),
+        layer2=replace(w5_c01_cfg.layer2, put_setup_b_retest_min_rvol=1.0),
+        layer3=replace(w5_c01_cfg.layer3, min_contract_iv_put=0.14),
+    )
+    w5_c04_cfg = replace(
+        w5_c03_cfg,
+        risk=replace(
+            w5_c03_cfg.risk,
+            put_alloc_pct=0.013,
+            dead_zone_put_sizing_mult=1.0,
+        ),
+    )
+    w5_c05_cfg = replace(
+        w5_c04_cfg,
+        layer1=replace(w5_c04_cfg.layer1, bull_trend_put_min_vix=None),
+    )
+    w5_c06_cfg = replace(
+        w5_c04_cfg,
+        layer2=replace(w5_c04_cfg.layer2, enable_put_setup_b=False),
+    )
+    w5_c07_cfg = replace(
+        w5_c05_cfg,
+        layer2=replace(w5_c05_cfg.layer2, enable_put_setup_b=False),
+    )
+    w5_c08_cfg = replace(
+        w5_c05_cfg,
+        layer1=replace(w5_c05_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(w5_c05_cfg.layer2, call_breadth_mode="TICK_OR_NON_TICK_FALLBACK"),
+    )
+    w5_c09_cfg = replace(
+        w5_c05_cfg,
+        layer1=replace(w5_c05_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(w5_c05_cfg.layer2, call_breadth_mode="BREADTH_ETF_VWAP"),
+    )
+    w5_c10_cfg = replace(
+        w5_c07_cfg,
+        layer1=replace(w5_c07_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(w5_c07_cfg.layer2, call_breadth_mode="TICK_OR_NON_TICK_FALLBACK"),
+    )
+    w5_c11_cfg = replace(
+        w5_c07_cfg,
+        layer1=replace(w5_c07_cfg.layer1, block_calls_in_bear_trend=True),
+        layer2=replace(w5_c07_cfg.layer2, call_breadth_mode="TICK_STRICT"),
+    )
+
+    return (
+        ShortDteCandidateSpec(
+            candidate_id="W5_C00_w4_consensus_control",
+            complexity_rank=0,
+            description="Exact Wave 4 consensus control (C01_cap1_primary)",
+            config=w5_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C01_spread_micro_fix",
+            complexity_rank=1,
+            description="W5_C00 + strict spread delta band, $0.12 leg cap, fallback, CALL_B RVOL",
+            config=w5_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C02_uniform_risk",
+            complexity_rank=2,
+            description="W5_C01 + uniform 1.3% put risk (dead_zone_put_sizing_mult=1.0)",
+            config=w5_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C03_sma_all_puts_vix20",
+            complexity_rank=3,
+            description="W5_C01 + CAUSAL_SMA(20/50), PUT_A/B bull block (VIX<20), IV>=0.14",
+            config=w5_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C04_sma_all_puts_vix20_uniform",
+            complexity_rank=4,
+            description="W5_C03 + uniform 1.3% put risk (dead_zone_put_sizing_mult=1.0)",
+            config=w5_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C05_sma_all_puts_strict_bull",
+            complexity_rank=5,
+            description="W5_C04 with bull_trend_put_min_vix=None (strict bull PUT_A/B block)",
+            config=w5_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C06_put_a_only_vix20_uniform",
+            complexity_rank=6,
+            description="W5_C04 with enable_put_setup_b=False (PUT_SETUP_A only)",
+            config=w5_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C07_put_a_only_strict_bull_uniform",
+            complexity_rank=7,
+            description="W5_C05 with enable_put_setup_b=False (PUT_SETUP_A only)",
+            config=w5_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C08_c05_call_tick_fb",
+            complexity_rank=8,
+            description="W5_C05 + bear CALL block + TICK_OR_NON_TICK_FALLBACK",
+            config=w5_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C09_c05_call_breadth_rsp",
+            complexity_rank=9,
+            description="W5_C05 + bear CALL block + BREADTH_ETF_VWAP",
+            config=w5_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C10_c07_call_tick_fb",
+            complexity_rank=10,
+            description="W5_C07 + bear CALL block + TICK_OR_NON_TICK_FALLBACK",
+            config=w5_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W5_C11_c07_call_tick_strict",
+            complexity_rank=11,
+            description="W5_C07 + bear CALL block + TICK_STRICT",
+            config=w5_c11_cfg,
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class ShortDteWalkForwardConfig:
     """Configuration for disjoint quarterly walk-forward validation."""
@@ -290,12 +464,22 @@ class ShortDteWalkForwardConfig:
     train_quarters: int = 1
     anchored: bool = True
     min_is_trades: int = 15
+    min_is_trades_per_quarter: int | None = None
+    use_modified_sharpe: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.train_quarters, bool) or self.train_quarters < 1:
             raise ValueError(f"train_quarters must be int >= 1, got {self.train_quarters}")
         if isinstance(self.min_is_trades, bool) or self.min_is_trades < 0:
             raise ValueError(f"min_is_trades must be int >= 0, got {self.min_is_trades}")
+        if self.min_is_trades_per_quarter is not None and (
+            isinstance(self.min_is_trades_per_quarter, bool)
+            or self.min_is_trades_per_quarter < 1
+        ):
+            raise ValueError(
+                "min_is_trades_per_quarter must be int >= 1 when set, "
+                f"got {self.min_is_trades_per_quarter}"
+            )
 
 
 @dataclass(frozen=True)
@@ -334,6 +518,31 @@ def build_quarterly_wfa_folds(
     return tuple(folds)
 
 
+def compute_modified_sharpe_from_daily_returns(daily_rets: np.ndarray) -> float:
+    """Compute annualized Israelsen (2005) modified Sharpe from daily returns."""
+    arr = np.asarray(daily_rets, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if len(arr) < 2:
+        return 0.0
+    std_ret = float(np.std(arr, ddof=1))
+    if not math.isfinite(std_ret) or std_ret <= 0.0:
+        return 0.0
+    mean_ret = float(np.mean(arr))
+    if not math.isfinite(mean_ret):
+        return 0.0
+    if mean_ret >= 0.0:
+        return float(math.sqrt(252.0) * mean_ret / std_ret)
+    return float(math.sqrt(252.0) * (mean_ret * std_ret))
+
+
+def _round_score_sharpe(val: float, *, modified: bool) -> float:
+    if not math.isfinite(val):
+        return 0.0
+    if modified and val < 0.0:
+        return float(f"{val:.4g}")
+    return round(val, 4)
+
+
 def compute_one_lot_metrics(
     trades: Sequence[TradeRecord],
     session_dates: Sequence[str],
@@ -345,6 +554,7 @@ def compute_one_lot_metrics(
             "one_lot_net_pnl": 0.0,
             "one_lot_pf": 0.0,
             "one_lot_sharpe": 0.0,
+            "one_lot_mod_sharpe": 0.0,
             "mean_r": 0.0,
         }
     one_lot_pnls = np.array(
@@ -379,13 +589,16 @@ def compute_one_lot_metrics(
             if std_ret > 0.0
             else 0.0
         )
+        mod_sharpe = compute_modified_sharpe_from_daily_returns(daily_rets)
     else:
         sharpe = 0.0
+        mod_sharpe = 0.0
 
     return {
         "one_lot_net_pnl": float(np.sum(one_lot_pnls)),
         "one_lot_pf": float(pf),
         "one_lot_sharpe": sharpe,
+        "one_lot_mod_sharpe": mod_sharpe,
         "mean_r": float(np.mean(r_vals)),
     }
 
@@ -601,9 +814,15 @@ def run_short_dte_walk_forward(
             )
             is_stats.append((cand, is_port, is_1l))
 
-        eligible = [
-            item for item in is_stats if item[1].summary.trades >= wf_cfg.min_is_trades
-        ]
+        eff_min_trades = (
+            min(
+                wf_cfg.min_is_trades,
+                wf_cfg.min_is_trades_per_quarter * len(fold.train_quarters),
+            )
+            if wf_cfg.min_is_trades_per_quarter is not None
+            else wf_cfg.min_is_trades
+        )
+        eligible = [item for item in is_stats if item[1].summary.trades >= eff_min_trades]
         selection_mode = "min_is_trades"
         if not eligible:
             eligible = [item for item in is_stats if item[1].summary.trades > 0]
@@ -616,12 +835,22 @@ def run_short_dte_walk_forward(
             item: tuple[ShortDteCandidateSpec, PortfolioResult, dict[str, float]],
         ) -> tuple[float, float, int, float]:
             cand_i, port_i, one_l_i = item
-            is_1l_sh = one_l_i["one_lot_sharpe"]
-            is_sh = port_i.summary.sharpe_ratio
+            if wf_cfg.use_modified_sharpe:
+                is_1l_sh = one_l_i["one_lot_mod_sharpe"]
+                eq_df = port_i.equity_curve
+                if not eq_df.empty and "daily_return" in eq_df.columns and len(eq_df) >= 2:
+                    is_sh = compute_modified_sharpe_from_daily_returns(
+                        eq_df["daily_return"].to_numpy(dtype=float)
+                    )
+                else:
+                    is_sh = 0.0
+            else:
+                is_1l_sh = one_l_i["one_lot_sharpe"]
+                is_sh = port_i.summary.sharpe_ratio
             is_1l_pnl = one_l_i["one_lot_net_pnl"]
             return (
-                round(is_1l_sh if math.isfinite(is_1l_sh) else 0.0, 4),
-                round(is_sh if math.isfinite(is_sh) else 0.0, 4),
+                _round_score_sharpe(is_1l_sh, modified=wf_cfg.use_modified_sharpe),
+                _round_score_sharpe(is_sh, modified=wf_cfg.use_modified_sharpe),
                 -cand_i.complexity_rank,
                 round(is_1l_pnl if math.isfinite(is_1l_pnl) else 0.0, 2),
             )

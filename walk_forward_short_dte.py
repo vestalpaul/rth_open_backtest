@@ -20,6 +20,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     ShortDteWalkForwardResult,
     TelemetryStore,
     build_wave4_hypothesis_grid,
+    build_wave5_hypothesis_grid,
     evaluate_candidates_by_quarter,
     run_short_dte_walk_forward,
 )
@@ -39,7 +40,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vix-symbol", type=str, default="$VIX")
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
     parser.add_argument("--breadth-symbol", type=str, default=None)
+    parser.add_argument("--grid", choices=("wave4", "wave5"), default="wave4")
     parser.add_argument("--min-is-trades", type=int, default=15)
+    parser.add_argument("--min-is-trades-per-quarter", type=int, default=None)
+    parser.add_argument("--modified-sharpe", action="store_true")
     parser.add_argument("--train-quarters-rolling", type=int, default=2)
     parser.add_argument("--render-tearsheet", action="store_true")
     return parser.parse_args(argv)
@@ -88,7 +92,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config_json is not None
         else InstitutionalOptionsConfig()
     )
-    candidates = build_wave4_hypothesis_grid(base_cfg)
+    candidates = (
+        build_wave5_hypothesis_grid(base_cfg)
+        if args.grid == "wave5"
+        else build_wave4_hypothesis_grid(base_cfg)
+    )
     quarters = DEFAULT_WAVE4_QUARTERS
 
     store_5m = RthBarStore(args.data_dir, timeframe="5m", rth_only=False)
@@ -163,6 +171,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             train_quarters=1,
             anchored=True,
             min_is_trades=args.min_is_trades,
+            min_is_trades_per_quarter=args.min_is_trades_per_quarter,
+            use_modified_sharpe=args.modified_sharpe,
         ),
         quarter_cache=quarter_cache,
     )
@@ -173,6 +183,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             train_quarters=args.train_quarters_rolling,
             anchored=False,
             min_is_trades=args.min_is_trades,
+            min_is_trades_per_quarter=args.min_is_trades_per_quarter,
+            use_modified_sharpe=args.modified_sharpe,
         ),
         quarter_cache=quarter_cache,
     )

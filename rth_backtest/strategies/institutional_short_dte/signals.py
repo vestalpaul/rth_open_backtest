@@ -979,80 +979,89 @@ class SetupStateMachine:
                     break
 
         # 2. PUT_SETUP_B — Confirmed Support Breakdown & Two-Phase Retest State Machine
-        support_levels: list[tuple[str, float]] = []
-        if ctx.liquidity.pdl is not None:
-            support_levels.append(("PDL", ctx.liquidity.pdl))
-        if ctx.liquidity.onl is not None:
-            support_levels.append(("ONL", ctx.liquidity.onl))
-        if ctx.liquidity.orl_15 is not None:
-            support_levels.append(("ORL_15", ctx.liquidity.orl_15))
-        if ctx.climax_low_B_price is not None:
-            support_levels.append(("climax_low_B", ctx.climax_low_B_price))
-        if ctx.avwap_climax_low_B is not None and math.isfinite(ctx.avwap_climax_low_B):
-            support_levels.append(("AVWAP_climax_low_B", ctx.avwap_climax_low_B))
-
-        put_b_emitted = False
-        active_keys = [k for k in list(self._pending_breakdowns) if k[0] == sym]
-        for key in active_keys:
-            pending = self._pending_breakdowns[key]
-            pending.bars_elapsed += 1
-            if pending.bars_elapsed > self.config.retest_max_bars:
-                del self._pending_breakdowns[key]
-                continue
-            if ctx.close_5m > pending.level_price:
-                # Reclaim invalidates pending breakdown.
-                del self._pending_breakdowns[key]
-                continue
-
-            retest_floor = pending.level_price * (1.0 - self.config.retest_tolerance_pct)
-            touched_from_below = ctx.high_5m >= retest_floor
-            bearish_close = ctx.close_5m < ctx.open_5m and ctx.close_5m < pending.level_price
-            if (
-                not put_b_emitted
-                and touched_from_below
-                and bearish_close
-                and put_ext.passed
-                and put_gate.passed
-            ):
-                stop_lvl = pending.level_price + self._stop_buffer(
-                    pending.level_name, ctx.close_5m
-                )
-                signals.append(
-                    SetupSignal(
-                        symbol=sym,
-                        timestamp_et=ctx.bar_timestamp_et,
-                        direction="PUT",
-                        setup_type="PUT_SETUP_B",
-                        reference_level_name=pending.level_name,
-                        reference_level_price=pending.level_price,
-                        chart_invalidation_level=stop_lvl,
-                        signal_close=ctx.close_5m,
-                        rvol_5m=ctx.rvol_5m,
-                        reason=(
-                            f"2-phase breakdown retest rejection at "
-                            f"{pending.level_name} ({pending.level_price:.2f})"
-                        ),
-                    )
-                )
-                del self._pending_breakdowns[key]
-                put_b_emitted = True
-
-        # Phase 1 breakdown detection (never fires PUT_SETUP_B on the break bar itself).
         rvol_ok = math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.rvol_breakout_min
-        if rvol_ok:
-            for name, lvl in support_levels:
-                key = (sym, name)
-                if key in self._pending_breakdowns:
+        if not self.config.enable_put_setup_b:
+            for key in [k for k in list(self._pending_breakdowns) if k[0] == sym]:
+                del self._pending_breakdowns[key]
+        else:
+            support_levels: list[tuple[str, float]] = []
+            if ctx.liquidity.pdl is not None:
+                support_levels.append(("PDL", ctx.liquidity.pdl))
+            if ctx.liquidity.onl is not None:
+                support_levels.append(("ONL", ctx.liquidity.onl))
+            if ctx.liquidity.orl_15 is not None:
+                support_levels.append(("ORL_15", ctx.liquidity.orl_15))
+            if ctx.climax_low_B_price is not None:
+                support_levels.append(("climax_low_B", ctx.climax_low_B_price))
+            if ctx.avwap_climax_low_B is not None and math.isfinite(ctx.avwap_climax_low_B):
+                support_levels.append(("AVWAP_climax_low_B", ctx.avwap_climax_low_B))
+
+            put_b_emitted = False
+            active_keys = [k for k in list(self._pending_breakdowns) if k[0] == sym]
+            for key in active_keys:
+                pending = self._pending_breakdowns[key]
+                pending.bars_elapsed += 1
+                if pending.bars_elapsed > self.config.retest_max_bars:
+                    del self._pending_breakdowns[key]
                     continue
-                broke_below = ctx.close_5m < lvl and (
-                    ctx.prev_close_5m >= lvl or ctx.open_5m >= lvl or ctx.high_5m >= lvl
+                if ctx.close_5m > pending.level_price:
+                    # Reclaim invalidates pending breakdown.
+                    del self._pending_breakdowns[key]
+                    continue
+
+                retest_floor = pending.level_price * (1.0 - self.config.retest_tolerance_pct)
+                touched_from_below = ctx.high_5m >= retest_floor
+                bearish_close = ctx.close_5m < ctx.open_5m and ctx.close_5m < pending.level_price
+                put_b_retest_rvol_ok = self.config.put_setup_b_retest_min_rvol <= 0.0 or (
+                    math.isfinite(ctx.rvol_5m)
+                    and ctx.rvol_5m >= self.config.put_setup_b_retest_min_rvol
                 )
-                if broke_below:
-                    self._pending_breakdowns[key] = _PendingBreakdown(
-                        level_name=name,
-                        level_price=lvl,
-                        bars_elapsed=0,
+                if (
+                    not put_b_emitted
+                    and touched_from_below
+                    and bearish_close
+                    and put_b_retest_rvol_ok
+                    and put_ext.passed
+                    and put_gate.passed
+                ):
+                    stop_lvl = pending.level_price + self._stop_buffer(
+                        pending.level_name, ctx.close_5m
                     )
+                    signals.append(
+                        SetupSignal(
+                            symbol=sym,
+                            timestamp_et=ctx.bar_timestamp_et,
+                            direction="PUT",
+                            setup_type="PUT_SETUP_B",
+                            reference_level_name=pending.level_name,
+                            reference_level_price=pending.level_price,
+                            chart_invalidation_level=stop_lvl,
+                            signal_close=ctx.close_5m,
+                            rvol_5m=ctx.rvol_5m,
+                            reason=(
+                                f"2-phase breakdown retest rejection at "
+                                f"{pending.level_name} ({pending.level_price:.2f})"
+                            ),
+                        )
+                    )
+                    del self._pending_breakdowns[key]
+                    put_b_emitted = True
+
+            # Phase 1 breakdown detection (never fires PUT_SETUP_B on the break bar itself).
+            if rvol_ok:
+                for name, lvl in support_levels:
+                    key = (sym, name)
+                    if key in self._pending_breakdowns:
+                        continue
+                    broke_below = ctx.close_5m < lvl and (
+                        ctx.prev_close_5m >= lvl or ctx.open_5m >= lvl or ctx.high_5m >= lvl
+                    )
+                    if broke_below:
+                        self._pending_breakdowns[key] = _PendingBreakdown(
+                            level_name=name,
+                            level_price=lvl,
+                            bars_elapsed=0,
+                        )
 
         # 3. CALL_SETUP_A — Liquidity-Sweep Double-Bottom Reclaim
         sweep_levels: list[tuple[str, float]] = []

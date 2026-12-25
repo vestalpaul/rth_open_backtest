@@ -959,39 +959,44 @@ def select_option_contract_with_reason(
     if not right_pool:
         return None, "OPTION_CHAIN_EMPTY"
 
-    # Apply liquidity filter & OpEx pin filter.
-    liquid: list[OptionContract] = []
-    for c in right_pool:
-        if min_allowed_exp is not None and c.expiration < min_allowed_exp:
-            continue
-        if c.open_interest < l3.min_option_open_interest:
-            continue
-        if c.mid <= 0.0:
-            continue
-        if c.spread > l3.max_option_spread_dollars:
-            continue
-        if (c.spread / c.mid) > l3.max_option_spread_pct_of_mid:
-            continue
-        liquid.append(c)
-
-    if not liquid:
-        return None, "OPTION_LIQUIDITY_FILTER"
-
-    # Filter out expired contracts and match by trading-session DTE tier bounds
-    # (so Friday -> Monday is 1 trading DTE); if OpEx roll pushed expiration further out,
-    # pick earliest unexpired post-OpEx expiration.
     as_of_d = to_et_timestamp(chain.as_of_et).date()
-    unexpired = [c for c in liquid if c.expiration >= as_of_d]
-    in_tier_exp = [
-        c
-        for c in unexpired
-        if tier_cfg.dte_min <= trading_session_dte(as_of_d, c.expiration) <= tier_cfg.dte_max
-    ]
-    if not in_tier_exp and min_allowed_exp is not None and unexpired:
-        earliest_post_opex = min(c.expiration for c in unexpired)
-        in_tier_exp = [c for c in unexpired if c.expiration == earliest_post_opex]
-    elif not in_tier_exp:
-        return None, "OPTION_DTE_TIER_MISSING"
+
+    def _filter_liquid_and_tier(
+        max_spread_dollars: float,
+    ) -> tuple[list[OptionContract], list[OptionContract]]:
+        liq: list[OptionContract] = []
+        for c in right_pool:
+            if min_allowed_exp is not None and c.expiration < min_allowed_exp:
+                continue
+            if c.open_interest < l3.min_option_open_interest:
+                continue
+            if c.mid <= 0.0:
+                continue
+            if c.spread > max_spread_dollars:
+                continue
+            if (c.spread / c.mid) > l3.max_option_spread_pct_of_mid:
+                continue
+            liq.append(c)
+
+        unexpired = [c for c in liq if c.expiration >= as_of_d]
+        in_tier = [
+            c
+            for c in unexpired
+            if tier_cfg.dte_min <= trading_session_dte(as_of_d, c.expiration) <= tier_cfg.dte_max
+        ]
+        if not in_tier and min_allowed_exp is not None and unexpired:
+            earliest_post_opex = min(c.expiration for c in unexpired)
+            in_tier = [c for c in unexpired if c.expiration == earliest_post_opex]
+        return liq, in_tier
+
+    def _fails_min_put_iv(spec: OptionPositionSpec) -> bool:
+        return (
+            direction == "PUT"
+            and l3.min_contract_iv_put is not None
+            and (not math.isfinite(spec.entry_iv) or spec.entry_iv < l3.min_contract_iv_put)
+        )
+
+    liquid, in_tier_exp = _filter_liquid_and_tier(l3.max_option_spread_dollars)
 
     exec_sym = resolve_execution_symbol(
         symbol,
@@ -1019,6 +1024,18 @@ def select_option_contract_with_reason(
     )
 
     if should_use_spread:
+        if l3.debit_spread_max_leg_spread_dollars is None:
+            spread_liquid, spread_in_tier_exp = liquid, in_tier_exp
+        else:
+            spread_liquid, spread_in_tier_exp = _filter_liquid_and_tier(
+                l3.debit_spread_max_leg_spread_dollars
+            )
+        if l3.enforce_debit_spread_delta_band and not l3.debit_spread_fallback_to_long_option:
+            if not spread_liquid:
+                return None, "OPTION_LIQUIDITY_FILTER"
+            if not spread_in_tier_exp:
+                return None, "OPTION_DTE_TIER_MISSING"
+
         long_rng = (
             l3.debit_spread_call_long_delta
             if direction == "CALL"
@@ -1033,13 +1050,15 @@ def select_option_contract_with_reason(
         short_target = 0.5 * (short_rng[0] + short_rng[1])
 
         by_exp: dict[date, list[OptionContract]] = {}
-        for c in in_tier_exp:
+        for c in spread_in_tier_exp:
             by_exp.setdefault(c.expiration, []).append(c)
 
         for exp in sorted(by_exp):
             exp_pool = by_exp[exp]
             long_cands = [c for c in exp_pool if long_rng[0] <= abs(c.delta) <= long_rng[1]]
             if not long_cands:
+                if l3.enforce_debit_spread_delta_band:
+                    continue
                 long_cands = exp_pool
             long_leg_c = min(long_cands, key=lambda c: abs(abs(c.delta) - long_target))
 
@@ -1056,8 +1075,12 @@ def select_option_contract_with_reason(
                     or (direction == "PUT" and c.strike < long_leg_c.strike)
                 )
                 and short_rng[0] <= abs(c.delta) <= short_rng[1]
+                and (
+                    not l3.enforce_debit_spread_delta_band
+                    or abs(long_leg_c.delta - c.delta) >= 0.15
+                )
             ]
-            if not short_cands:
+            if not short_cands and not l3.enforce_debit_spread_delta_band:
                 short_cands = [
                     c
                     for c in exp_pool
@@ -1099,6 +1122,8 @@ def select_option_contract_with_reason(
                 entry_iv=long_leg_c.iv,
                 entry_delta=long_leg_c.delta - short_leg_c.delta,
             )
+            if _fails_min_put_iv(spec):
+                return None, "CONTRACT_IV_BELOW_MIN_PUT"
             return (
                 SelectedOptionPlan(
                     execution_symbol=exec_sym,
@@ -1116,6 +1141,14 @@ def select_option_contract_with_reason(
                 ),
                 "",
             )
+
+        if l3.enforce_debit_spread_delta_band and not l3.debit_spread_fallback_to_long_option:
+            return None, "OPTION_SPREAD_DELTA_BAND_MISSING"
+
+    if not liquid:
+        return None, "OPTION_LIQUIDITY_FILTER"
+    if not in_tier_exp:
+        return None, "OPTION_DTE_TIER_MISSING"
 
     delta_cands = [c for c in in_tier_exp if d_min <= abs(c.delta) <= d_max]
     if not delta_cands:
@@ -1137,6 +1170,8 @@ def select_option_contract_with_reason(
         entry_iv=chosen.iv,
         entry_delta=chosen.delta,
     )
+    if _fails_min_put_iv(spec):
+        return None, "CONTRACT_IV_BELOW_MIN_PUT"
     return (
         SelectedOptionPlan(
             execution_symbol=exec_sym,

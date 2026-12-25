@@ -226,6 +226,7 @@ class Layer1Config:
     daily_sma_slow_sessions: int = 50
     min_atm_iv_entry_put: float | None = None
     block_put_setup_a_in_bull_trend: bool = False
+    block_put_setup_b_in_bull_trend: bool = False
     bull_trend_put_min_vix: float | None = None
     block_calls_in_bear_trend: bool = False
     disable_put_wall_magnet_boost_in_bull_trend: bool = False
@@ -398,6 +399,12 @@ class Layer1Config:
                     base.block_put_setup_a_in_bull_trend,
                 )
             ),
+            block_put_setup_b_in_bull_trend=bool(
+                data.get(
+                    "block_put_setup_b_in_bull_trend",
+                    base.block_put_setup_b_in_bull_trend,
+                )
+            ),
             bull_trend_put_min_vix=(
                 float(raw_bull_put_min_vix) if raw_bull_put_min_vix is not None else None
             ),
@@ -433,6 +440,8 @@ class Layer2Config:
     macro_pivot_stop_buffer_dollars: float = 1.00
     vix_rising_lookback_bars: int = 2
     put_setup_a_min_rvol: float = 0.0
+    enable_put_setup_b: bool = True
+    put_setup_b_retest_min_rvol: float = 0.0
     defer_vwap_pullback_latch_until_accepted: bool = False
     rolling_anchor_lookback_sessions: int | None = None
     wire_profile_and_reclaim_context: bool = False
@@ -447,6 +456,15 @@ class Layer2Config:
         if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
             raise ValueError(
                 f"put_setup_a_min_rvol must be finite and >= 0, got {self.put_setup_a_min_rvol}"
+            )
+        if (
+            isinstance(self.put_setup_b_retest_min_rvol, bool)
+            or not math.isfinite(self.put_setup_b_retest_min_rvol)
+            or self.put_setup_b_retest_min_rvol < 0.0
+        ):
+            raise ValueError(
+                "put_setup_b_retest_min_rvol must be finite and >= 0, "
+                f"got {self.put_setup_b_retest_min_rvol}"
             )
         if self.rolling_anchor_lookback_sessions is not None and (
             isinstance(self.rolling_anchor_lookback_sessions, bool)
@@ -511,6 +529,11 @@ class Layer2Config:
         raw_resets = data.get("rvol_epoch_reset_dates", base.rvol_epoch_reset_dates)
         if isinstance(raw_resets, (str, bytes)) or not isinstance(raw_resets, (list, tuple)):
             raise ValueError("rvol_epoch_reset_dates must be a list or tuple of ISO date strings")
+        raw_put_b_rvol = data.get("put_setup_b_retest_min_rvol", base.put_setup_b_retest_min_rvol)
+        if isinstance(raw_put_b_rvol, bool):
+            raise ValueError(
+                f"put_setup_b_retest_min_rvol must be a float, got bool {raw_put_b_rvol}"
+            )
         raw_imp_lb = data.get("call_impulse_lookback_bars", base.call_impulse_lookback_bars)
         if isinstance(raw_imp_lb, bool):
             raise ValueError(
@@ -556,6 +579,10 @@ class Layer2Config:
             put_setup_a_min_rvol=float(
                 data.get("put_setup_a_min_rvol", base.put_setup_a_min_rvol)
             ),
+            enable_put_setup_b=bool(
+                data.get("enable_put_setup_b", base.enable_put_setup_b)
+            ),
+            put_setup_b_retest_min_rvol=float(raw_put_b_rvol),
             defer_vwap_pullback_latch_until_accepted=bool(
                 data.get(
                     "defer_vwap_pullback_latch_until_accepted",
@@ -627,6 +654,11 @@ class Layer3Config:
     iv_rank_min_periods: int = 20
     max_implied_chart_stop_pct: float | None = None
     vp_composite_lookback_sessions: int | None = None
+    enforce_debit_spread_delta_band: bool = False
+    debit_spread_max_leg_spread_dollars: float | None = None
+    debit_spread_fallback_to_long_option: bool = False
+    min_contract_iv_put: float | None = None
+    apply_chart_stop_geometry_to_spreads: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -683,6 +715,24 @@ class Layer3Config:
                 "vp_composite_lookback_sessions must be int >= 5 when set, "
                 f"got {self.vp_composite_lookback_sessions}"
             )
+        if self.debit_spread_max_leg_spread_dollars is not None and (
+            isinstance(self.debit_spread_max_leg_spread_dollars, bool)
+            or not math.isfinite(self.debit_spread_max_leg_spread_dollars)
+            or self.debit_spread_max_leg_spread_dollars <= 0.0
+        ):
+            raise ValueError(
+                "debit_spread_max_leg_spread_dollars must be finite and > 0, "
+                f"got {self.debit_spread_max_leg_spread_dollars}"
+            )
+        if self.min_contract_iv_put is not None and (
+            isinstance(self.min_contract_iv_put, bool)
+            or not math.isfinite(self.min_contract_iv_put)
+            or self.min_contract_iv_put <= 0.0
+        ):
+            raise ValueError(
+                "min_contract_iv_put must be finite and > 0, "
+                f"got {self.min_contract_iv_put}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer3Config:
@@ -701,6 +751,29 @@ class Layer3Config:
             raise ValueError(
                 f"vp_composite_lookback_sessions must be an int or None, got bool {raw_vp_comp_lb}"
             )
+        raw_ds_max_spread = data.get(
+            "debit_spread_max_leg_spread_dollars",
+            base.debit_spread_max_leg_spread_dollars,
+        )
+        if isinstance(raw_ds_max_spread, bool):
+            raise ValueError(
+                "debit_spread_max_leg_spread_dollars must be a float or None, "
+                f"got bool {raw_ds_max_spread}"
+            )
+        raw_min_contract_iv_put = data.get("min_contract_iv_put", base.min_contract_iv_put)
+        if isinstance(raw_min_contract_iv_put, bool):
+            raise ValueError(
+                f"min_contract_iv_put must be a float or None, got bool {raw_min_contract_iv_put}"
+            )
+        raw_min_oi = data.get("min_option_open_interest", base.min_option_open_interest)
+        if isinstance(raw_min_oi, bool):
+            raise ValueError(f"min_option_open_interest must be an int, got bool {raw_min_oi}")
+        raw_iv_lb = data.get("iv_rank_lookback_sessions", base.iv_rank_lookback_sessions)
+        if isinstance(raw_iv_lb, bool):
+            raise ValueError(f"iv_rank_lookback_sessions must be an int, got bool {raw_iv_lb}")
+        raw_iv_min_p = data.get("iv_rank_min_periods", base.iv_rank_min_periods)
+        if isinstance(raw_iv_min_p, bool):
+            raise ValueError(f"iv_rank_min_periods must be an int, got bool {raw_iv_min_p}")
         raw_tiers = data.get("contract_tiers")
         tiers = (
             {
@@ -733,9 +806,7 @@ class Layer3Config:
             max_option_spread_pct_of_mid=float(
                 data.get("max_option_spread_pct_of_mid", base.max_option_spread_pct_of_mid)
             ),
-            min_option_open_interest=int(
-                data.get("min_option_open_interest", base.min_option_open_interest)
-            ),
+            min_option_open_interest=int(raw_min_oi),
             high_iv_rank_threshold=float(
                 data.get("high_iv_rank_threshold", base.high_iv_rank_threshold)
             ),
@@ -816,17 +887,39 @@ class Layer3Config:
             high_atm_iv_spread_threshold=(
                 float(raw_high_atm_iv) if raw_high_atm_iv is not None else None
             ),
-            iv_rank_lookback_sessions=int(
-                data.get("iv_rank_lookback_sessions", base.iv_rank_lookback_sessions)
-            ),
-            iv_rank_min_periods=int(
-                data.get("iv_rank_min_periods", base.iv_rank_min_periods)
-            ),
+            iv_rank_lookback_sessions=int(raw_iv_lb),
+            iv_rank_min_periods=int(raw_iv_min_p),
             max_implied_chart_stop_pct=(
                 float(raw_max_chart_stop) if raw_max_chart_stop is not None else None
             ),
             vp_composite_lookback_sessions=(
                 int(raw_vp_comp_lb) if raw_vp_comp_lb is not None else None
+            ),
+            enforce_debit_spread_delta_band=bool(
+                data.get(
+                    "enforce_debit_spread_delta_band",
+                    base.enforce_debit_spread_delta_band,
+                )
+            ),
+            debit_spread_max_leg_spread_dollars=(
+                float(raw_ds_max_spread) if raw_ds_max_spread is not None else None
+            ),
+            debit_spread_fallback_to_long_option=bool(
+                data.get(
+                    "debit_spread_fallback_to_long_option",
+                    base.debit_spread_fallback_to_long_option,
+                )
+            ),
+            min_contract_iv_put=(
+                float(raw_min_contract_iv_put)
+                if raw_min_contract_iv_put is not None
+                else None
+            ),
+            apply_chart_stop_geometry_to_spreads=bool(
+                data.get(
+                    "apply_chart_stop_geometry_to_spreads",
+                    base.apply_chart_stop_geometry_to_spreads,
+                )
             ),
         )
 
