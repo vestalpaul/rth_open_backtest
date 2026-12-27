@@ -633,6 +633,278 @@ def build_wave6a_hypothesis_grid(
     )
 
 
+def build_wave7a_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12 pre-registered Wave 7A Bull-Market Options Engine candidates."""
+    w6 = build_wave6a_hypothesis_grid(base_cfg)
+    w7_c00_cfg = replace(
+        w6[2].config,
+        layer1=replace(w6[2].config.layer1, require_bull_trend_for_calls=False),
+        layer2=replace(
+            w6[2].config.layer2,
+            enable_put_setup_a=False,
+            enable_put_setup_b=False,
+            enable_call_setup_a=True,
+            call_max_vix_vwap_ratio=1.0,
+        ),
+        layer3=replace(
+            w6[2].config.layer3,
+            call_structure_mode="DEFAULT",
+            call_dte_tier_override=None,
+            credit_dte_tier_override=None,
+        ),
+        risk=replace(w6[2].config.risk, allow_selective_trend_window=False),
+    )
+    w7_c01_cfg = replace(
+        w7_c00_cfg,
+        layer1=replace(
+            w7_c00_cfg.layer1,
+            require_bull_trend_for_calls=True,
+            exempt_bull_trend_calls_from_positive_gex=True,
+            min_vix_entry_call=11.5,
+        ),
+        layer2=replace(
+            w7_c00_cfg.layer2,
+            call_setup_b_buffered_stop=True,
+            call_breadth_allow_vwap_trend_pullback=True,
+        ),
+        layer3=replace(
+            w7_c00_cfg.layer3,
+            call_wall_front_run_positive_gex_only=True,
+        ),
+        risk=replace(
+            w7_c00_cfg.risk,
+            allow_selective_trend_window=True,
+            call_alloc_pct=0.015,
+            call_alloc_max_pct=0.020,
+        ),
+    )
+    w7_c02_cfg = replace(
+        w7_c01_cfg,
+        layer3=replace(
+            w7_c01_cfg.layer3,
+            call_structure_mode="ALWAYS_DEBIT_SPREAD",
+            call_dte_tier_override="3_5_DTE",
+            debit_spread_fallback_to_long_option=False,
+        ),
+        risk=replace(
+            w7_c01_cfg.risk,
+            call_t1_gain_pct=0.30,
+            call_t2_gain_pct=0.60,
+            debit_spread_hard_stop_pct=-0.35,
+        ),
+    )
+    w7_c03_cfg = replace(
+        w7_c02_cfg,
+        layer3=replace(w7_c02_cfg.layer3, call_dte_tier_override="5_10_DTE"),
+        risk=replace(w7_c02_cfg.risk, call_t1_gain_pct=0.35, call_t2_gain_pct=0.70),
+    )
+    w7_c04_cfg = replace(
+        w7_c03_cfg,
+        layer2=replace(w7_c03_cfg.layer2, call_max_vix_vwap_ratio=1.015),
+    )
+    w7_c05_cfg = replace(
+        w7_c01_cfg,
+        layer3=replace(
+            w7_c01_cfg.layer3,
+            call_structure_mode="BULL_PUT_CREDIT_SPREAD",
+            call_dte_tier_override="3_5_DTE",
+            credit_spread_put_short_delta=(0.22, 0.32),
+            min_credit_dollars=0.35,
+            min_credit_to_width_ratio=0.10,
+        ),
+        risk=replace(
+            w7_c01_cfg.risk,
+            credit_spread_profit_target_pct=0.50,
+            credit_spread_stop_loss_mult=1.25,
+        ),
+    )
+    w7_c06_cfg = replace(
+        w7_c05_cfg,
+        layer2=replace(w7_c05_cfg.layer2, call_max_vix_vwap_ratio=1.015),
+    )
+    w7_c07_cfg = replace(
+        w7_c06_cfg,
+        layer3=replace(
+            w7_c06_cfg.layer3,
+            call_dte_tier_override="5_10_DTE",
+            credit_spread_put_short_delta=(0.24, 0.34),
+            min_credit_dollars=0.45,
+            min_credit_to_width_ratio=0.12,
+        ),
+        risk=replace(
+            w7_c06_cfg.risk,
+            credit_spread_profit_target_pct=0.55,
+            credit_spread_stop_loss_mult=1.25,
+        ),
+    )
+    w7_c08_cfg = replace(
+        w7_c06_cfg,
+        layer3=replace(
+            w7_c06_cfg.layer3,
+            call_dte_tier_override="5_10_DTE",
+            credit_spread_put_short_delta=(0.18, 0.28),
+            min_credit_dollars=0.35,
+            min_credit_to_width_ratio=0.09,
+        ),
+        risk=replace(
+            w7_c06_cfg.risk,
+            credit_spread_profit_target_pct=0.50,
+            credit_spread_stop_loss_mult=1.50,
+        ),
+    )
+    w7_c09_cfg = replace(
+        w7_c07_cfg,
+        layer2=replace(w7_c07_cfg.layer2, call_breadth_mode="TICK_OR_NON_TICK_FALLBACK"),
+    )
+    w7_c10_cfg = replace(
+        w7_c07_cfg,
+        layer3=replace(
+            w7_c07_cfg.layer3,
+            call_structure_mode="CREDIT_HIGH_IV_DEBIT_LOW_IV",
+            bull_credit_min_vix=15.0,
+            bull_credit_min_iv_rank=25.0,
+            debit_spread_fallback_to_long_option=False,
+        ),
+        risk=replace(
+            w7_c07_cfg.risk,
+            call_t1_gain_pct=0.35,
+            call_t2_gain_pct=0.70,
+            debit_spread_hard_stop_pct=-0.35,
+        ),
+    )
+    w7_c11_cfg = replace(
+        w7_c10_cfg,
+        layer1=replace(w7_c10_cfg.layer1, pre_catalyst_max_dte=5),
+        layer3=replace(
+            w7_c10_cfg.layer3,
+            bull_credit_min_vix=16.0,
+            credit_dte_tier_override="3_5_DTE",
+            call_dte_tier_override="5_10_DTE",
+            min_credit_dollars=0.35,
+            min_credit_to_width_ratio=0.10,
+        ),
+        risk=replace(w7_c10_cfg.risk, pre_catalyst_max_dte=5),
+    )
+
+    return (
+        ShortDteCandidateSpec(
+            candidate_id="W7_C00_w6c02_call_only_control",
+            complexity_rank=0,
+            description="W6_C02 call-only control (puts disabled, default structure)",
+            config=w7_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C01_bull_only_long_call_control",
+            complexity_rank=1,
+            description="W7_C00 + bull-only CALL unlock, buffered stop, 1.5% call alloc",
+            config=w7_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C02_swing_call_debit_3_5dte",
+            complexity_rank=2,
+            description="W7_C01 + ALWAYS_DEBIT_SPREAD 3_5_DTE (T1 0.30, T2 0.60, HS -0.35)",
+            config=w7_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C03_swing_call_debit_5_10dte",
+            complexity_rank=3,
+            description="W7_C02 + 5_10_DTE swing call vertical (T1 0.35, T2 0.70)",
+            config=w7_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C04_swing_call_debit_5_10dte_vix_pb",
+            complexity_rank=4,
+            description="W7_C03 + call_max_vix_vwap_ratio=1.015 mild VIX pullback guard",
+            config=w7_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C05_bull_put_credit_3_5dte_d27_pt50",
+            complexity_rank=5,
+            description="W7_C01 + Bull Put Credit Spread 3_5_DTE d22-32 PT50 SL1.25x",
+            config=w7_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C06_bull_put_credit_3_5dte_vix_pb",
+            complexity_rank=6,
+            description="W7_C05 + call_max_vix_vwap_ratio=1.015 mild VIX pullback guard",
+            config=w7_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C07_bull_put_credit_5_10dte_d29_pt55",
+            complexity_rank=7,
+            description="W7_C06 + 5_10_DTE Bull Put Credit Spread d24-34 cr>=0.45/12% PT55",
+            config=w7_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C08_bull_put_credit_5_10dte_otm23_pt50",
+            complexity_rank=8,
+            description="W7_C06 + 5_10_DTE Bull Put Credit Spread d18-28 cr>=0.35/9% PT50 SL1.5x",
+            config=w7_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C09_bull_put_credit_5_10dte_tick_fb",
+            complexity_rank=9,
+            description="W7_C07 + TICK_OR_NON_TICK_FALLBACK breadth mode",
+            config=w7_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C10_hybrid_credit_vix15_else_5_10_debit",
+            complexity_rank=10,
+            description="W7_C07 + IV-adaptive router (VIX>=15 or IVR>=25 credit else 5_10 debit)",
+            config=w7_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7_C11_hybrid_credit35_vix16_else_debit510",
+            complexity_rank=11,
+            description="W7_C10 + VIX>=16 3_5 credit else 5_10 debit + pre_catalyst_max_dte=5",
+            config=w7_c11_cfg,
+        ),
+    )
+
+
+def select_modal_consensus_candidate(
+    folds_df: pd.DataFrame,
+    candidates: Sequence[ShortDteCandidateSpec],
+) -> tuple[ShortDteCandidateSpec, int]:
+    """Select the modal WFA fold winner breaking ties by lower complexity then recency."""
+    cand_tuple = validate_unique_candidates(candidates)
+    if folds_df.empty:
+        raise ValueError("folds_df must be non-empty")
+    if "selected_candidate_id" not in folds_df.columns:
+        raise ValueError("folds_df must contain 'selected_candidate_id' column")
+
+    by_id = {c.candidate_id: c for c in cand_tuple}
+    win_counts: dict[str, int] = defaultdict(int)
+    latest_fold_won: dict[str, int] = {}
+    selected_ids = [str(v) for v in folds_df["selected_candidate_id"].tolist()]
+    fold_indices = (
+        [int(v) for v in folds_df["fold_index"].tolist()]
+        if "fold_index" in folds_df.columns
+        else list(range(len(selected_ids)))
+    )
+
+    for cid, fold_num in zip(selected_ids, fold_indices, strict=True):
+        if cid not in by_id:
+            raise ValueError(f"Unknown selected_candidate_id '{cid}' in folds_df")
+        win_counts[cid] += 1
+        prev_latest = latest_fold_won.get(cid)
+        if prev_latest is None or fold_num > prev_latest:
+            latest_fold_won[cid] = fold_num
+
+    winners = [by_id[cid] for cid in win_counts]
+    winner = max(
+        winners,
+        key=lambda c: (
+            win_counts[c.candidate_id],
+            -c.complexity_rank,
+            latest_fold_won[c.candidate_id],
+        ),
+    )
+    return winner, win_counts[winner.candidate_id]
+
+
 @dataclass(frozen=True)
 class ShortDteWalkForwardConfig:
     """Configuration for disjoint quarterly walk-forward validation."""

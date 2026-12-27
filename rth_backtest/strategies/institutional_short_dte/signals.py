@@ -710,6 +710,7 @@ def evaluate_call_alignment_gate(
     primary_session_open: float | None = None,
     paired_session_open: float | None = None,
     breadth_session_open: float | None = None,
+    call_max_vix_vwap_ratio: float = 1.0,
 ) -> GateVerdict:
     """Enforce Section 3.3 Strict Counter-Trend Call Alignment Gate."""
     if (
@@ -719,11 +720,27 @@ def evaluate_call_alignment_gate(
         or not math.isfinite(vix_vwap)
     ):
         return GateVerdict(passed=False, reason="Missing VIX or VIX_Intraday_VWAP for Call gate")
-    if vix_close >= vix_vwap:
-        return GateVerdict(
-            passed=False,
-            reason=f"Call rejected: VIX {vix_close:.2f} >= VIX_Intraday_VWAP {vix_vwap:.2f}",
-        )
+    if call_max_vix_vwap_ratio <= 1.0:
+        if vix_close >= vix_vwap:
+            return GateVerdict(
+                passed=False,
+                reason=f"Call rejected: VIX {vix_close:.2f} >= VIX_Intraday_VWAP {vix_vwap:.2f}",
+            )
+    else:
+        vix_cap = vix_vwap * call_max_vix_vwap_ratio
+        if vix_close >= vix_cap:
+            return GateVerdict(
+                passed=False,
+                reason=(
+                    f"Call rejected: VIX {vix_close:.2f} >= "
+                    f"VIX_Intraday_VWAP*{call_max_vix_vwap_ratio:.4f} ({vix_cap:.2f})"
+                ),
+            )
+        if vix_close >= vix_vwap and vix_rising_2bars:
+            return GateVerdict(
+                passed=False,
+                reason="Call rejected: VIX rising over prior 2 bars during mild VIX pullback",
+            )
 
     eff_mode: CallBreadthMode = call_breadth_mode
     if call_breadth_mode == "TICK_OR_NON_TICK_FALLBACK":
@@ -952,64 +969,66 @@ class SetupStateMachine:
             primary_session_open=ctx.primary_session_open,
             paired_session_open=ctx.paired_session_open,
             breadth_session_open=ctx.breadth_session_open,
+            call_max_vix_vwap_ratio=self.config.call_max_vix_vwap_ratio,
         )
 
         # 1. PUT_SETUP_A — Failed Relief Bounce into Resistance
-        res_levels: list[tuple[str, float]] = []
-        if math.isfinite(ctx.intraday_vwap):
-            res_levels.append(("Intraday_VWAP", ctx.intraday_vwap))
-        if ctx.avwap_lower_high_C is not None and math.isfinite(ctx.avwap_lower_high_C):
-            res_levels.append(("AVWAP_lower_high_C", ctx.avwap_lower_high_C))
-        if ctx.liquidity.pdh is not None:
-            res_levels.append(("PDH", ctx.liquidity.pdh))
-        if ctx.liquidity.onh is not None:
-            res_levels.append(("ONH", ctx.liquidity.onh))
-        if ctx.upper_hvn_edge is not None:
-            res_levels.append(("Upper_HVN", ctx.upper_hvn_edge))
+        if self.config.enable_put_setup_a:
+            res_levels: list[tuple[str, float]] = []
+            if math.isfinite(ctx.intraday_vwap):
+                res_levels.append(("Intraday_VWAP", ctx.intraday_vwap))
+            if ctx.avwap_lower_high_C is not None and math.isfinite(ctx.avwap_lower_high_C):
+                res_levels.append(("AVWAP_lower_high_C", ctx.avwap_lower_high_C))
+            if ctx.liquidity.pdh is not None:
+                res_levels.append(("PDH", ctx.liquidity.pdh))
+            if ctx.liquidity.onh is not None:
+                res_levels.append(("ONH", ctx.liquidity.onh))
+            if ctx.upper_hvn_edge is not None:
+                res_levels.append(("Upper_HVN", ctx.upper_hvn_edge))
 
-        bearish_engulfing = (
-            ctx.close_5m < ctx.open_5m
-            and ctx.prev_close_5m > ctx.prev_open_5m
-            and ctx.open_5m >= ctx.prev_close_5m
-            and ctx.close_5m <= ctx.prev_open_5m
-        )
-        lower_high_rejection = (
-            ctx.close_5m < ctx.open_5m
-            and ctx.high_5m <= ctx.prev_high_5m
-        )
-        put_a_rvol_ok = self.config.put_setup_a_min_rvol <= 0.0 or (
-            math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.put_setup_a_min_rvol
-        )
-        if (
-            (bearish_engulfing or lower_high_rejection)
-            and put_ext.passed
-            and put_gate.passed
-            and put_a_rvol_ok
-        ):
-            tol = self.config.resistance_tolerance_pct
-            for name, lvl in res_levels:
-                tagged = (
-                    ctx.high_5m >= lvl * (1.0 - tol)
-                    and ctx.high_5m <= lvl * (1.0 + tol) * 1.002
-                )
-                if tagged and ctx.close_5m < lvl:
-                    swing_high = max(ctx.high_5m, ctx.prev_high_5m)
-                    stop_lvl = swing_high + ctx.close_5m * self.config.chart_stop_buffer_pct
-                    signals.append(
-                        SetupSignal(
-                            symbol=sym,
-                            timestamp_et=ctx.bar_timestamp_et,
-                            direction="PUT",
-                            setup_type="PUT_SETUP_A",
-                            reference_level_name=name,
-                            reference_level_price=lvl,
-                            chart_invalidation_level=stop_lvl,
-                            signal_close=ctx.close_5m,
-                            rvol_5m=ctx.rvol_5m,
-                            reason=f"Failed relief bounce at {name} ({lvl:.2f})",
-                        )
+            bearish_engulfing = (
+                ctx.close_5m < ctx.open_5m
+                and ctx.prev_close_5m > ctx.prev_open_5m
+                and ctx.open_5m >= ctx.prev_close_5m
+                and ctx.close_5m <= ctx.prev_open_5m
+            )
+            lower_high_rejection = (
+                ctx.close_5m < ctx.open_5m
+                and ctx.high_5m <= ctx.prev_high_5m
+            )
+            put_a_rvol_ok = self.config.put_setup_a_min_rvol <= 0.0 or (
+                math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.put_setup_a_min_rvol
+            )
+            if (
+                (bearish_engulfing or lower_high_rejection)
+                and put_ext.passed
+                and put_gate.passed
+                and put_a_rvol_ok
+            ):
+                tol = self.config.resistance_tolerance_pct
+                for name, lvl in res_levels:
+                    tagged = (
+                        ctx.high_5m >= lvl * (1.0 - tol)
+                        and ctx.high_5m <= lvl * (1.0 + tol) * 1.002
                     )
-                    break
+                    if tagged and ctx.close_5m < lvl:
+                        swing_high = max(ctx.high_5m, ctx.prev_high_5m)
+                        stop_lvl = swing_high + ctx.close_5m * self.config.chart_stop_buffer_pct
+                        signals.append(
+                            SetupSignal(
+                                symbol=sym,
+                                timestamp_et=ctx.bar_timestamp_et,
+                                direction="PUT",
+                                setup_type="PUT_SETUP_A",
+                                reference_level_name=name,
+                                reference_level_price=lvl,
+                                chart_invalidation_level=stop_lvl,
+                                signal_close=ctx.close_5m,
+                                rvol_5m=ctx.rvol_5m,
+                                reason=f"Failed relief bounce at {name} ({lvl:.2f})",
+                            )
+                        )
+                        break
 
         # 2. PUT_SETUP_B — Confirmed Support Breakdown & Two-Phase Retest State Machine
         rvol_ok = math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.rvol_breakout_min

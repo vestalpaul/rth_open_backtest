@@ -766,7 +766,7 @@ class BacktestArtifacts:
         summary: PortfolioSummary | None = None
         if summary_path.exists() and summary_path.stat().st_size > 0:
             try:
-                raw_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                raw_summary = json.loads(summary_path.read_text(encoding="utf-8-sig"))
                 if isinstance(raw_summary, Mapping):
                     summary = PortfolioSummary.from_dict(raw_summary)
             except (json.JSONDecodeError, OSError, TypeError, ValueError):

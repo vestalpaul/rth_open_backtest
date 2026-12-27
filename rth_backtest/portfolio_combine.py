@@ -141,8 +141,15 @@ def _extract_sleeve_maps(
         dates.add(d_norm)
         pnl_map[d_norm] = pnl_val
         if has_trades_count:
-            cnt_val = int(float(raw_cnt)) if raw_cnt is not None and pd.notna(raw_cnt) else 0
-            count_map[d_norm] = max(0, cnt_val)
+            if raw_cnt is None or pd.isna(raw_cnt):
+                count_map[d_norm] = 0
+            else:
+                cnt_f = float(raw_cnt)
+                if not math.isfinite(cnt_f) or cnt_f < 0.0:
+                    raise ValueError(
+                        f"Invalid trades_count {raw_cnt!r} on '{d_norm}' in sleeve '{sleeve.name}'"
+                    )
+                count_map[d_norm] = int(cnt_f)
         elif trade_counts_from_log:
             count_map[d_norm] = trade_counts_from_log.get(d_norm, 0)
         else:
@@ -273,6 +280,20 @@ class SleeveSpec:
                     raise ValueError(
                         f"Non-finite daily_pnl on '{d_norm}' in sleeve '{self.name}'"
                     )
+            if "trades_count" in self.equity_curve.columns:
+                for raw_d, raw_cnt in zip(
+                    self.equity_curve["session_date"].tolist(),
+                    self.equity_curve["trades_count"].tolist(),
+                    strict=True,
+                ):
+                    if raw_cnt is not None and pd.notna(raw_cnt):
+                        cnt_f = float(raw_cnt)
+                        if not math.isfinite(cnt_f) or cnt_f < 0.0:
+                            d_norm = _validate_iso_session_date(raw_d, f"{self.name}.session_date")
+                            raise ValueError(
+                                f"Invalid trades_count {raw_cnt!r} on '{d_norm}' "
+                                f"in sleeve '{self.name}'"
+                            )
 
 
 @dataclass(frozen=True)
@@ -521,11 +542,16 @@ def load_sleeve_from_dir(
             raise FileNotFoundError(f"Trade log file not found: {candidate}")
         tr_path = candidate
     else:
-        for fname in _DEFAULT_TRADES_FILES:
-            candidate = base_dir / fname
-            if candidate.is_file():
-                tr_path = candidate
-                break
+        if equity_file is not None and equity_file.endswith("_equity_curve.csv"):
+            inferred = base_dir / f"{equity_file.removesuffix('_equity_curve.csv')}_trade_log.csv"
+            if inferred.is_file():
+                tr_path = inferred
+        if tr_path is None:
+            for fname in _DEFAULT_TRADES_FILES:
+                candidate = base_dir / fname
+                if candidate.is_file():
+                    tr_path = candidate
+                    break
 
     eq_df = _read_csv_tolerating_empty(eq_path)
     tr_df = _read_csv_tolerating_empty(tr_path) if tr_path is not None else pd.DataFrame()

@@ -113,6 +113,7 @@ class _ActiveExecutionState:
     last_valid_short_iv: float = 0.25
     last_valid_iv_date: date = date(1970, 1, 1)
     last_valid_half_spread: float = 0.01
+    max_risk_per_contract_usd: float = 0.0
 
 
 @dataclass
@@ -515,6 +516,9 @@ def _compute_expiration_intrinsic(pos: OpenOptionPosition, spot: float) -> float
         if pos.right == "C"
         else max(0.0, pos.short_strike - spot)
     )
+    if pos.entry_structure == "credit_spread":
+        width = abs(pos.short_strike - pos.long_strike)
+        return float(min(width, max(0.0, short_int - long_int)))
     return float(max(0.0, long_int - short_int))
 
 
@@ -657,6 +661,19 @@ def _mark_position_quotes(
     short_c = chain.find_contract(pos.right, pos.short_strike, pos.expiration)
     if short_c is not None and _has_valid_contract_quote(short_c):
         short_mid, short_ask = short_c.mid, short_c.ask
+        short_iv_cur = (
+            short_c.iv
+            if (math.isfinite(short_c.iv) and short_c.iv > 0.0)
+            else (
+                short_entry_iv
+                if (
+                    short_entry_iv is not None
+                    and math.isfinite(short_entry_iv)
+                    and short_entry_iv > 0.0
+                )
+                else long_iv
+            )
+        )
     else:
         short_iv_fb = (
             short_entry_iv
@@ -667,7 +684,15 @@ def _mark_position_quotes(
             )
             else long_iv
         )
-        short_mid, _, short_ask, _ = _reprice_missing_leg(pos.short_strike, short_iv_fb)
+        short_mid, _, short_ask, short_iv_cur = _reprice_missing_leg(
+            pos.short_strike, short_iv_fb
+        )
+
+    if pos.entry_structure == "credit_spread":
+        width = abs(pos.short_strike - pos.long_strike)
+        close_mid = min(width, max(0.0, short_mid - long_mid))
+        close_ask = min(width, max(close_mid, short_ask - long_bid))
+        return close_mid, close_ask, short_iv_cur
 
     spread_mid = max(0.0, long_mid - short_mid)
     spread_bid = max(0.0, long_bid - short_ask)
@@ -797,24 +822,36 @@ class InstitutionalShortDteRunner:
             config=self.config.risk,
             update_excursions=False,
         )
-        eff_intra_mark = i_mid + act.position.locked_short_credit_per_share
-        hard_limit = act.position.entry_fill_price * (1.0 + hard_pct) + 1e-9
-        be_protected_hard = (
-            intra_dec.triggered
-            and intra_dec.layer == "BREAKEVEN_STOP"
-            and eff_intra_mark <= hard_limit
-        )
+        if act.position.entry_structure == "credit_spread":
+            unrealized_pct = (
+                (act.position.entry_fill_price - i_mid) / act.position.entry_fill_price
+                if act.position.entry_fill_price > 0.0
+                else 0.0
+            )
+            be_protected_hard = (
+                intra_dec.triggered
+                and intra_dec.layer == "BREAKEVEN_STOP"
+                and unrealized_pct <= hard_pct + 1e-9
+            )
+        else:
+            eff_intra_mark = i_mid + act.position.locked_short_credit_per_share
+            hard_limit = act.position.entry_fill_price * (1.0 + hard_pct) + 1e-9
+            be_protected_hard = (
+                intra_dec.triggered
+                and intra_dec.layer == "BREAKEVEN_STOP"
+                and eff_intra_mark <= hard_limit
+            )
+            unrealized_pct = (
+                (eff_intra_mark - act.position.entry_fill_price) / act.position.entry_fill_price
+                if act.position.entry_fill_price > 0.0
+                else 0.0
+            )
         be_allowed = intra_dec.layer == "BREAKEVEN_STOP" and (
             self.config.risk.intrabar_breakeven_stop or be_protected_hard
         )
         if intra_dec.triggered and (
             intra_dec.layer in ("HARD_PREMIUM_STOP", "PROFIT_RATCHET_STOP") or be_allowed
         ):
-            unrealized_pct = (
-                (eff_intra_mark - act.position.entry_fill_price) / act.position.entry_fill_price
-                if act.position.entry_fill_price > 0.0
-                else 0.0
-            )
             act.position.mae_pct = min(act.position.mae_pct, unrealized_pct)
             return self._finalize_position(
                 act,
@@ -855,22 +892,65 @@ class InstitutionalShortDteRunner:
             active.weighted_exit_den += rem
             pos.remaining_contracts = 0
 
-        entry_cost = float(pos.initial_contracts) * pos.entry_fill_price * mult
-        realized_pnl_usd = (
-            active.realized_cash_usd
-            + active.locked_short_credit
-            - entry_cost
-            - active.total_commission_usd
+        orig_struct = (
+            pos.entry_structure
+            if pos.entry_structure is not None
+            else (
+                "debit_spread"
+                if (pos.short_strike is not None and not pos.runner_lock_active)
+                else "long_option"
+            )
         )
-        realized_pnl_pct = (realized_pnl_usd / entry_cost) if entry_cost > 0.0 else 0.0
+        if orig_struct == "credit_spread":
+            entry_credit_total = float(pos.initial_contracts) * pos.entry_fill_price * mult
+            close_debit_total = active.realized_cash_usd
+            realized_pnl_usd = (
+                entry_credit_total - close_debit_total - active.total_commission_usd
+            )
+            max_risk_unit = (
+                active.max_risk_per_contract_usd
+                if active.max_risk_per_contract_usd > 0.0
+                else (pos.entry_fill_price * mult)
+            )
+            max_risk_total = float(pos.initial_contracts) * max_risk_unit
+            realized_pnl_pct = (
+                (realized_pnl_usd / max_risk_total) if max_risk_total > 0.0 else 0.0
+            )
+            weighted_exit_mid = (
+                active.weighted_exit_num / float(active.weighted_exit_den)
+                if active.weighted_exit_den > 0
+                else exit_price
+            )
+            rec_risk_per_share = max_risk_unit / mult
+            rec_actual_dollar_risk = max_risk_total
+            rec_entry_notional = max_risk_total
+            rec_entry_credit_debit = -pos.entry_fill_price
+            rec_max_risk = max_risk_total
+        else:
+            entry_cost = float(pos.initial_contracts) * pos.entry_fill_price * mult
+            realized_pnl_usd = (
+                active.realized_cash_usd
+                + active.locked_short_credit
+                - entry_cost
+                - active.total_commission_usd
+            )
+            realized_pnl_pct = (realized_pnl_usd / entry_cost) if entry_cost > 0.0 else 0.0
+            weighted_exit_num_total = active.weighted_exit_num + (
+                active.locked_short_credit / mult
+            )
+            weighted_exit_mid = (
+                weighted_exit_num_total / float(active.weighted_exit_den)
+                if active.weighted_exit_den > 0
+                else exit_price
+            )
+            rec_risk_per_share = pos.entry_fill_price
+            rec_actual_dollar_risk = max(1e-6, active.risk_budget_usd)
+            rec_entry_notional = entry_cost
+            rec_entry_credit_debit = pos.entry_fill_price
+            rec_max_risk = entry_cost
+
         risk_budget = max(1e-6, active.risk_budget_usd)
         r_mult = realized_pnl_usd / risk_budget
-        weighted_exit_num_total = active.weighted_exit_num + (active.locked_short_credit / mult)
-        weighted_exit_mid = (
-            weighted_exit_num_total / float(active.weighted_exit_den)
-            if active.weighted_exit_den > 0
-            else exit_price
-        )
 
         risk_tracker.record_trade_close(
             direction=pos.direction,
@@ -896,15 +976,6 @@ class InstitutionalShortDteRunner:
         bars_held = max(
             1, int(round(rth_minutes_between(pos.entry_timestamp_et, exit_ts_et) / 5.0))
         )
-        orig_struct = (
-            pos.entry_structure
-            if pos.entry_structure is not None
-            else (
-                "debit_spread"
-                if (pos.short_strike is not None and not pos.runner_lock_active)
-                else "long_option"
-            )
-        )
         safe_rvol = _safe_rvol(active.signal.rvol_5m)
         trade_rec = TradeRecord(
             symbol=pos.symbol,
@@ -916,7 +987,7 @@ class InstitutionalShortDteRunner:
             entry_price=pos.entry_fill_price,
             entry_fill_price=pos.entry_fill_price,
             stop_price=pos.chart_invalidation_level,
-            risk_per_share=pos.entry_fill_price,
+            risk_per_share=rec_risk_per_share,
             atr14=active.em_1d_dollars,
             session_rvol=safe_rvol,
             bar_rvol=safe_rvol,
@@ -927,7 +998,7 @@ class InstitutionalShortDteRunner:
             max_vol_shares=pos.initial_contracts * self.config.risk.contract_multiplier,
             volume_capped=False,
             planned_dollar_risk=risk_budget,
-            actual_dollar_risk=risk_budget,
+            actual_dollar_risk=rec_actual_dollar_risk,
             gross_pnl=realized_pnl_usd + active.total_commission_usd,
             commission=active.total_commission_usd,
             net_pnl=realized_pnl_usd,
@@ -938,7 +1009,7 @@ class InstitutionalShortDteRunner:
             scale1_hit=pos.t1_done,
             scale2_hit=pos.t2_done,
             exit_reason=combined_reason,
-            entry_notional=entry_cost,
+            entry_notional=rec_entry_notional,
             instrument=orig_struct,
             option_structure=orig_struct,
             contracts=pos.initial_contracts,
@@ -947,8 +1018,8 @@ class InstitutionalShortDteRunner:
             entry_delta=active.entry_delta,
             long_strike=pos.long_strike,
             short_strike=pos.short_strike,
-            entry_credit_debit=pos.entry_fill_price,
-            max_risk=entry_cost,
+            entry_credit_debit=rec_entry_credit_debit,
+            max_risk=rec_max_risk,
         )
 
         telem_rec = TradeTelemetryRecord(
@@ -1519,10 +1590,15 @@ class InstitutionalShortDteRunner:
                 if _is_position_expired(act.position, bar_close_et):
                     intrinsic = _compute_expiration_intrinsic(act.position, spot)
                     if act.position.entry_fill_price > 0.0:
-                        eff_mark = intrinsic + act.position.locked_short_credit_per_share
-                        exp_pct = (
-                            eff_mark - act.position.entry_fill_price
-                        ) / act.position.entry_fill_price
+                        if act.position.entry_structure == "credit_spread":
+                            exp_pct = (
+                                act.position.entry_fill_price - intrinsic
+                            ) / act.position.entry_fill_price
+                        else:
+                            eff_mark = intrinsic + act.position.locked_short_credit_per_share
+                            exp_pct = (
+                                eff_mark - act.position.entry_fill_price
+                            ) / act.position.entry_fill_price
                         act.position.mfe_pct = max(act.position.mfe_pct, exp_pct)
                         act.position.mae_pct = min(act.position.mae_pct, exp_pct)
                     t_rec, tel_rec = self._finalize_position(
@@ -1545,7 +1621,9 @@ class InstitutionalShortDteRunner:
                     continue
 
                 # Intrabar HARD_PREMIUM_STOP / ratchet / BE check on 1m bars or adverse 5m wick.
-                if (
+                if act.position.entry_structure == "credit_spread":
+                    hard_pct = -abs(self.config.risk.credit_spread_stop_loss_mult)
+                elif (
                     act.position.short_strike is not None
                     and not act.position.runner_lock_active
                     and self.config.risk.debit_spread_hard_stop_pct is not None
@@ -1789,21 +1867,36 @@ class InstitutionalShortDteRunner:
                 long_q = chain.find_contract(
                     act.position.right, act.position.long_strike, act.position.expiration
                 )
-                if long_q is not None and _has_valid_contract_quote(long_q):
-                    if math.isfinite(mark_iv) and mark_iv > 0.0:
+                short_q = (
+                    chain.find_contract(
+                        act.position.right,
+                        act.position.short_strike,
+                        act.position.expiration,
+                    )
+                    if act.position.short_strike is not None
+                    else None
+                )
+                long_valid = long_q is not None and _has_valid_contract_quote(long_q)
+                short_valid = short_q is not None and _has_valid_contract_quote(short_q)
+                if long_valid and long_q is not None:
+                    if math.isfinite(long_q.iv) and long_q.iv > 0.0:
+                        act.last_valid_iv = long_q.iv
+                    elif math.isfinite(mark_iv) and mark_iv > 0.0:
                         act.last_valid_iv = mark_iv
+                if (
+                    short_valid
+                    and short_q is not None
+                    and math.isfinite(short_q.iv)
+                    and short_q.iv > 0.0
+                ):
+                    act.last_valid_short_iv = short_q.iv
+                if long_valid or short_valid:
                     act.last_valid_iv_date = bar_date
-                    half_sp = max(0.01, long_q.half_spread)
-                    if act.position.short_strike is not None:
-                        short_q = chain.find_contract(
-                            act.position.right,
-                            act.position.short_strike,
-                            act.position.expiration,
-                        )
-                        if short_q is not None and _has_valid_contract_quote(short_q):
-                            half_sp = max(half_sp, short_q.half_spread)
-                            if math.isfinite(short_q.iv) and short_q.iv > 0.0:
-                                act.last_valid_short_iv = short_q.iv
+                    half_sp = 0.01
+                    if long_valid and long_q is not None:
+                        half_sp = max(half_sp, long_q.half_spread)
+                    if short_valid and short_q is not None:
+                        half_sp = max(half_sp, short_q.half_spread)
                     act.last_valid_half_spread = half_sp
                 stop_dec = evaluate_three_layer_stops(
                     act.position,
@@ -1841,14 +1934,23 @@ class InstitutionalShortDteRunner:
                     )
                     if scale is not None:
                         qty = scale.contracts_to_close
+                        if act.position.entry_structure == "credit_spread":
+                            sp_w = (
+                                abs(act.position.short_strike - act.position.long_strike)
+                                if act.position.short_strike is not None
+                                else 5.0
+                            )
+                            scale_exec_px = min(sp_w, max(0.01, round(mark_bid, 4)))
+                        else:
+                            scale_exec_px = mark_bid
                         if qty > 0:
                             mult = float(self.config.risk.contract_multiplier)
                             legs_mult = 2 if act.position.short_strike is not None else 1
-                            act.realized_cash_usd += float(qty) * mark_bid * mult
+                            act.realized_cash_usd += float(qty) * scale_exec_px * mult
                             act.total_commission_usd += (
                                 float(qty * legs_mult) * self.config.risk.commission_per_contract
                             )
-                            act.weighted_exit_num += float(qty) * mark_bid
+                            act.weighted_exit_num += float(qty) * scale_exec_px
                             act.weighted_exit_den += qty
                             act.position.remaining_contracts -= qty
                             act.tranche_events.append(scale.tranche)
@@ -1868,7 +1970,7 @@ class InstitutionalShortDteRunner:
                             t_rec, tel_rec = self._finalize_position(
                                 act,
                                 exit_ts_et=bar_close_et,
-                                exit_price=mark_bid,
+                                exit_price=scale_exec_px,
                                 exit_spot=spot,
                                 exit_iv=mark_iv,
                                 vix_exit=vix_close if vix_close is not None else act.vix_entry,
@@ -1891,7 +1993,8 @@ class InstitutionalShortDteRunner:
                         else self.config.risk.single_contract_ratchet_arm_pct
                     )
                     if (
-                        arm_pct is not None
+                        act.position.entry_structure != "credit_spread"
+                        and arm_pct is not None
                         and act.position.initial_contracts == 1
                         and not act.position.profit_ratchet_active
                         and act.position.mfe_pct >= arm_pct
@@ -1958,7 +2061,11 @@ class InstitutionalShortDteRunner:
                     if not math.isnan(p_vw):
                         paired_vwap = p_vw
                     p_inv_cur = p_arr.liq_by_date.get(bar_date)
-                    if p_arr.dates[p_idx] == bar_date and p_inv_cur is not None:
+                    if (
+                        p_arr.dates[p_idx] == bar_date
+                        and bool(p_arr.is_rth[p_idx])
+                        and p_inv_cur is not None
+                    ):
                         paired_session_open = p_inv_cur.session_open
                     paired_ret_nbar = _same_session_nbar_return(
                         p_arr.closes,
@@ -2323,6 +2430,13 @@ class InstitutionalShortDteRunner:
                 if (
                     l1_reject_reason is None
                     and sig.direction == "CALL"
+                    and self.config.layer1.require_bull_trend_for_calls
+                    and eff_daily_bias != "BULLISH"
+                ):
+                    l1_reject_reason = "NON_BULL_TREND_CALL_BLOCKED"
+                if (
+                    l1_reject_reason is None
+                    and sig.direction == "CALL"
                     and self.config.layer1.block_calls_in_bear_trend
                     and eff_daily_bias == "BEARISH"
                 ):
@@ -2438,13 +2552,16 @@ class InstitutionalShortDteRunner:
                     continue
 
                 max_cs_pct = self.config.layer3.max_implied_chart_stop_pct
+                unit_risk_per_share = plan.max_risk_per_contract_usd / float(
+                    self.config.risk.contract_multiplier
+                )
                 if (
                     max_cs_pct is not None
                     and (
                         not plan.is_spread_substitution
                         or self.config.layer3.apply_chart_stop_geometry_to_spreads
                     )
-                    and plan.entry_limit_price > 0.0
+                    and unit_risk_per_share > 0.0
                     and math.isfinite(plan.position_spec.entry_delta)
                 ):
                     chart_dist = (
@@ -2454,7 +2571,7 @@ class InstitutionalShortDteRunner:
                     )
                     implied_cs_pct = (
                         chart_dist * abs(plan.position_spec.entry_delta)
-                    ) / plan.entry_limit_price
+                    ) / unit_risk_per_share
                     if implied_cs_pct > max_cs_pct:
                         rejected_trades.append(
                             RejectedTradeRecord(
@@ -2605,6 +2722,7 @@ class InstitutionalShortDteRunner:
                     config=self.config,
                     has_gex_wall_magnet=ladder.has_gex_wall_magnet,
                     effective_daily_bias=eff_daily_bias,
+                    max_risk_per_contract_usd=plan.max_risk_per_contract_usd,
                 )
                 if not sizing.accepted:
                     rejected_trades.append(
@@ -2626,7 +2744,11 @@ class InstitutionalShortDteRunner:
 
                 trade_seq += 1
                 trade_id = f"{bar_close_et:%Y%m%d}-{sym}-{trade_seq:03d}"
-                right: OptionRight = "P" if sig.direction == "PUT" else "C"
+                right: OptionRight = (
+                    plan.position_spec.legs[0].contract.right
+                    if plan.position_spec.legs
+                    else ("P" if sig.direction == "PUT" else "C")
+                )
                 pos = OpenOptionPosition(
                     trade_id=trade_id,
                     symbol=sym,
@@ -2647,7 +2769,7 @@ class InstitutionalShortDteRunner:
                     max_hold_minutes=plan.intended_max_hold_minutes,
                     dte_trading_at_entry=plan.dte_trading_sessions,
                     entry_structure=cast(
-                        Literal["long_option", "debit_spread"],
+                        Literal["long_option", "debit_spread", "credit_spread"],
                         plan.position_spec.structure,
                     ),
                 )
@@ -2669,15 +2791,14 @@ class InstitutionalShortDteRunner:
                     )
                     else causal_iv
                 )
+                init_long_iv = init_iv
                 init_short_iv = init_iv
                 for leg in plan.position_spec.legs:
-                    if (
-                        leg.side == "sell"
-                        and math.isfinite(leg.contract.iv)
-                        and leg.contract.iv > 0.0
-                    ):
-                        init_short_iv = leg.contract.iv
-                        break
+                    if math.isfinite(leg.contract.iv) and leg.contract.iv > 0.0:
+                        if leg.side == "buy":
+                            init_long_iv = leg.contract.iv
+                        elif leg.side == "sell":
+                            init_short_iv = leg.contract.iv
                 active_positions[sym] = _ActiveExecutionState(
                     position=pos,
                     signal=sig,
@@ -2691,10 +2812,11 @@ class InstitutionalShortDteRunner:
                     risk_budget_usd=sizing.max_debit_usd,
                     spot_entry=spot,
                     total_commission_usd=entry_comm,
-                    last_valid_iv=init_iv,
+                    last_valid_iv=init_long_iv,
                     last_valid_short_iv=init_short_iv,
                     last_valid_iv_date=bar_close_et.date(),
                     last_valid_half_spread=init_half_spread,
+                    max_risk_per_contract_usd=plan.max_risk_per_contract_usd,
                 )
                 peak_concurrent = max(peak_concurrent, len(active_positions))
                 setup_sm.mark_signal_accepted(sig, sess_str)

@@ -64,7 +64,13 @@ def resolve_symbol_list(
 ) -> list[str] | None:
     """Resolve an explicit ticker list from CLI args or a newline-delimited ticker file."""
     if tickers is not None:
-        resolved = list(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
+        resolved = list(
+            dict.fromkeys(
+                t.lstrip("\ufeff").strip().upper()
+                for t in tickers
+                if t.lstrip("\ufeff").strip()
+            )
+        )
         if not resolved:
             raise ValueError("tickers must contain at least one non-empty symbol")
         return resolved
@@ -74,8 +80,8 @@ def resolve_symbol_list(
         if not path.is_file():
             raise FileNotFoundError(f"Tickers file not found: {path}")
         symbols: list[str] = []
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            cleaned = raw_line.split("#", 1)[0].strip().upper()
+        for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+            cleaned = raw_line.split("#", 1)[0].lstrip("\ufeff").strip().upper()
             if cleaned:
                 symbols.append(cleaned)
         deduped = list(dict.fromkeys(symbols))
@@ -430,7 +436,11 @@ class RthBarStore:
         )
 
         if symbols is not None:
-            requested = [s.strip().upper() for s in symbols if s.strip()]
+            requested = [
+                s.lstrip("\ufeff").strip().upper()
+                for s in symbols
+                if s.lstrip("\ufeff").strip()
+            ]
             universe: dict[str, pd.DataFrame] = {}
             for sym in dict.fromkeys(requested):
                 df = self.load_symbol(sym, timeframe=source_tf, tz=tz)
@@ -458,7 +468,7 @@ class RthBarStore:
 
         universe = {}
         for path in csv_files:
-            sym = path.stem.removesuffix(f"_{source_tf}").upper()
+            sym = path.stem.removesuffix(f"_{source_tf}").lstrip("\ufeff").strip().upper()
             if exclude_internals and is_market_internal_symbol(sym):
                 continue
             df = self.load_symbol(sym, timeframe=source_tf, tz=tz)

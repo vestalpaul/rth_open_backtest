@@ -358,15 +358,19 @@ def load_tickers(tickers: Sequence[str] | None, tickers_file: Path) -> list[str]
     """Resolve uppercased unique tickers from CLI flags or ``tickers_file``."""
     raw: list[str]
     if tickers:
-        raw = [t.strip().upper() for t in tickers if t.strip()]
+        raw = [
+            t.lstrip("\ufeff").strip().upper()
+            for t in tickers
+            if t.lstrip("\ufeff").strip()
+        ]
     else:
         if not tickers_file.exists():
             raise FileNotFoundError(f"Tickers file not found: {tickers_file}")
-        raw = [
-            line.strip().upper()
-            for line in tickers_file.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
+        raw = []
+        for line in tickers_file.read_text(encoding="utf-8-sig").splitlines():
+            cleaned = line.split("#", 1)[0].lstrip("\ufeff").strip().upper()
+            if cleaned:
+                raw.append(cleaned)
     ordered = list(dict.fromkeys(raw))
     if not ordered:
         raise ValueError("No valid ticker symbols provided.")

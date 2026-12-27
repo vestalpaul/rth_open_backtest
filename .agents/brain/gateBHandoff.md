@@ -1,25 +1,19 @@
-# Gate B Handoff — Wave 6B Equities Isolation, Date Slicing, Modified-Sharpe WFA & 2-Sleeve Combiner
-
+# Gate B Handoff — Wave 7A + Low Backlog Closures
 - **Gate B Mode:** `Mode A: Full Quant & Mutation Audit`
-- **GATE_A_HASH:** `GATE_A_HASH=51FC3F66784E2A5B13B55F9AAE33E17FA83BAC5F8FD6E61C4F0A5CBAF85ED16E FILES=42`
-- **Gate A Stamp (Py 3.14.9, `.venv`):** `41` `.py` files, `0` suppressions, `ruff check --no-cache .` `0` errors, `basedpyright` `0 errors, 0 warnings, 0 notes`, `pytest -v` `120/120 PASS` (`602.72s`, 3 upstream deprecation warnings).
-- **Backward Compatibility:** All defaults (`exclude_internals=False`, `start_date=None`, `end_date=None`, `use_modified_sharpe=False`) preserve legacy behavior; `116/116` pre-existing tests pass unchanged + `4` new Wave 6B tests (`120/120`); `10/10` root `.py` modules registered in `pyproject.toml`.
-
-## Modified & New Files (`path:line` Ranges)
-- `rth_backtest/bar_store.py`: `L56-L88,L422,L462-L463` (`is_market_internal_symbol`, `resolve_symbol_list`, `load_universe(exclude_internals=False)`)
-- `rth_backtest/analytics.py`: `L567-L583` (`compute_modified_sharpe_from_daily_returns`)
-- `rth_backtest/engine.py`: `L10,L291-L316,L908-L1026` (`validate_session_date_bounds`, `PreparedBacktestUniverse` causal date slicing)
-- `rth_backtest/validation.py`: `L5,L20-L27,L46-L88,L216-L505` (`WalkForwardConfig.use_modified_sharpe`, `ValidationSuite` date bounds, Modified Sharpe ranking, `mod_sharpe_ratio`/`is_mod_sharpe`/`oos_mod_sharpe`)
-- `rth_backtest/portfolio_combine.py` (`[NEW]`, `538` lines): `AlignmentMode`, `SleeveSpec`, `CombinedPortfolioResult`, `combine_portfolio_sleeves`, `load_sleeve_from_dir`
-- `backtest_rth_reversal.py`: `L22,L35,L43,L113-L141,L183-L196`; `walk_forward_sweep.py`: `L11-L17,L37,L95-L128,L135-L174`
-- `combine_portfolio_sleeves.py` (`[NEW]`, `114` lines): thin CLI + `--render-tearsheet`; `pyproject.toml`: `L36,L66`; `tests/test_validation.py`: `L6-L39,L138-L666` (4 orthogonal Wave 6B tests)
-
-## Key Audit Focus (`M1..M8`)
-- `M1`: `is_market_internal_symbol` / `exclude_internals=True` omission (`$VIX` or `$TICK` leaking into unscoped universe loads in `bar_store.py`)
-- `M2`: Pre-`start_date` feature truncation in `PreparedBacktestUniverse` (computing `prepare_features` on sliced bars instead of full warmup history in `engine.py`)
-- `M3`: Post-`end_date` candidate/date leak in `PreparedBacktestUniverse` or `ValidationSuite` (`engine.py` / `validation.py`)
-- `M4`: Raw `sharpe_ratio` (`mean / std`) used instead of `compute_modified_sharpe_from_daily_returns` (`mean * std` when `mean < 0`) when `use_modified_sharpe=True` (`analytics.py` / `validation.py`)
-- `M5`: Missing `weight` scaling on `daily_pnl` or `initial_capital` breaking dollar conservation in `combine_portfolio_sleeves` (`portfolio_combine.py`)
-- `M6`: `"intersection"` vs `"union"` date-set mixup or duplicate `session_date` silently accepted in `SleeveSpec` (`portfolio_combine.py`)
-- `M7`: Previous-day vs current-day compounding denominator (`pnl / equity` instead of `pnl / prev_equity`) in combined `daily_return` (`portfolio_combine.py`)
-- `M8`: `--tickers-file` ignored in `backtest_rth_reversal.py` or `walk_forward_sweep.py`
+- **GATE_A_HASH:** `GATE_A_HASH=7170CC133C36A8E5FFFB524003BB0588293E82AE50CE41F43CC9BD2AF49BE1A6 FILES=42`
+- **Gate A Stamp (Py 3.14.9, `.venv`):** `41` `.py` files (`FILES=42`), `0` suppressions, `ruff` `0` err, `basedpyright` `0/0/0`, `pytest -v` `129/129 PASS` (`545.64s`, 3 upstream warnings).
+- **Prior Findings Closed:** `W7A-LOW-1` (tightened M5b threshold), `W7A-LOW-2` (`DEFAULT` + `call_dte_tier_override`), `W7A-LOW-3` (independent `short_q` IV/date refresh), `W6A-LOW-1` (`is_rth` guard on `paired_session_open`), `W5-LOW-2` (non-greedy debit-spread `long_cands` loop).
+- **Backward Compatibility:** `120/120` prior pytest tests + `W6_C02` canonical behavior `100%` bit-identical; 34-col `TradeTelemetryRecord` unchanged.
+## Modified Critical-Path Files (`path:line` Ranges)
+- `rth_backtest/strategies/institutional_short_dte/profile_and_execution.py`: L967-1000 (`W7A-LOW-2` CALL `tier_name` init before mode branch), L1249-1336 (`W5-LOW-2` `ordered_long_cands` sorted loop); plus Wave 7A L163/931-945/963-1210/1592-1644/1789-1900/2133-2146.
+- `rth_backtest/strategies/institutional_short_dte/runner.py`: L1867-1900 (`W7A-LOW-3` unnested `long_valid`/`short_valid` IV & `last_valid_iv_date` refresh), L2064-2069 (`W6A-LOW-1` `bool(p_arr.is_rth[p_idx])` guard); plus Wave 7A L116/519-521/664-695/825-1022/1593-1626/2413-2802.
+- `rth_backtest/strategies/institutional_short_dte/{config,signals,walk_forward,__init__}.py` & `walk_forward_short_dte.py`: Wave 7A (`5_10_DTE`, credit/debit router, `wave7a` WFA grid, consensus artifacts).
+- `tests/test_institutional_short_dte.py`: L9358-9389 (`W7A-LOW-1` `0.15` M5b kill + `0.02`/`0.001` tight controls), L9826-10088 (`M11..M14`), plus L8840-9825 (`M1..M10`).
+## Key Audit Focus (`M1..M14` incl. `M5b`)
+- `M1..M4`: Legacy 3-tier `from_dict` + validation; `require_bull_trend_for_calls` crash invariance; `call_max_vix_vwap_ratio`; `compute_credit_entry_limit_price` + credit filters.
+- `M5 / M5b`: Collateral sizing (`1` vs `7` cts) & unit-risk `$4.20` chart-stop geometry; `0.15` kills `M5b` (`0.2057 > 0.15`); `0.02` rejects `09:50` & `0.001` yields `trades == 0`.
+- `M6..M10`: Credit spread E2E (`+$106.80`, 5m/1m `-$277.20`, crash `-$802.60`, OTM `+$197.40`, Session 3 invariance); IV router; `wave7a` 12-cand grid + modal consensus CLI.
+- `M11` (`W7A-LOW-2`): `DEFAULT` + `call_dte_tier_override="5_10_DTE"` picks `5_10_DTE` for `CALL` and `1_2_DTE` for `PUT`.
+- `M12` (`W7A-LOW-3`): `d2` `09:35` omits `590P` while `595P` (`iv=0.45`) is valid; `last_valid_iv_date` refreshes to `d2` so 1m BS `HARD_PREMIUM_STOP` fires `< 09:40 ET`.
+- `M13` (`W6A-LOW-1`): `QQQ` `08:00` pre-market + `12:00` RTH (`510.0`) -> `paired_session_open is None` on `09:35..11:55 ET` and `510.0` on `>= 12:05 ET`.
+- `M14` (`W5-LOW-2`): `600C` (`0.625`, no wing) skipped for `598C/603C` `debit_spread` under `enforce_debit_spread_delta_band=True`.

@@ -30,7 +30,12 @@ from rth_backtest.engine import (
     StrategyConfig,
     validate_session_date_bounds,
 )
-from rth_backtest.portfolio_combine import SleeveSpec, combine_portfolio_sleeves
+from rth_backtest.portfolio_combine import (
+    SleeveSpec,
+    combine_portfolio_sleeves,
+    load_sleeve_from_dir,
+)
+from rth_backtest.schwab_sync import load_tickers
 from rth_backtest.validation import (
     ValidationSuite,
     WalkForwardConfig,
@@ -205,15 +210,19 @@ def test_wave6b_load_universe_excludes_internals_and_tickers_file_cli(tmp_path: 
     ]
     store.save_symbol("SPY", pd.concat(spy_frames).sort_index())
 
-    # Add $VIX and signed $TICK (including negative/zero values)
-    vix_df = build_session_bars(
-        "2025-01-02",
-        [18.0] * 78,
-        [19.0] * 78,
-        [17.5] * 78,
-        [18.5] * 78,
-        [0.0] * 78,
-    )
+    # Add $VIX across 25 business days in 2023-06 with non-zero volume and reversal bars (M1c)
+    vix_frames = [
+        build_session_bars(
+            bday.strftime("%Y-%m-%d"),
+            [18.0 + (i % 3)] * 78,
+            [20.0 + (i % 3)] * 78,
+            [17.0 + (i % 3)] * 78,
+            [19.0 + (i % 3)] * 78,
+            [250_000.0] * 78,
+        )
+        for i, bday in enumerate(pd.bdate_range("2023-06-01", periods=25, freq="B"))
+    ]
+    vix_df = pd.concat(vix_frames).sort_index()
     tick_df = build_session_bars(
         "2025-01-02",
         [-300.0, 0.0, 250.0] * 26,
@@ -251,6 +260,13 @@ def test_wave6b_load_universe_excludes_internals_and_tickers_file_cli(tmp_path: 
     tickers_file.write_text("# equities only\nAAPL # mega cap\ntsla\nAAPL\n", encoding="utf-8")
     assert resolve_symbol_list(None, tickers_file) == ["AAPL", "TSLA"]
 
+    # W6B-HIGH-1: UTF-8 BOM safety across resolve_symbol_list and load_tickers
+    bom_file = tmp_path / "bom_tickers.txt"
+    bom_file.write_bytes(b"\xef\xbb\xbfNVDA\nAAPL # comment\n")
+    assert resolve_symbol_list(None, bom_file) == ["NVDA", "AAPL"]
+    assert load_tickers(None, bom_file) == ["NVDA", "AAPL"]
+    assert resolve_symbol_list(["\ufeffnvda"], None) == ["NVDA"]
+
     # Backtest CLI with --tickers-file excludes SPY 2024 sessions and internals
     bt_out = tmp_path / "bt_out"
     assert (
@@ -271,13 +287,46 @@ def test_wave6b_load_universe_excludes_internals_and_tickers_file_cli(tmp_path: 
     assert str(bt_eq["session_date"].iloc[0]) >= "2025-01-01"
     assert not any(str(d).startswith("2024-") for d in bt_eq["session_date"].tolist())
 
-    # Unscoped backtest CLI cleanly ignores $VIX/$TICK internals
+    # Unscoped backtest CLI cleanly ignores $VIX/$TICK internals and 2023-$VIX dates
     bt_unscoped = tmp_path / "bt_unscoped"
     assert backtest_main(["--data-dir", str(data_dir), "--out-dir", str(bt_unscoped)]) == 0
+    bt_unscoped_eq = pd.read_csv(bt_unscoped / "portfolio_equity_curve.csv")
+    assert not any(str(d).startswith("2023-") for d in bt_unscoped_eq["session_date"].tolist())
     bt_trades = pd.read_csv(bt_unscoped / "portfolio_trade_log.csv")
     if not bt_trades.empty:
         assert "$VIX" not in set(bt_trades["symbol"].astype(str))
         assert "$TICK" not in set(bt_trades["symbol"].astype(str))
+
+    # Unscoped WFA CLI cleanly ignores $VIX/$TICK internals and 2023-$VIX dates
+    wfa_unscoped = tmp_path / "wfa_unscoped"
+    assert (
+        sweep_main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--out-dir",
+                str(wfa_unscoped),
+                "--train-days",
+                "60",
+                "--test-days",
+                "20",
+                "--step-days",
+                "20",
+                "--min-is-trades",
+                "2",
+            ]
+        )
+        == 0
+    )
+    wfa_unscoped_folds = pd.read_csv(wfa_unscoped / "walk_forward_folds.csv")
+    assert not wfa_unscoped_folds.empty
+    assert not any(
+        str(d).startswith("2023-") for d in wfa_unscoped_folds["train_start"].tolist()
+    )
+    wfa_unscoped_trades = pd.read_csv(wfa_unscoped / "portfolio_trade_log.csv")
+    if not wfa_unscoped_trades.empty:
+        assert "$VIX" not in set(wfa_unscoped_trades["symbol"].astype(str))
+        assert "$TICK" not in set(wfa_unscoped_trades["symbol"].astype(str))
 
     # WFA CLI with --tickers-file excludes SPY 2024 sessions
     wfa_out = tmp_path / "wfa_out"
@@ -307,7 +356,9 @@ def test_wave6b_load_universe_excludes_internals_and_tickers_file_cli(tmp_path: 
     assert str(folds_df["train_start"].iloc[0]) >= "2025-01-01"
 
 
-def test_wave6b_prepared_universe_causal_warmup_date_slicing_and_hide_future() -> None:
+def test_wave6b_prepared_universe_causal_warmup_date_slicing_and_hide_future(
+    tmp_path: Path,
+) -> None:
     """Date slicing keeps pre-T1 warmup, blocks future leaks >T2, and rejects inverted bounds."""
     universe = generate_synthetic_rth_universe(n_days=140, symbols=("AAPL", "TSLA"), seed=42)
     cfg = StrategyConfig()
@@ -380,6 +431,64 @@ def test_wave6b_prepared_universe_causal_warmup_date_slicing_and_hide_future() -
         assert str(suite_res.walk_forward_folds["train_start"].min()) >= t1
         assert str(suite_res.walk_forward_folds["test_end"].max()) <= t2
     assert all(t1 <= t.session_date <= t2 for t in suite_res.stitched_oos.trades)
+    base_grid_1x = suite_res.friction_stress.loc[suite_res.friction_stress["multiplier"] == "1x"]
+    assert len(base_grid_1x) == 1
+    assert int(base_grid_1x["trades"].iloc[0]) == sliced_res.summary.trades
+    assert not suite_res.sensitivity_grid.empty
+    assert int(suite_res.sensitivity_grid["trades"].iloc[0]) == sliced_res.summary.trades
+
+    # CLI --start-date / --end-date flags on backtest_main and sweep_main
+    data_dir = tmp_path / "slice_data"
+    store = RthBarStore(data_dir, timeframe="5m", rth_only=True)
+    for sym, df in universe.items():
+        store.save_symbol(sym, df)
+    bt_sliced_out = tmp_path / "bt_sliced"
+    assert (
+        backtest_main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--out-dir",
+                str(bt_sliced_out),
+                "--start-date",
+                t1,
+                "--end-date",
+                t2,
+            ]
+        )
+        == 0
+    )
+    bt_sliced_eq = pd.read_csv(bt_sliced_out / "portfolio_equity_curve.csv")
+    assert str(bt_sliced_eq["session_date"].min()) == t1
+    assert str(bt_sliced_eq["session_date"].max()) <= t2
+
+    wfa_sliced_out = tmp_path / "wfa_sliced"
+    assert (
+        sweep_main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--out-dir",
+                str(wfa_sliced_out),
+                "--start-date",
+                t1,
+                "--end-date",
+                t2,
+                "--train-days",
+                "20",
+                "--test-days",
+                "10",
+                "--step-days",
+                "10",
+                "--min-is-trades",
+                "1",
+            ]
+        )
+        == 0
+    )
+    wfa_sliced_eq = pd.read_csv(wfa_sliced_out / "portfolio_equity_curve.csv")
+    assert str(wfa_sliced_eq["session_date"].min()) >= t1
+    assert str(wfa_sliced_eq["session_date"].max()) <= t2
 
     with pytest.raises(ValueError, match="start_date must be <= end_date"):
         validate_session_date_bounds("2025-06-01", "2025-05-01")
@@ -506,6 +615,8 @@ def test_wave6b_portfolio_combine_dollar_conservation_orthogonality_and_cli(
             "symbol": ["AAPL"] * 5,
             "session_date": eq_b["session_date"].tolist(),
             "net_pnl": eq_b["daily_pnl"].tolist(),
+            "gross_pnl": [410.0, -310.0, 170.0, -230.0, 210.0],
+            "commission": [10.0, 10.0, 10.0, 10.0, 10.0],
             "r_multiple": [2.0, -1.0, 0.8, -0.9, 1.0],
             "exit_reason": ["eod_flatten", "stop_loss", "scale1", "stop_loss", "eod_flatten"],
             "volume_capped": [True, False, False, False, False],
@@ -565,12 +676,15 @@ def test_wave6b_portfolio_combine_dollar_conservation_orthogonality_and_cli(
         5_000.0 / 115_000.0
     )
 
-    # Verify trade scaling & unscaled_net_pnl provenance
+    # Verify trade scaling & unscaled_net_pnl provenance (strictly kills M5c)
     b_rows = inter.combined_trades.loc[inter.combined_trades["sleeve"] == "equities_rth"]
-    assert (
-        str(b_rows["session_date"].iloc[0]) == "2026-01-05"
-    )
+    assert str(b_rows["session_date"].iloc[0]) == "2026-01-05"
     assert len(b_rows) == 4
+    assert b_rows["net_pnl"].tolist() == pytest.approx([1000.0, -800.0, 400.0, -600.0])
+    assert b_rows["gross_pnl"].tolist() == pytest.approx(
+        [2.5 * x for x in [410.0, -310.0, 170.0, -230.0]]
+    )
+    assert b_rows["commission"].tolist() == pytest.approx([25.0, 25.0, 25.0, 25.0])
     assert float(b_rows["net_pnl"].sum()) == pytest.approx(
         2.5 * float(b_rows["unscaled_net_pnl"].sum())
     )
@@ -580,6 +694,39 @@ def test_wave6b_portfolio_combine_dollar_conservation_orthogonality_and_cli(
     assert len(union.session_dates) == 6
     expected_union_pnl = 1.0 * 500.0 + expected_inter_pnl + 2.5 * 200.0
     assert union.combined_summary.net_pnl == pytest.approx(expected_union_pnl)
+    assert (
+        float(
+            union.combined_trades.loc[
+                union.combined_trades["sleeve"] == "equities_rth", "net_pnl"
+            ].sum()
+        )
+        == pytest.approx(500.0)
+    )
+
+    # W6B-LOW-3a: explicit *_equity_curve.csv pairs with matching *_trade_log.csv
+    pair_dir = tmp_path / "pair_test"
+    pair_dir.mkdir()
+    eq_a.to_csv(pair_dir / "oos_rolling_equity_curve.csv", index=False)
+    tr_a.to_csv(pair_dir / "oos_rolling_trade_log.csv", index=False)
+    tr_b.to_csv(pair_dir / "oos_anchored_trade_log.csv", index=False)
+    paired_sleeve = load_sleeve_from_dir(
+        pair_dir,
+        name="rolling_test",
+        initial_capital=50_000.0,
+        equity_file="oos_rolling_equity_curve.csv",
+    )
+    assert set(paired_sleeve.trades["symbol"].astype(str)) == {"SPY"}
+
+    # W6B-LOW-1: non-finite trades_count rejected with ValueError
+    inf_eq = pd.DataFrame(
+        {
+            "session_date": ["2026-01-02"],
+            "daily_pnl": [10.0],
+            "trades_count": [float("inf")],
+        }
+    )
+    with pytest.raises(ValueError, match="Invalid trades_count"):
+        SleeveSpec(name="inf_cnt", equity_curve=inf_eq, trades=pd.DataFrame(), initial_capital=1e4)
 
     # Guard checks
     dup_eq = pd.DataFrame(

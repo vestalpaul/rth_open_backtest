@@ -22,8 +22,10 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave4_hypothesis_grid,
     build_wave5_hypothesis_grid,
     build_wave6a_hypothesis_grid,
+    build_wave7a_hypothesis_grid,
     evaluate_candidates_by_quarter,
     run_short_dte_walk_forward,
+    select_modal_consensus_candidate,
 )
 from rth_backtest.visualize import generate_tearsheets
 
@@ -41,7 +43,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vix-symbol", type=str, default="$VIX")
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
     parser.add_argument("--breadth-symbol", type=str, default=None)
-    parser.add_argument("--grid", choices=("wave4", "wave5", "wave6a"), default="wave4")
+    parser.add_argument(
+        "--grid", choices=("wave4", "wave5", "wave6a", "wave7a"), default="wave4"
+    )
     parser.add_argument("--min-is-trades", type=int, default=15)
     parser.add_argument("--min-is-trades-per-quarter", type=int, default=None)
     parser.add_argument("--modified-sharpe", action="store_true")
@@ -94,7 +98,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config_json is not None
         else InstitutionalOptionsConfig()
     )
-    if args.grid == "wave6a":
+    if args.grid == "wave7a":
+        candidates = build_wave7a_hypothesis_grid(base_cfg)
+    elif args.grid == "wave6a":
         candidates = build_wave6a_hypothesis_grid(base_cfg)
     elif args.grid == "wave5":
         candidates = build_wave5_hypothesis_grid(base_cfg)
@@ -212,6 +218,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         "oos_rolling",
         "wfa_rolling_4fold.csv",
         render_tearsheet=args.render_tearsheet,
+    )
+
+    modal_cand, modal_wins = select_modal_consensus_candidate(
+        anchored_res.folds_df, candidates
+    )
+    (out_dir / "selected_consensus_config.json").write_text(
+        modal_cand.config.to_json(), encoding="utf-8"
+    )
+    consensus_meta = {
+        "candidate_id": modal_cand.candidate_id,
+        "complexity_rank": modal_cand.complexity_rank,
+        "description": modal_cand.description,
+        "anchored_fold_wins": modal_wins,
+        "total_anchored_folds": int(len(anchored_res.folds_df)),
+    }
+    (out_dir / "selected_consensus_meta.json").write_text(
+        json.dumps(consensus_meta, indent=2), encoding="utf-8"
     )
 
     a_s = anchored_res.stitched_oos.summary

@@ -20,7 +20,13 @@ CallBreadthMode = Literal[
 ]
 SameBarSymbolPriority = Literal["ALPHABETICAL", "PRIMARY_ORDER"]
 ExecutionVehicle = Literal["ETF", "INDEX_CASH_SETTLED"]
-DteTierName = Literal["0_DTE", "1_2_DTE", "3_5_DTE"]
+DteTierName = Literal["0_DTE", "1_2_DTE", "3_5_DTE", "5_10_DTE"]
+CallStructureMode = Literal[
+    "DEFAULT",
+    "ALWAYS_DEBIT_SPREAD",
+    "BULL_PUT_CREDIT_SPREAD",
+    "CREDIT_HIGH_IV_DEBIT_LOW_IV",
+]
 EodUnlockedFlattenMode = Literal["OFF", "SELECTIVE", "ALL"]
 
 
@@ -153,6 +159,17 @@ def default_contract_tiers() -> dict[str, DeltaTierConfig]:
             max_hold_minutes_put=1170,
             max_hold_minutes_call=780,
         ),
+        "5_10_DTE": DeltaTierConfig(
+            name="5_10_DTE",
+            dte_min=5,
+            dte_max=10,
+            put_delta_min=0.50,
+            put_delta_max=0.65,
+            call_delta_min=0.55,
+            call_delta_max=0.70,
+            max_hold_minutes_put=1950,
+            max_hold_minutes_call=2340,
+        ),
     }
 
 
@@ -231,6 +248,7 @@ class Layer1Config:
     block_calls_in_bear_trend: bool = False
     disable_put_wall_magnet_boost_in_bull_trend: bool = False
     exempt_bull_trend_calls_from_positive_gex: bool = False
+    require_bull_trend_for_calls: bool = False
 
     def __post_init__(self) -> None:
         if self.min_vix_entry is not None and (
@@ -307,6 +325,11 @@ class Layer1Config:
                 "exempt_bull_trend_calls_from_positive_gex must be a bool, "
                 f"got {self.exempt_bull_trend_calls_from_positive_gex!r}"
             )
+        if not isinstance(self.require_bull_trend_for_calls, bool):
+            raise ValueError(
+                "require_bull_trend_for_calls must be a bool, "
+                f"got {self.require_bull_trend_for_calls!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
@@ -331,6 +354,15 @@ class Layer1Config:
             raise ValueError(
                 "exempt_bull_trend_calls_from_positive_gex must be a bool, "
                 f"got {raw_exempt_bull_pos_gex!r}"
+            )
+        raw_req_bull_calls = data.get(
+            "require_bull_trend_for_calls",
+            base.require_bull_trend_for_calls,
+        )
+        if not isinstance(raw_req_bull_calls, bool):
+            raise ValueError(
+                "require_bull_trend_for_calls must be a bool, "
+                f"got {raw_req_bull_calls!r}"
             )
         return cls(
             gex_dte_min=int(data.get("gex_dte_min", base.gex_dte_min)),
@@ -433,6 +465,7 @@ class Layer1Config:
                 )
             ),
             exempt_bull_trend_calls_from_positive_gex=raw_exempt_bull_pos_gex,
+            require_bull_trend_for_calls=raw_req_bull_calls,
         )
 
 
@@ -470,6 +503,8 @@ class Layer2Config:
     enable_call_setup_a: bool = True
     call_breadth_allow_vwap_trend_pullback: bool = False
     call_setup_b_buffered_stop: bool = False
+    enable_put_setup_a: bool = True
+    call_max_vix_vwap_ratio: float = 1.0
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
@@ -545,6 +580,20 @@ class Layer2Config:
                 "call_setup_b_buffered_stop must be a bool, "
                 f"got {self.call_setup_b_buffered_stop!r}"
             )
+        if not isinstance(self.enable_put_setup_a, bool):
+            raise ValueError(
+                f"enable_put_setup_a must be a bool, got {self.enable_put_setup_a!r}"
+            )
+        if (
+            isinstance(self.call_max_vix_vwap_ratio, bool)
+            or not isinstance(self.call_max_vix_vwap_ratio, (int, float))
+            or not math.isfinite(self.call_max_vix_vwap_ratio)
+            or self.call_max_vix_vwap_ratio < 1.0
+        ):
+            raise ValueError(
+                "call_max_vix_vwap_ratio must be finite and >= 1.0, "
+                f"got {self.call_max_vix_vwap_ratio!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer2Config:
@@ -592,6 +641,18 @@ class Layer2Config:
         if not isinstance(raw_call_b_buf, bool):
             raise ValueError(
                 f"call_setup_b_buffered_stop must be a bool, got {raw_call_b_buf!r}"
+            )
+        raw_enable_put_a = data.get("enable_put_setup_a", base.enable_put_setup_a)
+        if not isinstance(raw_enable_put_a, bool):
+            raise ValueError(
+                f"enable_put_setup_a must be a bool, got {raw_enable_put_a!r}"
+            )
+        raw_call_vix_ratio = data.get("call_max_vix_vwap_ratio", base.call_max_vix_vwap_ratio)
+        if isinstance(raw_call_vix_ratio, bool) or not isinstance(
+            raw_call_vix_ratio, (int, float)
+        ):
+            raise ValueError(
+                f"call_max_vix_vwap_ratio must be a float, got {raw_call_vix_ratio!r}"
             )
         return cls(
             rvol_lookback_sessions=int(
@@ -669,6 +730,8 @@ class Layer2Config:
             enable_call_setup_a=raw_enable_call_a,
             call_breadth_allow_vwap_trend_pullback=raw_call_vwap_pb,
             call_setup_b_buffered_stop=raw_call_b_buf,
+            enable_put_setup_a=raw_enable_put_a,
+            call_max_vix_vwap_ratio=float(raw_call_vix_ratio),
         )
 
 
@@ -718,6 +781,16 @@ class Layer3Config:
     apply_chart_stop_geometry_to_spreads: bool = False
     allow_high_iv_call_debit_spread: bool = True
     call_wall_front_run_positive_gex_only: bool = False
+    call_structure_mode: CallStructureMode = "DEFAULT"
+    call_dte_tier_override: DteTierName | None = None
+    credit_dte_tier_override: DteTierName | None = None
+    credit_spread_put_short_delta: tuple[float, float] = (0.22, 0.32)
+    credit_spread_max_leg_spread_dollars: float = 0.12
+    credit_spread_max_leg_spread_pct_of_mid: float = 0.05
+    min_credit_dollars: float = 0.35
+    min_credit_to_width_ratio: float = 0.10
+    bull_credit_min_vix: float = 15.0
+    bull_credit_min_iv_rank: float | None = 25.0
 
     def __post_init__(self) -> None:
         if (
@@ -802,6 +875,118 @@ class Layer3Config:
                 "call_wall_front_run_positive_gex_only must be a bool, "
                 f"got {self.call_wall_front_run_positive_gex_only!r}"
             )
+        merged_tiers = {**default_contract_tiers(), **dict(self.contract_tiers)}
+        object.__setattr__(self, "contract_tiers", merged_tiers)
+        if not isinstance(self.default_dte_tier, str) or self.default_dte_tier not in merged_tiers:
+            raise ValueError(
+                f"default_dte_tier ({self.default_dte_tier!r}) must be in contract_tiers"
+            )
+        if self.call_dte_tier_override is not None and (
+            not isinstance(self.call_dte_tier_override, str)
+            or self.call_dte_tier_override not in merged_tiers
+        ):
+            raise ValueError(
+                f"call_dte_tier_override ({self.call_dte_tier_override!r}) "
+                "must be in contract_tiers"
+            )
+        if self.credit_dte_tier_override is not None and (
+            not isinstance(self.credit_dte_tier_override, str)
+            or self.credit_dte_tier_override not in merged_tiers
+        ):
+            raise ValueError(
+                f"credit_dte_tier_override ({self.credit_dte_tier_override!r}) "
+                "must be in contract_tiers"
+            )
+        if self.call_structure_mode not in (
+            "DEFAULT",
+            "ALWAYS_DEBIT_SPREAD",
+            "BULL_PUT_CREDIT_SPREAD",
+            "CREDIT_HIGH_IV_DEBIT_LOW_IV",
+        ):
+            raise ValueError(f"Invalid call_structure_mode: {self.call_structure_mode!r}")
+        if (
+            isinstance(self.credit_spread_put_short_delta, (str, bytes))
+            or len(self.credit_spread_put_short_delta) != 2
+        ):
+            raise ValueError(
+                "credit_spread_put_short_delta must be a 2-tuple of floats, "
+                f"got {self.credit_spread_put_short_delta!r}"
+            )
+        sd_lo, sd_hi = self.credit_spread_put_short_delta
+        if (
+            isinstance(sd_lo, bool)
+            or isinstance(sd_hi, bool)
+            or not isinstance(sd_lo, (int, float))
+            or not isinstance(sd_hi, (int, float))
+            or not math.isfinite(sd_lo)
+            or not math.isfinite(sd_hi)
+            or not (0.0 < sd_lo <= sd_hi < 1.0)
+        ):
+            raise ValueError(
+                "credit_spread_put_short_delta must satisfy 0.0 < lo <= hi < 1.0, "
+                f"got {self.credit_spread_put_short_delta!r}"
+            )
+        object.__setattr__(
+            self, "credit_spread_put_short_delta", (float(sd_lo), float(sd_hi))
+        )
+        if (
+            isinstance(self.credit_spread_max_leg_spread_dollars, bool)
+            or not isinstance(self.credit_spread_max_leg_spread_dollars, (int, float))
+            or not math.isfinite(self.credit_spread_max_leg_spread_dollars)
+            or self.credit_spread_max_leg_spread_dollars <= 0.0
+        ):
+            raise ValueError(
+                "credit_spread_max_leg_spread_dollars must be finite and > 0, "
+                f"got {self.credit_spread_max_leg_spread_dollars!r}"
+            )
+        if (
+            isinstance(self.credit_spread_max_leg_spread_pct_of_mid, bool)
+            or not isinstance(self.credit_spread_max_leg_spread_pct_of_mid, (int, float))
+            or not math.isfinite(self.credit_spread_max_leg_spread_pct_of_mid)
+            or self.credit_spread_max_leg_spread_pct_of_mid <= 0.0
+        ):
+            raise ValueError(
+                "credit_spread_max_leg_spread_pct_of_mid must be finite and > 0, "
+                f"got {self.credit_spread_max_leg_spread_pct_of_mid!r}"
+            )
+        if (
+            isinstance(self.min_credit_dollars, bool)
+            or not isinstance(self.min_credit_dollars, (int, float))
+            or not math.isfinite(self.min_credit_dollars)
+            or self.min_credit_dollars <= 0.0
+        ):
+            raise ValueError(
+                f"min_credit_dollars must be finite and > 0, got {self.min_credit_dollars!r}"
+            )
+        if (
+            isinstance(self.min_credit_to_width_ratio, bool)
+            or not isinstance(self.min_credit_to_width_ratio, (int, float))
+            or not math.isfinite(self.min_credit_to_width_ratio)
+            or not (0.0 < self.min_credit_to_width_ratio < 1.0)
+        ):
+            raise ValueError(
+                "min_credit_to_width_ratio must be finite and in (0, 1), "
+                f"got {self.min_credit_to_width_ratio!r}"
+            )
+        if (
+            isinstance(self.bull_credit_min_vix, bool)
+            or not isinstance(self.bull_credit_min_vix, (int, float))
+            or not math.isfinite(self.bull_credit_min_vix)
+            or self.bull_credit_min_vix < 0.0
+        ):
+            raise ValueError(
+                f"bull_credit_min_vix must be finite and >= 0, got {self.bull_credit_min_vix!r}"
+            )
+        if self.bull_credit_min_iv_rank is not None and (
+            isinstance(self.bull_credit_min_iv_rank, bool)
+            or not isinstance(self.bull_credit_min_iv_rank, (int, float))
+            or not math.isfinite(self.bull_credit_min_iv_rank)
+            or not (0.0 <= self.bull_credit_min_iv_rank <= 100.0)
+        ):
+            raise ValueError(
+                "bull_credit_min_iv_rank must be finite and in [0, 100] when set, "
+                f"got {self.bull_credit_min_iv_rank!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer3Config:
@@ -862,14 +1047,94 @@ class Layer3Config:
                 f"got {raw_call_wall_pos!r}"
             )
         raw_tiers = data.get("contract_tiers")
-        tiers = (
+        provided_tiers = (
             {
                 str(k): DeltaTierConfig.from_dict(cast(Mapping[str, Any], v))
                 for k, v in raw_tiers.items()
             }
             if isinstance(raw_tiers, Mapping)
-            else default_contract_tiers()
+            else {}
         )
+        tiers = {**default_contract_tiers(), **provided_tiers}
+        raw_call_struct_mode = data.get("call_structure_mode", base.call_structure_mode)
+        if not isinstance(raw_call_struct_mode, str):
+            raise ValueError(
+                f"call_structure_mode must be a string, got {raw_call_struct_mode!r}"
+            )
+        raw_call_dte_ov = data.get("call_dte_tier_override", base.call_dte_tier_override)
+        if raw_call_dte_ov is not None and not isinstance(raw_call_dte_ov, str):
+            raise ValueError(
+                f"call_dte_tier_override must be a string or None, got {raw_call_dte_ov!r}"
+            )
+        raw_credit_dte_ov = data.get("credit_dte_tier_override", base.credit_dte_tier_override)
+        if raw_credit_dte_ov is not None and not isinstance(raw_credit_dte_ov, str):
+            raise ValueError(
+                f"credit_dte_tier_override must be a string or None, got {raw_credit_dte_ov!r}"
+            )
+        raw_credit_sd = data.get(
+            "credit_spread_put_short_delta", base.credit_spread_put_short_delta
+        )
+        if (
+            isinstance(raw_credit_sd, (str, bytes))
+            or not isinstance(raw_credit_sd, (list, tuple))
+            or len(raw_credit_sd) != 2
+        ):
+            raise ValueError(
+                "credit_spread_put_short_delta must be a 2-element list/tuple, "
+                f"got {raw_credit_sd!r}"
+            )
+        for sd_el in raw_credit_sd:
+            if isinstance(sd_el, bool) or not isinstance(sd_el, (int, float)):
+                raise ValueError(
+                    "credit_spread_put_short_delta elements must be numeric, "
+                    f"got {raw_credit_sd!r}"
+                )
+        raw_cs_max_leg_d = data.get(
+            "credit_spread_max_leg_spread_dollars",
+            base.credit_spread_max_leg_spread_dollars,
+        )
+        if isinstance(raw_cs_max_leg_d, bool) or not isinstance(
+            raw_cs_max_leg_d, (int, float)
+        ):
+            raise ValueError(
+                "credit_spread_max_leg_spread_dollars must be a float, "
+                f"got {raw_cs_max_leg_d!r}"
+            )
+        raw_cs_max_leg_p = data.get(
+            "credit_spread_max_leg_spread_pct_of_mid",
+            base.credit_spread_max_leg_spread_pct_of_mid,
+        )
+        if isinstance(raw_cs_max_leg_p, bool) or not isinstance(
+            raw_cs_max_leg_p, (int, float)
+        ):
+            raise ValueError(
+                "credit_spread_max_leg_spread_pct_of_mid must be a float, "
+                f"got {raw_cs_max_leg_p!r}"
+            )
+        raw_min_credit_d = data.get("min_credit_dollars", base.min_credit_dollars)
+        if isinstance(raw_min_credit_d, bool) or not isinstance(
+            raw_min_credit_d, (int, float)
+        ):
+            raise ValueError(
+                f"min_credit_dollars must be a float, got {raw_min_credit_d!r}"
+            )
+        raw_min_ctw = data.get("min_credit_to_width_ratio", base.min_credit_to_width_ratio)
+        if isinstance(raw_min_ctw, bool) or not isinstance(raw_min_ctw, (int, float)):
+            raise ValueError(
+                f"min_credit_to_width_ratio must be a float, got {raw_min_ctw!r}"
+            )
+        raw_bull_c_vix = data.get("bull_credit_min_vix", base.bull_credit_min_vix)
+        if isinstance(raw_bull_c_vix, bool) or not isinstance(raw_bull_c_vix, (int, float)):
+            raise ValueError(
+                f"bull_credit_min_vix must be a float, got {raw_bull_c_vix!r}"
+            )
+        raw_bull_c_ivr = data.get("bull_credit_min_iv_rank", base.bull_credit_min_iv_rank)
+        if raw_bull_c_ivr is not None and (
+            isinstance(raw_bull_c_ivr, bool) or not isinstance(raw_bull_c_ivr, (int, float))
+        ):
+            raise ValueError(
+                f"bull_credit_min_iv_rank must be a float or None, got {raw_bull_c_ivr!r}"
+            )
         return cls(
             vp_bucket_size=float(data.get("vp_bucket_size", base.vp_bucket_size)),
             vp_value_area_pct=float(data.get("vp_value_area_pct", base.vp_value_area_pct)),
@@ -1010,6 +1275,22 @@ class Layer3Config:
             ),
             allow_high_iv_call_debit_spread=raw_allow_call_ds,
             call_wall_front_run_positive_gex_only=raw_call_wall_pos,
+            call_structure_mode=cast(CallStructureMode, raw_call_struct_mode),
+            call_dte_tier_override=(
+                cast(DteTierName, raw_call_dte_ov) if raw_call_dte_ov is not None else None
+            ),
+            credit_dte_tier_override=(
+                cast(DteTierName, raw_credit_dte_ov) if raw_credit_dte_ov is not None else None
+            ),
+            credit_spread_put_short_delta=(float(raw_credit_sd[0]), float(raw_credit_sd[1])),
+            credit_spread_max_leg_spread_dollars=float(raw_cs_max_leg_d),
+            credit_spread_max_leg_spread_pct_of_mid=float(raw_cs_max_leg_p),
+            min_credit_dollars=float(raw_min_credit_d),
+            min_credit_to_width_ratio=float(raw_min_ctw),
+            bull_credit_min_vix=float(raw_bull_c_vix),
+            bull_credit_min_iv_rank=(
+                float(raw_bull_c_ivr) if raw_bull_c_ivr is not None else None
+            ),
         )
 
 
@@ -1083,6 +1364,8 @@ class RiskLimitsConfig:
     same_bar_symbol_priority: SameBarSymbolPriority = "ALPHABETICAL"
     call_single_contract_ratchet_arm_pct: float | None = None
     call_single_contract_ratchet_floor_pct: float | None = None
+    credit_spread_profit_target_pct: float = 0.50
+    credit_spread_stop_loss_mult: float = 1.25
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -1225,6 +1508,26 @@ class RiskLimitsConfig:
                 f"effective call ratchet floor ({eff_call_floor}) must be < "
                 f"effective call ratchet arm ({eff_call_arm})"
             )
+        if (
+            isinstance(self.credit_spread_profit_target_pct, bool)
+            or not isinstance(self.credit_spread_profit_target_pct, (int, float))
+            or not math.isfinite(self.credit_spread_profit_target_pct)
+            or not (0.0 < self.credit_spread_profit_target_pct < 1.0)
+        ):
+            raise ValueError(
+                "credit_spread_profit_target_pct must be finite and in (0, 1), "
+                f"got {self.credit_spread_profit_target_pct!r}"
+            )
+        if (
+            isinstance(self.credit_spread_stop_loss_mult, bool)
+            or not isinstance(self.credit_spread_stop_loss_mult, (int, float))
+            or not math.isfinite(self.credit_spread_stop_loss_mult)
+            or self.credit_spread_stop_loss_mult <= 0.0
+        ):
+            raise ValueError(
+                "credit_spread_stop_loss_mult must be finite and > 0, "
+                f"got {self.credit_spread_stop_loss_mult!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
@@ -1260,8 +1563,12 @@ class RiskLimitsConfig:
             elif isinstance(default_val, bool):
                 kwargs[k] = bool(data[k])
             elif isinstance(default_val, int):
+                if isinstance(data[k], bool):
+                    raise ValueError(f"{k} must be an int, got bool {data[k]}")
                 kwargs[k] = int(data[k])
             elif isinstance(default_val, float):
+                if isinstance(data[k], bool):
+                    raise ValueError(f"{k} must be a float, got bool {data[k]}")
                 kwargs[k] = float(data[k])
             else:
                 kwargs[k] = str(data[k])

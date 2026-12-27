@@ -147,7 +147,7 @@ class StrategyConfig:
     @classmethod
     def from_json_file(cls, path: Path) -> StrategyConfig:
         """Load ``StrategyConfig`` from a JSON file path."""
-        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+        return cls.from_json(Path(path).read_text(encoding="utf-8-sig"))
 
 
 @dataclass(frozen=True)

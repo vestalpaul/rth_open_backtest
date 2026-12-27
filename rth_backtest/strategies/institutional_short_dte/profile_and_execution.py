@@ -160,7 +160,7 @@ class OpenOptionPosition:
     max_hold_minutes: int | None = None
     dte_trading_at_entry: int | None = None
     profit_ratchet_active: bool = False
-    entry_structure: Literal["long_option", "debit_spread"] | None = None
+    entry_structure: Literal["long_option", "debit_spread", "credit_spread"] | None = None
 
 
 @dataclass(frozen=True)
@@ -928,6 +928,21 @@ def compute_entry_limit_price(
     return round(max(bid, capped), 4)
 
 
+def compute_credit_entry_limit_price(
+    bid: float,
+    ask: float,
+    mid: float,
+    *,
+    config: RiskLimitsConfig | None = None,
+) -> float:
+    """Compute conservative credit entry limit price: ``max(bid, round_tick(mid - 0.01))``."""
+    cfg = config or RiskLimitsConfig()
+    tick = cfg.option_tick_size if cfg.option_tick_size > 0.0 else 0.01
+    target = round((mid - cfg.entry_limit_mid_offset) / tick) * tick
+    floored = max(bid, target)
+    return round(min(ask, floored), 4)
+
+
 def select_option_contract_with_reason(
     *,
     symbol: str,
@@ -945,7 +960,44 @@ def select_option_contract_with_reason(
     l3 = config.layer3
     risk = config.risk
     right: OptionRight = "P" if direction == "PUT" else "C"
+    use_credit_spread = False
+    force_debit_spread = False
     tier_name: DteTierName = dte_tier or l3.default_dte_tier
+
+    if direction == "CALL":
+        tier_name = dte_tier or l3.call_dte_tier_override or l3.default_dte_tier
+        mode = l3.call_structure_mode
+        if mode == "ALWAYS_DEBIT_SPREAD":
+            force_debit_spread = True
+        elif mode == "BULL_PUT_CREDIT_SPREAD":
+            tier_name = (
+                dte_tier
+                or l3.credit_dte_tier_override
+                or l3.call_dte_tier_override
+                or l3.default_dte_tier
+            )
+            use_credit_spread = True
+        elif mode == "CREDIT_HIGH_IV_DEBIT_LOW_IV":
+            use_credit = (
+                vix_value is not None
+                and math.isfinite(vix_value)
+                and vix_value >= l3.bull_credit_min_vix
+            ) or (
+                l3.bull_credit_min_iv_rank is not None
+                and entry_iv_rank is not None
+                and math.isfinite(entry_iv_rank)
+                and entry_iv_rank >= l3.bull_credit_min_iv_rank
+            )
+            if use_credit:
+                tier_name = (
+                    dte_tier
+                    or l3.credit_dte_tier_override
+                    or l3.call_dte_tier_override
+                    or l3.default_dte_tier
+                )
+                use_credit_spread = True
+            else:
+                force_debit_spread = True
 
     min_allowed_exp: date | None = None
     if (
@@ -958,6 +1010,135 @@ def select_option_contract_with_reason(
             tier_name = "3_5_DTE"
 
     tier_cfg = l3.contract_tiers[tier_name]
+    as_of_d = to_et_timestamp(chain.as_of_et).date()
+    exec_sym = resolve_execution_symbol(
+        symbol,
+        config.execution_vehicle,
+        account_equity=config.account_equity,
+        large_account_spx_threshold=l3.large_account_spx_threshold,
+    )
+
+    if use_credit_spread:
+        put_pool = [c for c in chain.contracts if c.right == "P"]
+        if not put_pool:
+            return None, "OPTION_CHAIN_EMPTY"
+        liq_puts: list[OptionContract] = []
+        for c in put_pool:
+            if min_allowed_exp is not None and c.expiration < min_allowed_exp:
+                continue
+            if c.open_interest < l3.min_option_open_interest:
+                continue
+            if not (math.isfinite(c.bid) and math.isfinite(c.ask) and math.isfinite(c.mid)):
+                continue
+            if c.mid <= 0.0 or c.bid < 0.0 or c.ask < c.bid:
+                continue
+            if c.spread > l3.credit_spread_max_leg_spread_dollars:
+                continue
+            if (c.spread / c.mid) > l3.credit_spread_max_leg_spread_pct_of_mid:
+                continue
+            liq_puts.append(c)
+        if not liq_puts:
+            return None, "OPTION_LIQUIDITY_FILTER"
+
+        unexpired_puts = [c for c in liq_puts if c.expiration >= as_of_d]
+        in_tier_puts = [
+            c
+            for c in unexpired_puts
+            if tier_cfg.dte_min <= trading_session_dte(as_of_d, c.expiration) <= tier_cfg.dte_max
+        ]
+        if not in_tier_puts and min_allowed_exp is not None and unexpired_puts:
+            earliest_post_opex = min(c.expiration for c in unexpired_puts)
+            in_tier_puts = [c for c in unexpired_puts if c.expiration == earliest_post_opex]
+        if not in_tier_puts:
+            return None, "OPTION_DTE_TIER_MISSING"
+
+        by_exp_put: dict[date, list[OptionContract]] = {}
+        for c in in_tier_puts:
+            by_exp_put.setdefault(c.expiration, []).append(c)
+
+        short_rng = l3.credit_spread_put_short_delta
+        short_target = 0.5 * (short_rng[0] + short_rng[1])
+        for exp in sorted(by_exp_put):
+            exp_pool = by_exp_put[exp]
+            short_cands = sorted(
+                [
+                    c
+                    for c in exp_pool
+                    if short_rng[0] <= abs(c.delta) <= short_rng[1] and c.bid > 0.0
+                ],
+                key=lambda c: (abs(abs(c.delta) - short_target), c.spread, -c.strike),
+            )
+            for short_leg_c in short_cands:
+                long_cands = sorted(
+                    [
+                        c
+                        for c in exp_pool
+                        if c.strike < short_leg_c.strike
+                        and l3.spread_width_min_dollars
+                        <= (short_leg_c.strike - c.strike)
+                        <= l3.spread_width_max_dollars
+                        and abs(short_leg_c.delta - c.delta) >= 0.08
+                    ],
+                    key=lambda c: (
+                        abs((short_leg_c.strike - c.strike) - l3.spread_width_min_dollars),
+                        c.spread,
+                    ),
+                )
+                for long_leg_c in long_cands:
+                    width = round(short_leg_c.strike - long_leg_c.strike, 4)
+                    credit_mid = short_leg_c.mid - long_leg_c.mid
+                    if credit_mid <= 0.0:
+                        continue
+                    credit_bid = max(0.0, short_leg_c.bid - long_leg_c.ask)
+                    credit_ask = max(credit_mid, short_leg_c.ask - long_leg_c.bid)
+                    entry_credit = compute_credit_entry_limit_price(
+                        credit_bid, credit_ask, credit_mid, config=risk
+                    )
+                    if (
+                        entry_credit < l3.min_credit_dollars
+                        or not (0.0 < entry_credit < width - 0.05)
+                        or (entry_credit / width) < l3.min_credit_to_width_ratio
+                    ):
+                        continue
+                    spec = OptionPositionSpec(
+                        structure="credit_spread",
+                        direction="long",
+                        legs=(
+                            OptionLeg(contract=short_leg_c, side="sell", ratio=1),
+                            OptionLeg(contract=long_leg_c, side="buy", ratio=1),
+                        ),
+                        expiration=exp,
+                        long_strike=long_leg_c.strike,
+                        short_strike=short_leg_c.strike,
+                        entry_iv=short_leg_c.iv,
+                        entry_delta=long_leg_c.delta - short_leg_c.delta,
+                    )
+                    max_risk_usd = round(
+                        (width - entry_credit) * float(risk.contract_multiplier), 4
+                    )
+                    return (
+                        SelectedOptionPlan(
+                            execution_symbol=exec_sym,
+                            position_spec=spec,
+                            dte_tier=tier_name,
+                            dte_calendar=short_leg_c.dte_calendar,
+                            intended_max_hold_minutes=tier_cfg.max_hold_minutes_call,
+                            entry_limit_price=entry_credit,
+                            max_risk_per_contract_usd=max_risk_usd,
+                            is_spread_substitution=True,
+                            selection_reason=(
+                                f"{tier_name} Bull Put credit spread "
+                                f"{short_leg_c.strike}/{long_leg_c.strike} "
+                                f"cr={entry_credit:.2f}"
+                            ),
+                            dte_trading_sessions=trading_session_dte(
+                                as_of_d, short_leg_c.expiration
+                            ),
+                        ),
+                        "",
+                    )
+        return None, "OPTION_CREDIT_SPREAD_FILTER"
+
     if direction == "PUT":
         d_min, d_max = tier_cfg.put_delta_min, tier_cfg.put_delta_max
         max_hold = tier_cfg.max_hold_minutes_put
@@ -968,8 +1149,6 @@ def select_option_contract_with_reason(
     right_pool = [c for c in chain.contracts if c.right == right]
     if not right_pool:
         return None, "OPTION_CHAIN_EMPTY"
-
-    as_of_d = to_et_timestamp(chain.as_of_et).date()
 
     def _filter_liquid_and_tier(
         max_spread_dollars: float,
@@ -1008,13 +1187,6 @@ def select_option_contract_with_reason(
 
     liquid, in_tier_exp = _filter_liquid_and_tier(l3.max_option_spread_dollars)
 
-    exec_sym = resolve_execution_symbol(
-        symbol,
-        config.execution_vehicle,
-        account_equity=config.account_equity,
-        large_account_spx_threshold=l3.large_account_spx_threshold,
-    )
-
     high_iv = (
         (
             entry_iv_rank is not None
@@ -1029,9 +1201,12 @@ def select_option_contract_with_reason(
             and atm_iv >= l3.high_atm_iv_spread_threshold
         )
     )
-    should_use_spread = high_iv and (
-        (direction == "CALL" and l3.allow_high_iv_call_debit_spread)
-        or (direction == "PUT" and l3.allow_high_iv_put_debit_spread)
+    should_use_spread = force_debit_spread or (
+        high_iv
+        and (
+            (direction == "CALL" and l3.allow_high_iv_call_debit_spread)
+            or (direction == "PUT" and l3.allow_high_iv_put_debit_spread)
+        )
     )
 
     if should_use_spread:
@@ -1071,27 +1246,11 @@ def select_option_contract_with_reason(
                 if l3.enforce_debit_spread_delta_band:
                     continue
                 long_cands = exp_pool
-            long_leg_c = min(long_cands, key=lambda c: abs(abs(c.delta) - long_target))
-
-            short_cands = [
-                c
-                for c in exp_pool
-                if (
-                    l3.spread_width_min_dollars
-                    <= abs(c.strike - long_leg_c.strike)
-                    <= l3.spread_width_max_dollars
-                )
-                and (
-                    (direction == "CALL" and c.strike > long_leg_c.strike)
-                    or (direction == "PUT" and c.strike < long_leg_c.strike)
-                )
-                and short_rng[0] <= abs(c.delta) <= short_rng[1]
-                and (
-                    not l3.enforce_debit_spread_delta_band
-                    or abs(long_leg_c.delta - c.delta) >= 0.15
-                )
-            ]
-            if not short_cands and not l3.enforce_debit_spread_delta_band:
+            ordered_long_cands = sorted(
+                long_cands,
+                key=lambda c: abs(abs(c.delta) - long_target),
+            )
+            for long_leg_c in ordered_long_cands:
                 short_cands = [
                     c
                     for c in exp_pool
@@ -1104,54 +1263,77 @@ def select_option_contract_with_reason(
                         (direction == "CALL" and c.strike > long_leg_c.strike)
                         or (direction == "PUT" and c.strike < long_leg_c.strike)
                     )
+                    and short_rng[0] <= abs(c.delta) <= short_rng[1]
+                    and (
+                        not l3.enforce_debit_spread_delta_band
+                        or abs(long_leg_c.delta - c.delta) >= 0.15
+                    )
                 ]
-            if not short_cands:
-                continue
+                if not short_cands and not l3.enforce_debit_spread_delta_band:
+                    short_cands = [
+                        c
+                        for c in exp_pool
+                        if (
+                            l3.spread_width_min_dollars
+                            <= abs(c.strike - long_leg_c.strike)
+                            <= l3.spread_width_max_dollars
+                        )
+                        and (
+                            (direction == "CALL" and c.strike > long_leg_c.strike)
+                            or (direction == "PUT" and c.strike < long_leg_c.strike)
+                        )
+                    ]
+                if not short_cands:
+                    continue
 
-            if target_t2 is not None:
-                short_leg_c = min(
-                    short_cands,
-                    key=lambda c: (abs(c.strike - target_t2), abs(abs(c.delta) - short_target)),
-                )
-            else:
-                short_leg_c = min(short_cands, key=lambda c: abs(abs(c.delta) - short_target))
+                if target_t2 is not None:
+                    short_leg_c = min(
+                        short_cands,
+                        key=lambda c: (
+                            abs(c.strike - target_t2),
+                            abs(abs(c.delta) - short_target),
+                        ),
+                    )
+                else:
+                    short_leg_c = min(short_cands, key=lambda c: abs(abs(c.delta) - short_target))
 
-            net_mid = max(0.01, long_leg_c.mid - short_leg_c.mid)
-            net_bid = max(0.01, long_leg_c.bid - short_leg_c.ask)
-            net_ask = max(net_mid, long_leg_c.ask - short_leg_c.bid)
-            limit_px = compute_entry_limit_price(net_bid, net_ask, net_mid, config=risk)
-            spec = OptionPositionSpec(
-                structure="debit_spread",
-                direction="long" if direction == "CALL" else "short",
-                legs=(
-                    OptionLeg(contract=long_leg_c, side="buy", ratio=1),
-                    OptionLeg(contract=short_leg_c, side="sell", ratio=1),
-                ),
-                expiration=exp,
-                long_strike=long_leg_c.strike,
-                short_strike=short_leg_c.strike,
-                entry_iv=long_leg_c.iv,
-                entry_delta=long_leg_c.delta - short_leg_c.delta,
-            )
-            if _fails_min_put_iv(spec):
-                return None, "CONTRACT_IV_BELOW_MIN_PUT"
-            return (
-                SelectedOptionPlan(
-                    execution_symbol=exec_sym,
-                    position_spec=spec,
-                    dte_tier=tier_name,
-                    dte_calendar=long_leg_c.dte_calendar,
-                    intended_max_hold_minutes=max_hold,
-                    entry_limit_price=limit_px,
-                    max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
-                    is_spread_substitution=True,
-                    selection_reason=(
-                        f"High-IV {direction} debit spread {long_leg_c.strike}/{short_leg_c.strike}"
+                net_mid = max(0.01, long_leg_c.mid - short_leg_c.mid)
+                net_bid = max(0.01, long_leg_c.bid - short_leg_c.ask)
+                net_ask = max(net_mid, long_leg_c.ask - short_leg_c.bid)
+                limit_px = compute_entry_limit_price(net_bid, net_ask, net_mid, config=risk)
+                spec = OptionPositionSpec(
+                    structure="debit_spread",
+                    direction="long" if direction == "CALL" else "short",
+                    legs=(
+                        OptionLeg(contract=long_leg_c, side="buy", ratio=1),
+                        OptionLeg(contract=short_leg_c, side="sell", ratio=1),
                     ),
-                    dte_trading_sessions=trading_session_dte(as_of_d, long_leg_c.expiration),
-                ),
-                "",
-            )
+                    expiration=exp,
+                    long_strike=long_leg_c.strike,
+                    short_strike=short_leg_c.strike,
+                    entry_iv=long_leg_c.iv,
+                    entry_delta=long_leg_c.delta - short_leg_c.delta,
+                )
+                if _fails_min_put_iv(spec):
+                    return None, "CONTRACT_IV_BELOW_MIN_PUT"
+                return (
+                    SelectedOptionPlan(
+                        execution_symbol=exec_sym,
+                        position_spec=spec,
+                        dte_tier=tier_name,
+                        dte_calendar=long_leg_c.dte_calendar,
+                        intended_max_hold_minutes=max_hold,
+                        entry_limit_price=limit_px,
+                        max_risk_per_contract_usd=limit_px * float(risk.contract_multiplier),
+                        is_spread_substitution=True,
+                        selection_reason=(
+                            f"High-IV {direction} debit spread "
+                            f"{long_leg_c.strike}/{short_leg_c.strike}"
+                        ),
+                        dte_trading_sessions=trading_session_dte(as_of_d, long_leg_c.expiration),
+                    ),
+                    "",
+                )
 
         if l3.enforce_debit_spread_delta_band and not l3.debit_spread_fallback_to_long_option:
             return None, "OPTION_SPREAD_DELTA_BAND_MISSING"
@@ -1413,6 +1595,7 @@ def compute_asymmetric_position_size(
     config: InstitutionalOptionsConfig,
     has_gex_wall_magnet: bool = True,
     effective_daily_bias: DailyTrendBias | None = None,
+    max_risk_per_contract_usd: float | None = None,
 ) -> SizingDecision:
     """Compute asymmetric Put/Call integer contract count with Positive-GEX haircut."""
     risk = config.risk
@@ -1453,14 +1636,18 @@ def compute_asymmetric_position_size(
         mult *= config.layer1.counter_trend_sizing_mult
     eff_alloc = base_alloc * mult
     max_debit_usd = float(account_equity) * eff_alloc
-    contract_cost = float(entry_limit_price) * float(risk.contract_multiplier)
-    if contract_cost <= 0.0:
+    contract_cost = (
+        float(max_risk_per_contract_usd)
+        if max_risk_per_contract_usd is not None
+        else (float(entry_limit_price) * float(risk.contract_multiplier))
+    )
+    if not math.isfinite(contract_cost) or contract_cost <= 0.0:
         return SizingDecision(
             accepted=False,
             contracts=0,
             alloc_pct=eff_alloc,
             max_debit_usd=max_debit_usd,
-            reason="Invalid non-positive entry_limit_price",
+            reason="Invalid non-positive contract risk cost",
         )
 
     contracts = int(math.floor(max_debit_usd / contract_cost))
@@ -1606,9 +1793,116 @@ def evaluate_three_layer_stops(
     """Evaluate Section 6.4 Three-Layer Stop Protocol (first trigger wins)."""
     cfg = config or RiskLimitsConfig()
     ts_et = to_et_timestamp(as_of_et)
-    mkt_limit = max(0.01, round(current_bid - cfg.stop_marketable_limit_offset, 4))
     remaining_dte = (position.expiration - ts_et.date()).days
     remaining_trading_dte = trading_session_dte(ts_et.date(), position.expiration)
+
+    if position.entry_structure == "credit_spread":
+        spread_width = (
+            abs(position.short_strike - position.long_strike)
+            if position.short_strike is not None
+            else 5.0
+        )
+        btc_mkt_limit = min(
+            spread_width,
+            max(0.01, round(current_bid + cfg.stop_marketable_limit_offset, 4)),
+        )
+        if (
+            remaining_dte <= 0
+            and execution_vehicle == "ETF"
+            and ts_et.time() >= _parse_time_str(cfg.hard_0dte_flatten_et)
+        ):
+            return StopDecision(
+                triggered=True,
+                layer="EOD_0DTE_FLATTEN",
+                exit_limit_price=btc_mkt_limit,
+                is_full_stop=False,
+                reason="0DTE ETF hard flatten >= 15:30 ET",
+            )
+        if (
+            calendar_gate is not None
+            and calendar_gate.prohibit_overnight_0_2_dte
+            and remaining_trading_dte <= cfg.pre_catalyst_max_dte
+        ):
+            return StopDecision(
+                triggered=True,
+                layer="PRE_CATALYST_FLATTEN",
+                exit_limit_price=btc_mkt_limit,
+                is_full_stop=False,
+                reason="Pre-catalyst overnight hold block >= 15:45 ET",
+            )
+        unrealized_pct = (
+            (position.entry_fill_price - current_mark_mid) / position.entry_fill_price
+            if position.entry_fill_price > 0.0
+            else 0.0
+        )
+        if update_excursions:
+            position.mfe_pct = max(position.mfe_pct, unrealized_pct)
+            position.mae_pct = min(position.mae_pct, unrealized_pct)
+        if (
+            position.breakeven_stop_active
+            and current_mark_mid
+            >= max(0.01, position.entry_fill_price - cfg.breakeven_buffer_dollars) - 1e-9
+        ):
+            return StopDecision(
+                triggered=True,
+                layer="BREAKEVEN_STOP",
+                exit_limit_price=btc_mkt_limit,
+                is_full_stop=False,
+                reason="Credit spread breakeven stop triggered",
+            )
+        hard_pct = -abs(cfg.credit_spread_stop_loss_mult)
+        if unrealized_pct <= hard_pct + 1e-9:
+            return StopDecision(
+                triggered=True,
+                layer="HARD_PREMIUM_STOP",
+                exit_limit_price=btc_mkt_limit,
+                is_full_stop=True,
+                reason=(
+                    f"Credit spread hard stop {unrealized_pct * 100.0:.1f}% "
+                    f"<= {hard_pct * 100.0:.1f}%"
+                ),
+            )
+        if is_5m_bar_close and spot_5m_close is not None:
+            chart_breached = (
+                spot_5m_close > position.chart_invalidation_level
+                if position.direction == "PUT"
+                else spot_5m_close < position.chart_invalidation_level
+            )
+            if chart_breached:
+                return StopDecision(
+                    triggered=True,
+                    layer="CHART_STOP",
+                    exit_limit_price=btc_mkt_limit,
+                    is_full_stop=not position.t1_done,
+                    reason=(
+                        f"Closed 5m chart stop breached ({spot_5m_close:.2f} vs "
+                        f"{position.chart_invalidation_level:.2f})"
+                    ),
+                )
+        elapsed_rth_min = rth_minutes_between(position.entry_timestamp_et, ts_et)
+        if (
+            position.max_hold_minutes is not None
+            and elapsed_rth_min >= float(position.max_hold_minutes)
+        ):
+            return StopDecision(
+                triggered=True,
+                layer="MAX_HOLD_FLATTEN",
+                exit_limit_price=btc_mkt_limit,
+                is_full_stop=False,
+                reason=(
+                    f"Max hold flatten ({elapsed_rth_min:.1f}m >= "
+                    f"{position.max_hold_minutes}m RTH)"
+                ),
+            )
+        return StopDecision(
+            triggered=False,
+            layer="NONE",
+            exit_limit_price=0.0,
+            is_full_stop=False,
+            reason="OK",
+        )
+
+    mkt_limit = max(0.01, round(current_bid - cfg.stop_marketable_limit_offset, 4))
 
     # 0DTE ETF hard 15:30 ET flatten (calendar 0DTE).
     if (
@@ -1840,6 +2134,20 @@ def evaluate_profit_scaling(
     """Evaluate Section 6.5 Tranche 1 (50% + BE) and Tranche 2 (30-40%) scale-outs."""
     cfg = config or RiskLimitsConfig()
     if position.remaining_contracts <= 0 or position.entry_fill_price <= 0.0:
+        return None
+
+    if position.entry_structure == "credit_spread":
+        gain_pct = (position.entry_fill_price - current_mark_mid) / position.entry_fill_price
+        if not position.t1_done and gain_pct >= cfg.credit_spread_profit_target_pct:
+            return ScaleAction(
+                tranche="T1",
+                contracts_to_close=position.remaining_contracts,
+                move_stop_to_breakeven=False,
+                reason=(
+                    f"Credit spread profit target ({position.remaining_contracts} cts, "
+                    f"gain={gain_pct * 100.0:.1f}%)"
+                ),
+            )
         return None
 
     effective_mark = current_mark_mid + position.locked_short_credit_per_share
