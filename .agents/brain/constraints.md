@@ -11,8 +11,8 @@
 - **Maintenance Tax:** Invalidated backtest research and full re-run of 48-combo sweeps and WFA.
 
 ## Conservative Intrabar Fill & Friction Invariant
-- **Rule:** Preserve `$0.01` `limit_trade_through`, `conservative_same_bar_be`, `1.5x` stop slippage, and `1%` causal bar-volume sizing cap.
-- **Break Condition:** Optimistic limit-touch or same-bar stop ordering masking real execution drag.
+- **Rule:** Preserve `$0.01` `limit_trade_through`, `conservative_same_bar_be`, `1.5x` stop slippage, `1%` causal bar-volume sizing cap, and `credit_spread` `(width - credit) * 100` collateral sizing with `[0.01, width]`-clamped `+offset` buy-to-close stop slippage.
+- **Break Condition:** Optimistic limit-touch, same-bar stop ordering, under-margined credit sizing, or inverted `-offset` credit buyback slippage masking execution drag.
 - **Maintenance Tax:** Strategy over-allocation to illiquid/fragile intraday setups.
 
 ## Schwab Downloader Rate-Limit Invariant
@@ -26,6 +26,6 @@
 - **Maintenance Tax:** Hours of degraded 1-worker throughput, partial symbol backfills, and mandatory retry sweeps.
 
 ## Feed-Epoch, Sliced-Warmup & RTH Session-Boundary Invariant
-- **Rule:** Partition rolling volume features (`rvol_5m`, rolling `comp_vp`) across feed-scale boundaries (`2026-06-01` IEX-to-SIP), seed session-rollover state (`prior_session_atm_ivs`) causally before `--start-date`, guard cross-session sidecar/impulse lookbacks (`$TICK`, `breadth_5m`, `N`-bar returns) by `bar_date`, clamp `END_OF_BACKTEST` flattens to `< 16:00 ET` RTH bars, and preserve immutable at-entry `entry_structure` across mid-trade `RUNNER_LOCK` leg mutations.
-- **Break Condition:** Cross-feed `~35x` RVOL spikes, unseeded `None` IV Rank on sliced/WFA windows, overnight-gap or post-close (`20:00 ET`) price leakage, or winning single-leg runners misattributed to `debit_spread`.
+- **Rule:** Read ticker/config files with BOM-safe `utf-8-sig` and `exclude_internals=True` on unscoped equity loads, partition rolling volume features (`rvol_5m`, `comp_vp`) across `2026-06-01` (IEX-to-SIP), seed `prior_session_atm_ivs` causally before `--start-date`, guard `$TICK`/`breadth_5m`/`N`-bar returns by `bar_date`, clamp `END_OF_BACKTEST` to `< 16:00 ET` RTH, and preserve immutable `entry_structure` across `RUNNER_LOCK`.
+- **Break Condition:** UTF-8 BOM (`\ufeffNVDA`) dropping ticker 1, `$VIX`/`$TICK` polluting equity calendars, cross-feed `~35x` RVOL spikes, unseeded `None` IV Rank, overnight/post-close leakage, or `RUNNER_LOCK` misattributed to `debit_spread`.
 - **Maintenance Tax:** Invalidated OOT/WFA attribution, survivorship-biased option-structure splits, and full multi-quarter backtest re-runs.

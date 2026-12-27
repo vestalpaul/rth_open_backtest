@@ -36,7 +36,7 @@ Act as a cold-eyes, adversarial quantitative systems and security auditor review
 2. Map the active components in scope:
    - **Config & hygiene:** `pyproject.toml`, `.gitignore`, `.env.example`
    - **Data & broker sync:** `rth_backtest/bar_store.py`, `rth_backtest/schwab_sync.py`, `rth_backtest/thetadata_client.py`, `download_schwab_5m.py`, `download_thetadata_chains.py`, `download_thetadata_ohlcv.py`, `thetadata_cli.py`
-   - **Core equities engine & WFA:** `rth_backtest/engine.py`, `rth_backtest/validation.py`, `rth_backtest/analytics.py`, `rth_backtest/visualize.py`, `backtest_rth_reversal.py`, `walk_forward_sweep.py`, `visualize_backtest.py`
+   - **Core equities engine, portfolio combine & WFA:** `rth_backtest/engine.py`, `rth_backtest/validation.py`, `rth_backtest/portfolio_combine.py`, `rth_backtest/analytics.py`, `rth_backtest/visualize.py`, `backtest_rth_reversal.py`, `walk_forward_sweep.py`, `combine_portfolio_sleeves.py`, `visualize_backtest.py`
    - **Options pricing, chain cache & short-DTE strategy/WFA:** `rth_backtest/options/{pricing,chain_store,execution}.py`, `rth_backtest/strategies/institutional_short_dte/{config,regime,signals,profile_and_execution,telemetry,runner,walk_forward}.py`, `backtest_short_dte_options.py`, `walk_forward_short_dte.py`
    - **Test suite:** `tests/conftest.py`, `tests/test_*.py`
 
@@ -84,7 +84,7 @@ Audit downloader/cache modules, `.gitignore`, and `.env.example`:
 4. **Feed, merge, internals & cache integrity (offline mocks/ephemeral probes):**
    - `100 req/min` monotonic sliding-window rate limit and bounded retries on 429/5xx/network errors.
    - Strict RTH filtering (`need_extended_hours_data=False`, `09:30–15:55` `America/New_York`), duplicate/corrupt OHLCV removal, resilient incremental CSV merging, and uniform UTC (`+00:00`) serialization across DST transitions.
-   - `SIGNED_INTERNAL_SYMBOLS` negative/zero preservation in `bar_store.py` & `schwab_sync.py`, plus Schwab-priority overlap preservation when merging external OHLCV backfills (`download_thetadata_ohlcv.py`).
+   - `SIGNED_INTERNAL_SYMBOLS` negative/zero preservation in `bar_store.py` & `schwab_sync.py`, UTF-8 BOM-safe (`utf-8-sig` + `\ufeff` strip) symbol/JSON loaders, unscoped `exclude_internals=True` market-internal isolation, plus Schwab-priority overlap preservation when merging external OHLCV backfills (`download_thetadata_ohlcv.py`).
    - Parquet CSR `mmap` v2 sidecar cache (`chain_store.py`): schema versioning, custom DTE persistence, and Windows lock-nonce fallback safety without corrupting or leaking temp files.
 
 ---
@@ -124,15 +124,15 @@ Inspect line-by-line and run targeted ephemeral `python -c` probes against:
 2. **Options pricing, DTE & short-DTE stop hierarchy:**
    - Black-Scholes `252d` synthetic vs `365d` `calendar_years_to_expiry` parity; Friday `trading_session_dte()` (`Fri -> Mon`) stop/time-gate parity.
    - Stop precedence: `CHART_STOP` / `HARD_PREMIUM_STOP` / `PROFIT_RATCHET_STOP` / `BREAKEVEN_STOP` evaluate before `EOD_UNLOCKED_FLATTEN`, which evaluates before `TIME_STOP` / `MAX_HOLD_FLATTEN`.
-   - Debit-spread leg pricing, strict delta-band / per-leg spread caps with `$0.05` single-leg fallback & `debit_spread_hard_stop_pct`, immutable at-entry `entry_structure` (`option_structure`/`instrument`) preservation across mid-trade `RUNNER_LOCK` leg conversions, directional `PUT`/`CALL` `POSITIVE_GEX` & 1-lot ratchet symmetry, Israelsen Modified Sharpe negative-mean ranking (`mean * std` when `mean < 0`), SQLite `NaN`-RVOL sanitization on warmup trades, and DST / zero-volume / half-day / empty-trade / visualizer edge cases.
+   - Debit & credit spread mechanics: strict delta-band / per-leg spread caps with `$0.05` single-leg fallback & `debit_spread_hard_stop_pct`; `credit_spread` `mid - 0.01` entry pricing, `(width - entry_credit) * 100` collateral sizing, `[0.01, width]`-clamped `+offset` buy-to-close stop slippage, and `[0, width]` expiration settlement; `_effective_entry_structure` preserving `RUNNER_LOCK` `long_option` across multi-day spread decouplers; `shift(1)`-causal closed-5m `DAILY_TREND_STOP` (`ts_et.date() > entry_date`, `is_full_stop=False`); directional `PUT`/`CALL` `POSITIVE_GEX` & 1-lot ratchet symmetry; Israelsen Modified Sharpe (`mean * std` when `mean < 0`); two-sleeve combiner elementwise dollar conservation (`w_a * pnl_a + w_b * pnl_b`), `pnl / prev_equity` compounding, and matched `*_equity_curve.csv` -> `*_trade_log.csv` pairing; SQLite `NaN`-RVOL sanitization; and DST / zero-volume / half-day / empty-trade / visualizer edge cases.
 
 ---
 
 ## Phase 5: Test Suite Mutation-Integrity Audit
 
-- Verify every new/modified test genuinely exercises the invariant it claims to prove (no vacuous 0-trade passes or untouched branches).
-- For conjunctive or sequential guards (`guard_A` then `guard_B`), verify each mutant on an orthogonal input where all sibling guards pass so downstream rejections cannot mask a surviving mutant.
-- Run in-memory mutation-sensitivity probes via ephemeral `python -c` monkeypatching (confirming patches bind to live call sites or function `__code__`, never editing files) across high-risk invariants: `shift(1)` removal under **opposing-direction** shocks, same-session `bar_date` removal across overnight gaps, mid-trade `entry_structure` overwrite, `< 16:00 ET` RTH `END_OF_BACKTEST` clamp removal, and WFA overlap/duplicate-ID guards.
+- Verify every new/modified test genuinely exercises the invariant it claims to prove (no vacuous 0-trade passes, zero-sum P&L vectors where `0.0 == w * 0.0`, or `< 14`-session warmup-starved `$VIX`/`$TICK` fixtures).
+- For conjunctive or sequential guards (`guard_A` then `guard_B`) and dual-site arming + firing guards, verify each mutant on an orthogonal input (or intermediate armed-state spy) where sibling/downstream checks cannot mask a surviving mutant, and probe scope-widening mutants (`>` -> `>=` on `entry_date`, `is_5m_bar_close=False`, `< min_dte`, `long_option`).
+- Run in-memory mutation-sensitivity probes via ephemeral `PYTHONDONTWRITEBYTECODE=1` `python -c` monkeypatching / function `__code__` replacement (never editing files) across high-risk invariants: `shift(1)` removal under **opposing-direction** shocks, same-session `bar_date` removal across overnight gaps, mid-trade `entry_structure` overwrite, `< 16:00 ET` RTH `END_OF_BACKTEST` clamp removal, and WFA overlap/duplicate-ID guards.
 - Catalog high-value regression blind spots.
 
 ---
