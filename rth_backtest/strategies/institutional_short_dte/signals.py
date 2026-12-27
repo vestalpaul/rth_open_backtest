@@ -1185,7 +1185,9 @@ class SetupStateMachine:
                     )
 
         # 4. CALL_SETUP_B — Post-Catalyst ORB / VWAP Pullback Hold
-        if call_ext.passed and call_gate.passed and math.isfinite(ctx.intraday_vwap):
+        if not self.config.enable_call_setup_b:
+            self._vwap_pullback_fired_session.pop(sym, None)
+        elif call_ext.passed and call_gate.passed and math.isfinite(ctx.intraday_vwap):
             sess_key = ctx.liquidity.session_date
             pb_tol = self.config.vwap_pullback_tolerance_pct
             touched_vwap = (

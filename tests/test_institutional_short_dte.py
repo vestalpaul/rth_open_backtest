@@ -62,6 +62,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave5_hypothesis_grid,
     build_wave6a_hypothesis_grid,
     build_wave7a_hypothesis_grid,
+    build_wave7b_hypothesis_grid,
     check_anti_chase_cancel,
     check_overextension_guard,
     compute_anchored_vwap,
@@ -10086,6 +10087,1438 @@ def test_wave7a_low_backlog_closures_m11_m12_m13_m14(
     assert plan_m14.position_spec.structure == "debit_spread"
     assert plan_m14.position_spec.long_strike == pytest.approx(598.0)
     assert plan_m14.position_spec.short_strike == pytest.approx(603.0)
+
+
+def _make_wave7b_pos(
+    *,
+    entry_structure: Any = "credit_spread",
+    direction: Any = "CALL",
+    right: OptionRight = "P",
+    long_strike: float = 590.0,
+    short_strike: float | None = 595.0,
+    expiration: date = date(2026, 6, 19),
+    entry_ts: str = "2026-06-16 09:50:00",
+    dte_trading_at_entry: int = 3,
+    entry_fill_price: float = 1.00,
+    initial_contracts: int = 2,
+    remaining_contracts: int = 2,
+    chart_invalidation_level: float = 599.0,
+    t1_price: float = 602.0,
+    t2_price: float = 605.0,
+    t1_done: bool = False,
+    t2_done: bool = False,
+    runner_lock_active: bool = False,
+    profit_ratchet_active: bool = False,
+    max_hold_minutes: int | None = 60,
+) -> OpenOptionPosition:
+    entry_dt = _ts(entry_ts)
+    return OpenOptionPosition(
+        trade_id="W7B_T1",
+        symbol="SPY",
+        vehicle="ETF",
+        direction=direction,
+        entry_timestamp_et=entry_dt,
+        dte_at_entry=(expiration - entry_dt.date()).days,
+        right=right,
+        long_strike=long_strike,
+        expiration=expiration,
+        entry_fill_price=entry_fill_price,
+        initial_contracts=initial_contracts,
+        remaining_contracts=remaining_contracts,
+        chart_invalidation_level=chart_invalidation_level,
+        t1_price=t1_price,
+        t2_price=t2_price,
+        short_strike=short_strike,
+        t1_done=t1_done,
+        t2_done=t2_done,
+        runner_lock_active=runner_lock_active,
+        max_hold_minutes=max_hold_minutes,
+        dte_trading_at_entry=dte_trading_at_entry,
+        profit_ratchet_active=profit_ratchet_active,
+        entry_structure=entry_structure,
+    )
+
+
+def test_wave7b_m1_config_validation_and_roundtrip() -> None:
+    """M1: Wave 7B config round-trip, float normalization, and strict ValueError checks."""
+    l2_custom = Layer2Config(enable_call_setup_b=False)
+    assert Layer2Config.from_dict(
+        {"enable_call_setup_b": False}
+    ).enable_call_setup_b is False
+
+    l3_custom = Layer3Config(call_structure_mode="CREDIT_HIGH_IV_ONLY")
+    assert Layer3Config.from_dict(
+        {"call_structure_mode": "CREDIT_HIGH_IV_ONLY"}
+    ).call_structure_mode == "CREDIT_HIGH_IV_ONLY"
+
+    for mode in ("INTRADAY_5M", "SHORT_STRIKE_TOUCH", "NONE"):
+        risk_rt = RiskLimitsConfig(
+            credit_spread_chart_stop_mode=cast(Any, mode),
+            credit_short_strike_stop_buffer_pct=cast(Any, 0),
+            disable_max_hold_on_credit_spreads=True,
+            multiday_spread_min_trading_dte=4,
+            disable_spot_t1_on_multiday_spreads=True,
+            disable_5m_chart_stop_on_multiday_debit_spreads=True,
+            disable_ratchet_on_multiday_spreads=True,
+            exit_spreads_on_bull_trend_loss=True,
+        )
+        assert isinstance(risk_rt.credit_short_strike_stop_buffer_pct, float)
+        assert risk_rt.credit_short_strike_stop_buffer_pct == 0.0
+        cfg = InstitutionalOptionsConfig(layer2=l2_custom, layer3=l3_custom, risk=risk_rt)
+        reloaded = InstitutionalOptionsConfig.from_dict(cfg.to_dict())
+        assert reloaded == cfg
+        assert isinstance(reloaded.risk.credit_short_strike_stop_buffer_pct, float)
+        assert reloaded.risk.credit_short_strike_stop_buffer_pct == 0.0
+        assert reloaded.layer2.enable_call_setup_b is False
+        assert reloaded.layer3.call_structure_mode == "CREDIT_HIGH_IV_ONLY"
+        assert reloaded.risk.credit_spread_chart_stop_mode == mode
+        assert reloaded.risk.disable_max_hold_on_credit_spreads is True
+        assert reloaded.risk.multiday_spread_min_trading_dte == 4
+        assert reloaded.risk.disable_spot_t1_on_multiday_spreads is True
+        assert reloaded.risk.disable_5m_chart_stop_on_multiday_debit_spreads is True
+        assert reloaded.risk.disable_ratchet_on_multiday_spreads is True
+        assert reloaded.risk.exit_spreads_on_bull_trend_loss is True
+
+    # Boundary acceptances
+    r_zero = RiskLimitsConfig.from_dict({"credit_short_strike_stop_buffer_pct": 0})
+    assert isinstance(r_zero.credit_short_strike_stop_buffer_pct, float)
+    assert r_zero.credit_short_strike_stop_buffer_pct == 0.0
+    assert (
+        RiskLimitsConfig(
+            credit_short_strike_stop_buffer_pct=0.0
+        ).credit_short_strike_stop_buffer_pct
+        == 0.0
+    )
+    assert (
+        RiskLimitsConfig(
+            credit_short_strike_stop_buffer_pct=0.10
+        ).credit_short_strike_stop_buffer_pct
+        == 0.10
+    )
+    assert RiskLimitsConfig.from_dict(
+        {"credit_short_strike_stop_buffer_pct": 0.10}
+    ).credit_short_strike_stop_buffer_pct == 0.10
+    assert RiskLimitsConfig(multiday_spread_min_trading_dte=1).multiday_spread_min_trading_dte == 1
+    assert RiskLimitsConfig(multiday_spread_min_trading_dte=3).multiday_spread_min_trading_dte == 3
+    assert RiskLimitsConfig.from_dict(
+        {"multiday_spread_min_trading_dte": 1}
+    ).multiday_spread_min_trading_dte == 1
+    assert RiskLimitsConfig.from_dict(
+        {"multiday_spread_min_trading_dte": 3}
+    ).multiday_spread_min_trading_dte == 3
+
+    # Invalid call_structure_mode
+    for bad_mode in ("BOGUS", 123):
+        with pytest.raises(ValueError):
+            Layer3Config(call_structure_mode=cast(Any, bad_mode))
+        with pytest.raises(ValueError):
+            Layer3Config.from_dict({"call_structure_mode": bad_mode})
+
+    # Invalid credit_spread_chart_stop_mode
+    for bad_cs_mode in ("DAILY", 123, False):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(credit_spread_chart_stop_mode=cast(Any, bad_cs_mode))
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"credit_spread_chart_stop_mode": bad_cs_mode})
+
+    # Non-bool rejections on enable_call_setup_b and all 5 new RiskLimitsConfig bool fields
+    for bad_bool in ("false", "true", 1, 0, None):
+        with pytest.raises(ValueError):
+            Layer2Config(enable_call_setup_b=cast(Any, bad_bool))
+        with pytest.raises(ValueError):
+            Layer2Config.from_dict({"enable_call_setup_b": bad_bool})
+        for field_name in (
+            "disable_max_hold_on_credit_spreads",
+            "disable_spot_t1_on_multiday_spreads",
+            "disable_5m_chart_stop_on_multiday_debit_spreads",
+            "disable_ratchet_on_multiday_spreads",
+            "exit_spreads_on_bull_trend_loss",
+        ):
+            with pytest.raises(ValueError):
+                RiskLimitsConfig(**{field_name: cast(Any, bad_bool)})
+            with pytest.raises(ValueError):
+                RiskLimitsConfig.from_dict({field_name: bad_bool})
+
+    # Invalid credit_short_strike_stop_buffer_pct
+    for bad_buf in (True, False, -0.001, 0.1001, float("nan"), float("inf"), "0.02"):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(credit_short_strike_stop_buffer_pct=cast(Any, bad_buf))
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"credit_short_strike_stop_buffer_pct": bad_buf})
+
+    # Invalid multiday_spread_min_trading_dte
+    for bad_dte in (True, False, 0, -1, 3.5, "3"):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(multiday_spread_min_trading_dte=cast(Any, bad_dte))
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"multiday_spread_min_trading_dte": bad_dte})
+
+
+def test_wave7b_m2_enable_call_setup_b_toggle() -> None:
+    """M2: enable_call_setup_b=False suppresses CALL_SETUP_B and pops session latch."""
+    liq = SessionLiquidityLevels(
+        as_of_et=_ts("2026-12-16 10:05:00"),
+        session_date="2026-12-16",
+        pdh=692.0,
+        pdl=686.0,
+        pdc=688.0,
+        onh=None,
+        onl=None,
+        orh_15=690.0,
+        orl_15=685.5,
+        or_mid=687.5,
+        ibh_60=None,
+        ibl_60=None,
+        unfilled_gap_zones=(),
+    )
+    # Bar 1 sweeps below PDL (686.0); Bar 2 reclaims PDL & VWAP while also forming VWAP pullback
+    b1 = ClosedBarContext(
+        symbol="SPY",
+        bar_timestamp_et=_ts("2026-12-16 10:05:00"),
+        is_closed_bar=True,
+        open_5m=686.5,
+        high_5m=686.6,
+        low_5m=685.6,
+        close_5m=685.9,
+        volume_5m=150_000.0,
+        prev_open_5m=687.0,
+        prev_high_5m=687.1,
+        prev_low_5m=686.4,
+        prev_close_5m=686.5,
+        rvol_5m=1.4,
+        intraday_vwap=686.4,
+        vwap_plus1=687.5,
+        vwap_minus1=685.3,
+        vwap_plus2=688.6,
+        vwap_minus2=684.2,
+        liquidity=liq,
+        paired_spot=625.0,
+        paired_vwap=626.0,
+        vix_close=21.5,
+        vix_vwap=22.1,
+        tick_close=480.0,
+        tick_3bar_avg=480.0,
+    )
+    b2 = ClosedBarContext(
+        symbol="SPY",
+        bar_timestamp_et=_ts("2026-12-16 10:10:00"),
+        is_closed_bar=True,
+        open_5m=686.1,
+        high_5m=687.2,
+        low_5m=686.0,
+        close_5m=687.1,
+        volume_5m=160_000.0,
+        prev_open_5m=686.5,
+        prev_high_5m=686.6,
+        prev_low_5m=685.6,
+        prev_close_5m=685.9,
+        rvol_5m=1.35,
+        intraday_vwap=686.4,
+        vwap_plus1=687.5,
+        vwap_minus1=685.3,
+        vwap_plus2=688.6,
+        vwap_minus2=684.2,
+        liquidity=liq,
+        paired_spot=627.5,
+        paired_vwap=626.0,
+        vix_close=21.5,
+        vix_vwap=22.1,
+        tick_close=480.0,
+        tick_3bar_avg=480.0,
+    )
+
+    sm_off = SetupStateMachine(config=Layer2Config(enable_call_setup_b=False))
+    sm_off._vwap_pullback_fired_session["SPY"] = "2026-12-16"
+    assert sm_off.evaluate_bar(b1) == ()
+    assert "SPY" not in sm_off._vwap_pullback_fired_session
+    sigs_off = sm_off.evaluate_bar(b2)
+    types_off = {s.setup_type for s in sigs_off}
+    assert "CALL_SETUP_A" in types_off
+    assert "CALL_SETUP_B" not in types_off
+    assert "SPY" not in sm_off._vwap_pullback_fired_session
+
+    sm_on = SetupStateMachine(config=Layer2Config(enable_call_setup_b=True))
+    sm_on.evaluate_bar(b1)
+    sigs_on = sm_on.evaluate_bar(b2)
+    types_on = {s.setup_type for s in sigs_on}
+    assert "CALL_SETUP_A" in types_on
+    assert "CALL_SETUP_B" in types_on
+
+    # W7B-LOW-1: Path 2 (ORH_15 breakout) is also gated by enable_call_setup_b
+    b3 = ClosedBarContext(
+        symbol="SPY",
+        bar_timestamp_et=_ts("2026-12-16 10:15:00"),
+        is_closed_bar=True,
+        open_5m=689.9,
+        high_5m=690.7,
+        low_5m=689.7,
+        close_5m=690.6,
+        volume_5m=160_000.0,
+        prev_open_5m=686.1,
+        prev_high_5m=687.2,
+        prev_low_5m=686.0,
+        prev_close_5m=689.8,
+        rvol_5m=1.40,
+        intraday_vwap=686.4,
+        vwap_plus1=691.5,
+        vwap_minus1=685.3,
+        vwap_plus2=693.0,
+        vwap_minus2=684.2,
+        liquidity=liq,
+        paired_spot=627.5,
+        paired_vwap=626.0,
+        vix_close=21.5,
+        vix_vwap=22.1,
+        tick_close=480.0,
+        tick_3bar_avg=480.0,
+    )
+    assert sm_off.evaluate_bar(b3) == ()
+    sigs_b3_on = sm_on.evaluate_bar(b3)
+    assert any(
+        s.setup_type == "CALL_SETUP_B" and s.reference_level_name == "ORH_15"
+        for s in sigs_b3_on
+    )
+
+
+def test_wave7b_m3_credit_high_iv_only_selector() -> None:
+    """M3: CREDIT_HIGH_IV_ONLY admits credit on VIX/IVR else rejects with CREDIT_IV_BELOW_MIN."""
+    ts_now = _ts("2026-06-16 10:00:00")
+    exp_3_5 = date(2026, 6, 19)  # 3 trading DTE
+    chain = OptionChainSnapshot(
+        as_of_et=ts_now,
+        underlying="SPY",
+        spot_price=600.0,
+        contracts=(
+            _make_contract(
+                as_of_et=ts_now, underlying="SPY", spot=600.0, expiration=exp_3_5,
+                right="P", strike=595.0, bid=1.96, ask=2.04, iv=0.22, delta=-0.27, oi=5000,
+            ),
+            _make_contract(
+                as_of_et=ts_now, underlying="SPY", spot=600.0, expiration=exp_3_5,
+                right="P", strike=590.0, bid=0.98, ask=1.02, iv=0.23, delta=-0.16, oi=5000,
+            ),
+            _make_contract(
+                as_of_et=ts_now, underlying="SPY", spot=600.0, expiration=exp_3_5,
+                right="C", strike=595.0, bid=9.98, ask=10.02, iv=0.18, delta=0.62, oi=5000,
+            ),
+            _make_contract(
+                as_of_et=ts_now, underlying="SPY", spot=600.0, expiration=exp_3_5,
+                right="C", strike=605.0, bid=4.98, ask=5.02, iv=0.18, delta=0.30, oi=5000,
+            ),
+        ),
+    )
+    cfg = InstitutionalOptionsConfig(
+        layer3=Layer3Config(
+            call_structure_mode="CREDIT_HIGH_IV_ONLY",
+            bull_credit_min_vix=14.5,
+            bull_credit_min_iv_rank=20.0,
+            credit_dte_tier_override="3_5_DTE",
+            min_credit_dollars=0.35,
+            min_credit_to_width_ratio=0.10,
+        )
+    )
+
+    for vix_val, ivr_val in ((14.5, 10.0), (12.0, 20.0), (14.5, None), (None, 20.0)):
+        plan, reason = select_option_contract_with_reason(
+            symbol="SPY",
+            direction="CALL",
+            chain=chain,
+            config=cfg,
+            vix_value=vix_val,
+            entry_iv_rank=ivr_val,
+        )
+        assert plan is not None and reason == ""
+        assert plan.position_spec.structure == "credit_spread"
+        assert plan.dte_tier == "3_5_DTE"
+
+    for vix_val, ivr_val in ((14.49, 19.99), (None, None), (14.49, None), (None, 19.99)):
+        plan, reason = select_option_contract_with_reason(
+            symbol="SPY",
+            direction="CALL",
+            chain=chain,
+            config=cfg,
+            vix_value=vix_val,
+            entry_iv_rank=ivr_val,
+        )
+        assert plan is None
+        assert reason == "CREDIT_IV_BELOW_MIN"
+
+
+def test_wave7b_m4_credit_spread_chart_stop_modes_and_geometry() -> None:
+    """M4: Credit spread INTRADAY_5M, SHORT_STRIKE_TOUCH (P/C + buffer), NONE & geometry."""
+    pos_p = _make_wave7b_pos(
+        entry_structure="credit_spread",
+        direction="CALL",
+        right="P",
+        long_strike=590.0,
+        short_strike=595.0,
+        chart_invalidation_level=599.0,
+        t1_done=False,
+    )
+    ts_bar = _ts("2026-06-16 10:05:00")
+
+    # 1. INTRADAY_5M mode breaches chart_invalidation_level on closed 5m bar only
+    cfg_5m = RiskLimitsConfig(credit_spread_chart_stop_mode="INTRADAY_5M")
+    d_5m_hit = evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=598.9, is_5m_bar_close=True, config=cfg_5m,
+    )
+    assert d_5m_hit.triggered is True and d_5m_hit.layer == "CHART_STOP"
+    assert d_5m_hit.is_full_stop is True
+    d_5m_open = evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=598.9, is_5m_bar_close=False, config=cfg_5m,
+    )
+    assert d_5m_open.triggered is False
+
+    # 2. SHORT_STRIKE_TOUCH mode (right="P", buffer=0.0 and 0.01)
+    cfg_sst0 = RiskLimitsConfig(
+        credit_spread_chart_stop_mode="SHORT_STRIKE_TOUCH",
+        credit_short_strike_stop_buffer_pct=0.0,
+    )
+    assert not evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=596.0, is_5m_bar_close=True, config=cfg_sst0,
+    ).triggered
+    assert not evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=595.01, is_5m_bar_close=True, config=cfg_sst0,
+    ).triggered
+    d_sst0 = evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=595.0, is_5m_bar_close=True, config=cfg_sst0,
+    )
+    assert d_sst0.triggered is True and d_sst0.layer == "CHART_STOP"
+    assert d_sst0.is_full_stop is True
+    assert not evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=594.0, is_5m_bar_close=False, config=cfg_sst0,
+    ).triggered
+
+    cfg_sst1 = RiskLimitsConfig(
+        credit_spread_chart_stop_mode="SHORT_STRIKE_TOUCH",
+        credit_short_strike_stop_buffer_pct=0.01,
+    )
+    assert not evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=601.0, is_5m_bar_close=True, config=cfg_sst1,
+    ).triggered
+    d_sst1 = evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=600.95, is_5m_bar_close=True, config=cfg_sst1,
+    )
+    assert d_sst1.triggered is True and d_sst1.layer == "CHART_STOP"
+
+    # right="C" bear call credit spread + is_full_stop=not position.t1_done
+    pos_c = _make_wave7b_pos(
+        entry_structure="credit_spread",
+        direction="PUT",
+        right="C",
+        long_strike=610.0,
+        short_strike=605.0,
+        chart_invalidation_level=601.0,
+        t1_done=True,
+    )
+    assert not evaluate_three_layer_stops(
+        pos_c, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=598.90, is_5m_bar_close=True, config=cfg_sst1,
+    ).triggered
+    d_sst_c = evaluate_three_layer_stops(
+        pos_c, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=598.95, is_5m_bar_close=True, config=cfg_sst1,
+    )
+    assert d_sst_c.triggered is True and d_sst_c.layer == "CHART_STOP"
+    assert d_sst_c.is_full_stop is False
+
+    # 3. NONE mode skips CHART_STOP even far below short_strike
+    cfg_none = RiskLimitsConfig(credit_spread_chart_stop_mode="NONE")
+    assert not evaluate_three_layer_stops(
+        pos_p, as_of_et=ts_bar, current_mark_mid=1.00, current_bid=1.02,
+        spot_5m_close=580.0, is_5m_bar_close=True, config=cfg_none,
+    ).triggered
+
+    # 4. End-to-end runner geometry check: rejected under INTRADAY_5M, accepted under SST/NONE
+    r_day = date(2026, 6, 16)
+    exp_d = date(2026, 6, 19)
+    spy_5m = _make_rth_bars([r_day], base_price=600.0, step_per_bar=0.05, volume=150_000.0)
+    qqq_5m = _make_rth_bars([r_day], base_price=500.0, step_per_bar=0.05, volume=150_000.0)
+    vix_5m = _make_rth_bars([r_day], base_price=16.5, step_per_bar=-0.01, volume=0.0)
+    idx_5m = pd.DatetimeIndex(spy_5m.index)
+    bar_sig = to_et_timestamp(datetime.combine(r_day, time(9, 45, 0)))
+    spy_5m.loc[idx_5m[0], ["open", "high", "low", "close"]] = [600.0, 600.8, 598.6, 600.0]
+    spy_5m.loc[idx_5m[1], ["open", "high", "low", "close"]] = [600.0, 600.7, 599.0, 600.0]
+    spy_5m.loc[idx_5m[2], ["open", "high", "low", "close"]] = [600.0, 600.6, 599.0, 600.1]
+    spy_5m.loc[bar_sig, ["open", "high", "low", "close", "volume"]] = [
+        600.2, 601.5, 600.2, 601.3, 250_000.0,
+    ]
+
+    class _CreditGeomPort:
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_d,
+                        right="P", strike=595.0, bid=1.59, ask=1.63, iv=0.22, delta=-0.27, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_d,
+                        right="P", strike=590.0, bid=0.78, ask=0.82, iv=0.23, delta=-0.11, oi=5000,
+                    ),
+                ),
+            )
+
+    def _run_geom(cs_mode: Any) -> Any:
+        cfg_g = InstitutionalOptionsConfig(
+            account_equity=50_000.0,
+            daily_trend_bias="BULLISH",
+            primary_symbols=("SPY",),
+            macro_catalysts_et=(),
+            layer1=Layer1Config(exempt_bull_trend_calls_from_positive_gex=True),
+            layer2=Layer2Config(
+                enable_put_setup_a=False,
+                enable_put_setup_b=False,
+                call_breadth_mode="CROSS_INDEX_IMPULSE",
+                call_impulse_min_ret_pct=0.0001,
+                defer_vwap_pullback_latch_until_accepted=True,
+            ),
+            layer3=Layer3Config(
+                call_structure_mode="BULL_PUT_CREDIT_SPREAD",
+                call_dte_tier_override="3_5_DTE",
+                max_implied_chart_stop_pct=0.02,
+                apply_chart_stop_geometry_to_spreads=True,
+                min_credit_dollars=0.35,
+                min_credit_to_width_ratio=0.10,
+            ),
+            risk=RiskLimitsConfig(
+                call_alloc_pct=0.015,
+                call_alloc_max_pct=0.020,
+                credit_spread_chart_stop_mode=cs_mode,
+            ),
+        )
+        return InstitutionalShortDteRunner(cfg_g, chain_port=_CreditGeomPort()).run(
+            {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+        )
+
+    res_5m = _run_geom("INTRADAY_5M")
+    assert any(
+        r.reject_reason == "CHART_STOP_GEOMETRY_TOO_WIDE"
+        and to_et_timestamp(r.entry_time) == _ts("2026-06-16 09:50:00")
+        for r in res_5m.portfolio.rejected_trades
+    )
+    for bypass_mode in ("SHORT_STRIKE_TOUCH", "NONE"):
+        res_bp = _run_geom(bypass_mode)
+        assert res_bp.portfolio.summary.trades >= 1
+        assert "CHART_STOP_GEOMETRY_TOO_WIDE" not in {
+            r.reject_reason for r in res_bp.portfolio.rejected_trades
+        }
+
+
+def test_wave7b_m5_disable_max_hold_on_credit_spreads() -> None:
+    """M5: disable_max_hold_on_credit_spreads skips MAX_HOLD only on credit, keeps 0DTE EOD."""
+    pos_credit = _make_wave7b_pos(
+        entry_structure="credit_spread",
+        direction="CALL",
+        right="P",
+        long_strike=590.0,
+        short_strike=595.0,
+        expiration=date(2026, 6, 19),
+        entry_ts="2026-06-16 09:50:00",
+        max_hold_minutes=60,
+    )
+    ts_past = _ts("2026-06-16 11:30:00")  # 100m RTH elapsed >= 60m
+
+    assert not evaluate_three_layer_stops(
+        pos_credit, as_of_et=ts_past, current_mark_mid=1.00, current_bid=1.02,
+        config=RiskLimitsConfig(disable_max_hold_on_credit_spreads=True),
+    ).triggered
+
+    d_mh_off = evaluate_three_layer_stops(
+        pos_credit, as_of_et=ts_past, current_mark_mid=1.00, current_bid=1.02,
+        config=RiskLimitsConfig(disable_max_hold_on_credit_spreads=False),
+    )
+    assert d_mh_off.triggered is True and d_mh_off.layer == "MAX_HOLD_FLATTEN"
+
+    pos_debit = _make_wave7b_pos(
+        entry_structure="debit_spread",
+        direction="CALL",
+        right="C",
+        long_strike=595.0,
+        short_strike=605.0,
+        expiration=date(2026, 6, 19),
+        entry_ts="2026-06-16 09:50:00",
+        entry_fill_price=5.00,
+        max_hold_minutes=60,
+    )
+    d_mh_debit = evaluate_three_layer_stops(
+        pos_debit, as_of_et=ts_past, current_mark_mid=5.00, current_bid=4.95,
+        config=RiskLimitsConfig(disable_max_hold_on_credit_spreads=True),
+    )
+    assert d_mh_debit.triggered is True and d_mh_debit.layer == "MAX_HOLD_FLATTEN"
+
+    pos_0dte = _make_wave7b_pos(
+        entry_structure="credit_spread",
+        direction="CALL",
+        right="P",
+        long_strike=590.0,
+        short_strike=595.0,
+        expiration=date(2026, 6, 16),
+        entry_ts="2026-06-16 09:50:00",
+        dte_trading_at_entry=0,
+        max_hold_minutes=60,
+    )
+    d_eod = evaluate_three_layer_stops(
+        pos_0dte,
+        as_of_et=_ts("2026-06-16 15:30:00"),
+        current_mark_mid=1.00,
+        current_bid=1.02,
+        execution_vehicle="ETF",
+        config=RiskLimitsConfig(disable_max_hold_on_credit_spreads=True),
+    )
+    assert d_eod.triggered is True and d_eod.layer == "EOD_0DTE_FLATTEN"
+
+
+def test_wave7b_m6_disable_spot_t1_on_multiday_spreads() -> None:
+    """M6: disable_spot_t1_on_multiday_spreads blocks T1/T2 spot hits only on multiday debit."""
+    cfg_on = RiskLimitsConfig(
+        multiday_spread_min_trading_dte=3,
+        disable_spot_t1_on_multiday_spreads=True,
+        call_t1_gain_pct=0.35,
+        call_t2_gain_pct=0.70,
+        t1_scale_pct=0.50,
+        t2_scale_pct=0.25,
+    )
+    cfg_off = replace(cfg_on, disable_spot_t1_on_multiday_spreads=False)
+
+    # Multi-day debit spread (3 trad DTE >= 3): spot T1/T2 blocked until gain% hit
+    pos_md = _make_wave7b_pos(
+        entry_structure="debit_spread",
+        direction="CALL",
+        right="C",
+        long_strike=595.0,
+        short_strike=605.0,
+        expiration=date(2026, 6, 19),
+        dte_trading_at_entry=3,
+        entry_fill_price=4.00,
+        initial_contracts=4,
+        remaining_contracts=4,
+        t1_price=602.0,
+        t2_price=606.0,
+    )
+    assert evaluate_profit_scaling(
+        pos_md, current_mark_mid=4.40, spot_price=603.0, config=cfg_on
+    ) is None
+    act_t1_spot_off = evaluate_profit_scaling(
+        pos_md, current_mark_mid=4.40, spot_price=603.0, config=cfg_off
+    )
+    assert act_t1_spot_off is not None and act_t1_spot_off.tranche == "T1"
+    act_t1_gain = evaluate_profit_scaling(
+        pos_md, current_mark_mid=5.40, spot_price=600.0, config=cfg_on
+    )
+    assert act_t1_gain is not None and act_t1_gain.tranche == "T1"
+
+    pos_md_t2 = replace(pos_md, t1_done=True, remaining_contracts=2)
+    assert evaluate_profit_scaling(
+        pos_md_t2, current_mark_mid=5.60, spot_price=607.0, config=cfg_on
+    ) is None
+    act_t2_gain = evaluate_profit_scaling(
+        pos_md_t2, current_mark_mid=6.80, spot_price=600.0, config=cfg_on
+    )
+    assert act_t2_gain is not None and act_t2_gain.tranche == "T2"
+
+    # Short-DTE debit spread (2 trad DTE < 3): spot T1/T2 preserved
+    pos_sd = replace(pos_md, expiration=date(2026, 6, 18), dte_trading_at_entry=2)
+    act_sd_t1 = evaluate_profit_scaling(
+        pos_sd, current_mark_mid=4.10, spot_price=603.0, config=cfg_on
+    )
+    assert act_sd_t1 is not None and act_sd_t1.tranche == "T1"
+    act_sd_t2 = evaluate_profit_scaling(
+        replace(pos_sd, t1_done=True, remaining_contracts=2),
+        current_mark_mid=4.20, spot_price=607.0, config=cfg_on,
+    )
+    assert act_sd_t2 is not None and act_sd_t2.tranche == "T2"
+
+    # Multi-day long_option and runner-locked long_option: spot T1/T2 preserved
+    for locked, ss in ((False, None), (True, 610.0)):
+        pos_lo = replace(
+            pos_md,
+            entry_structure="long_option",
+            short_strike=ss,
+            runner_lock_active=locked,
+        )
+        act_lo_t1 = evaluate_profit_scaling(
+            pos_lo, current_mark_mid=4.10, spot_price=603.0, config=cfg_on
+        )
+        assert act_lo_t1 is not None and act_lo_t1.tranche == "T1"
+        act_lo_t2 = evaluate_profit_scaling(
+            replace(pos_lo, t1_done=True, remaining_contracts=2),
+            current_mark_mid=4.20, spot_price=607.0, config=cfg_on,
+        )
+        assert act_lo_t2 is not None and act_lo_t2.tranche == "T2"
+
+
+def test_wave7b_m7_disable_5m_chart_stop_on_multiday_debit_spreads() -> None:
+    """M7: disable_5m_chart_stop_on_multiday_debit_spreads skips stop & geom only on multiday."""
+    cfg_on = RiskLimitsConfig(
+        multiday_spread_min_trading_dte=3,
+        disable_5m_chart_stop_on_multiday_debit_spreads=True,
+    )
+    cfg_off = replace(cfg_on, disable_5m_chart_stop_on_multiday_debit_spreads=False)
+    ts_bar = _ts("2026-06-16 10:05:00")
+
+    pos_md = _make_wave7b_pos(
+        entry_structure="debit_spread",
+        direction="CALL",
+        right="C",
+        long_strike=595.0,
+        short_strike=605.0,
+        expiration=date(2026, 6, 19),
+        dte_trading_at_entry=3,
+        entry_fill_price=4.00,
+        chart_invalidation_level=599.0,
+    )
+    assert not evaluate_three_layer_stops(
+        pos_md, as_of_et=ts_bar, current_mark_mid=4.00, current_bid=3.95,
+        spot_5m_close=598.0, is_5m_bar_close=True, config=cfg_on,
+    ).triggered
+    d_off = evaluate_three_layer_stops(
+        pos_md, as_of_et=ts_bar, current_mark_mid=4.00, current_bid=3.95,
+        spot_5m_close=598.0, is_5m_bar_close=True, config=cfg_off,
+    )
+    assert d_off.triggered is True and d_off.layer == "CHART_STOP"
+
+    # Short-DTE debit spread, multi-day long_option, and runner-locked long_option keep CHART_STOP
+    for pos_keep in (
+        replace(pos_md, expiration=date(2026, 6, 18), dte_trading_at_entry=2),
+        replace(pos_md, entry_structure="long_option", short_strike=None),
+        replace(
+            pos_md, entry_structure="long_option", short_strike=610.0, runner_lock_active=True
+        ),
+    ):
+        d_keep = evaluate_three_layer_stops(
+            pos_keep, as_of_et=ts_bar, current_mark_mid=4.00, current_bid=3.95,
+            spot_5m_close=598.0, is_5m_bar_close=True, config=cfg_on,
+        )
+        assert d_keep.triggered is True and d_keep.layer == "CHART_STOP"
+
+    # End-to-end runner pre-entry CHART_STOP_GEOMETRY_TOO_WIDE bypass on 5_10_DTE debit spread
+    r_day = date(2026, 6, 16)
+    exp_5_10 = date(2026, 6, 24)  # 6 trading DTE >= 3
+    spy_5m = _make_rth_bars([r_day], base_price=600.0, step_per_bar=0.05, volume=150_000.0)
+    qqq_5m = _make_rth_bars([r_day], base_price=500.0, step_per_bar=0.05, volume=150_000.0)
+    vix_5m = _make_rth_bars([r_day], base_price=14.0, step_per_bar=-0.01, volume=0.0)
+    idx_5m = pd.DatetimeIndex(spy_5m.index)
+    bar_sig = to_et_timestamp(datetime.combine(r_day, time(9, 45, 0)))
+    spy_5m.loc[idx_5m[0], ["open", "high", "low", "close"]] = [600.0, 600.8, 598.6, 600.0]
+    spy_5m.loc[idx_5m[1], ["open", "high", "low", "close"]] = [600.0, 600.7, 599.0, 600.0]
+    spy_5m.loc[idx_5m[2], ["open", "high", "low", "close"]] = [600.0, 600.6, 599.0, 600.1]
+    spy_5m.loc[bar_sig, ["open", "high", "low", "close", "volume"]] = [
+        600.2, 601.5, 600.2, 601.3, 250_000.0,
+    ]
+
+    class _DebitGeomPort:
+        def __init__(self, exp: date) -> None:
+            self._exp = exp
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=self._exp,
+                        right="C", strike=595.0, bid=9.98, ask=10.02, iv=0.14, delta=0.62, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=self._exp,
+                        right="C", strike=605.0, bid=4.98, ask=5.02, iv=0.14, delta=0.30, oi=5000,
+                    ),
+                ),
+            )
+
+    def _run_debit_geom(
+        disable_5m: bool,
+        *,
+        struct_mode: str = "ALWAYS_DEBIT_SPREAD",
+        dte_tier: str = "5_10_DTE",
+        exp: date = exp_5_10,
+        account_equity: float = 75_000.0,
+    ) -> Any:
+        cfg_dg = InstitutionalOptionsConfig(
+            account_equity=account_equity,
+            daily_trend_bias="BULLISH",
+            primary_symbols=("SPY",),
+            macro_catalysts_et=(),
+            layer1=Layer1Config(exempt_bull_trend_calls_from_positive_gex=True),
+            layer2=Layer2Config(
+                enable_put_setup_a=False,
+                enable_put_setup_b=False,
+                call_breadth_mode="CROSS_INDEX_IMPULSE",
+                call_impulse_min_ret_pct=0.0001,
+                defer_vwap_pullback_latch_until_accepted=True,
+            ),
+            layer3=Layer3Config(
+                call_structure_mode=cast(Any, struct_mode),
+                call_dte_tier_override=cast(Any, dte_tier),
+                debit_spread_fallback_to_long_option=False,
+                max_implied_chart_stop_pct=0.02,
+                apply_chart_stop_geometry_to_spreads=True,
+            ),
+            risk=RiskLimitsConfig(
+                call_alloc_pct=0.015,
+                call_alloc_max_pct=0.020,
+                multiday_spread_min_trading_dte=3,
+                disable_5m_chart_stop_on_multiday_debit_spreads=disable_5m,
+            ),
+        )
+        return InstitutionalShortDteRunner(cfg_dg, chain_port=_DebitGeomPort(exp)).run(
+            {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+        )
+
+    res_dg_off = _run_debit_geom(False)
+    assert any(
+        r.reject_reason == "CHART_STOP_GEOMETRY_TOO_WIDE"
+        for r in res_dg_off.portfolio.rejected_trades
+    )
+    res_dg_on = _run_debit_geom(True)
+    assert res_dg_on.portfolio.summary.trades >= 1
+    assert "CHART_STOP_GEOMETRY_TOO_WIDE" not in {
+        r.reject_reason for r in res_dg_on.portfolio.rejected_trades
+    }
+
+    # W7B-MED-3: 1_2_DTE debit spread (M7e) and 5_10_DTE long_option (M7f) keep geometry guard
+    res_dg_1_2 = _run_debit_geom(
+        True,
+        struct_mode="ALWAYS_DEBIT_SPREAD",
+        dte_tier="1_2_DTE",
+        exp=date(2026, 6, 18),
+    )
+    assert any(
+        r.reject_reason == "CHART_STOP_GEOMETRY_TOO_WIDE"
+        and to_et_timestamp(r.entry_time) == _ts("2026-06-16 09:50:00")
+        for r in res_dg_1_2.portfolio.rejected_trades
+    )
+    assert all(
+        to_et_timestamp(t.entry_time) != _ts("2026-06-16 09:50:00")
+        for t in res_dg_1_2.portfolio.trades
+    )
+
+    res_dg_long = _run_debit_geom(
+        True,
+        struct_mode="DEFAULT",
+        dte_tier="5_10_DTE",
+        exp=exp_5_10,
+    )
+    assert any(
+        r.reject_reason == "CHART_STOP_GEOMETRY_TOO_WIDE"
+        and to_et_timestamp(r.entry_time) == _ts("2026-06-16 09:50:00")
+        for r in res_dg_long.portfolio.rejected_trades
+    )
+    assert all(
+        to_et_timestamp(t.entry_time) != _ts("2026-06-16 09:50:00")
+        for t in res_dg_long.portfolio.trades
+    )
+    assert all(
+        t.option_structure == "long_option" for t in res_dg_long.portfolio.trades
+    )
+
+
+def test_wave7b_m8_disable_ratchet_on_multiday_spreads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M8: disable_ratchet_on_multiday_spreads blocks arming & firing only on multiday debit."""
+    cfg_on = RiskLimitsConfig(
+        multiday_spread_min_trading_dte=3,
+        disable_ratchet_on_multiday_spreads=True,
+        call_single_contract_ratchet_arm_pct=0.25,
+        call_single_contract_ratchet_floor_pct=0.12,
+    )
+    cfg_off = replace(cfg_on, disable_ratchet_on_multiday_spreads=False)
+    ts_bar = _ts("2026-06-16 10:15:00")
+
+    pos_md = _make_wave7b_pos(
+        entry_structure="debit_spread",
+        direction="CALL",
+        right="C",
+        long_strike=595.0,
+        short_strike=605.0,
+        expiration=date(2026, 6, 19),
+        dte_trading_at_entry=3,
+        entry_fill_price=4.00,
+        initial_contracts=1,
+        remaining_contracts=1,
+        profit_ratchet_active=True,
+    )
+    assert not evaluate_three_layer_stops(
+        pos_md, as_of_et=ts_bar, current_mark_mid=4.20, current_bid=4.18, config=cfg_on
+    ).triggered
+    d_fire_off = evaluate_three_layer_stops(
+        pos_md, as_of_et=ts_bar, current_mark_mid=4.20, current_bid=4.18, config=cfg_off
+    )
+    assert d_fire_off.triggered is True and d_fire_off.layer == "PROFIT_RATCHET_STOP"
+
+    for pos_keep in (
+        replace(pos_md, expiration=date(2026, 6, 18), dte_trading_at_entry=2),
+        replace(pos_md, entry_structure="long_option", short_strike=None),
+    ):
+        d_keep = evaluate_three_layer_stops(
+            pos_keep, as_of_et=ts_bar, current_mark_mid=4.20, current_bid=4.18, config=cfg_on
+        )
+        assert d_keep.triggered is True and d_keep.layer == "PROFIT_RATCHET_STOP"
+
+    # End-to-end runner arming & firing check
+    r_day = date(2026, 6, 16)
+    spy_5m = _make_rth_bars([r_day], base_price=600.0, step_per_bar=0.05, volume=150_000.0)
+    qqq_5m = _make_rth_bars([r_day], base_price=500.0, step_per_bar=0.05, volume=150_000.0)
+    vix_5m = _make_rth_bars([r_day], base_price=14.0, step_per_bar=-0.01, volume=0.0)
+
+    class _RatchetPort:
+        def __init__(self, exp: date, *, long_peak_mid: float = 11.50) -> None:
+            self._exp = exp
+            self._long_peak_mid = long_peak_mid
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            # Entry at 09:50: debit_mid=5.00 (long=10.00); after 10:00 +30% arms, 10:10 +5%/+2.5%
+            lb, la, sb, sa = 9.98, 10.02, 4.98, 5.02
+            if time(10, 0, 0) <= ts.time() < time(10, 10, 0):
+                lb, la, sb, sa = self._long_peak_mid - 0.02, self._long_peak_mid + 0.02, 4.98, 5.02
+            elif ts.time() >= time(10, 10, 0):
+                lb, la, sb, sa = 10.23, 10.27, 4.98, 5.02
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=self._exp,
+                        right="C", strike=595.0, bid=lb, ask=la, iv=0.14, delta=0.62, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=self._exp,
+                        right="C", strike=605.0, bid=sb, ask=sa, iv=0.14, delta=0.30, oi=5000,
+                    ),
+                ),
+            )
+
+    orig_eval_stops = evaluate_three_layer_stops
+
+    def _run_ratchet(
+        dte_tier: Any,
+        exp: date,
+        disable_ratchet: bool,
+        *,
+        struct_mode: str = "ALWAYS_DEBIT_SPREAD",
+        account_equity: float = 40_000.0,
+        long_peak_mid: float = 11.50,
+    ) -> tuple[Any, list[bool]]:
+        armed_states: list[bool] = []
+
+        def _spy_eval(position: OpenOptionPosition, *args: Any, **kwargs: Any) -> Any:
+            armed_states.append(bool(position.profit_ratchet_active))
+            return orig_eval_stops(position, *args, **kwargs)
+
+        monkeypatch.setattr(
+            "rth_backtest.strategies.institutional_short_dte.runner.evaluate_three_layer_stops",
+            _spy_eval,
+        )
+        cfg_r = InstitutionalOptionsConfig(
+            account_equity=account_equity,  # $40k * 0.015 = $600 -> 1 lot at $500 debit
+            daily_trend_bias="BULLISH",
+            primary_symbols=("SPY",),
+            macro_catalysts_et=(),
+            layer1=Layer1Config(exempt_bull_trend_calls_from_positive_gex=True),
+            layer2=Layer2Config(
+                enable_put_setup_a=False,
+                enable_put_setup_b=False,
+                call_breadth_mode="CROSS_INDEX_IMPULSE",
+                call_impulse_min_ret_pct=0.0001,
+                defer_vwap_pullback_latch_until_accepted=True,
+            ),
+            layer3=Layer3Config(
+                call_structure_mode=cast(Any, struct_mode),
+                call_dte_tier_override=dte_tier,
+                debit_spread_fallback_to_long_option=False,
+            ),
+            risk=RiskLimitsConfig(
+                call_alloc_pct=0.015,
+                call_alloc_max_pct=0.020,
+                call_t1_gain_pct=0.90,
+                call_time_stop_minutes=9999.0,
+                single_contract_t1_trail_be=True,
+                call_single_contract_ratchet_arm_pct=0.25,
+                call_single_contract_ratchet_floor_pct=0.12,
+                multiday_spread_min_trading_dte=3,
+                disable_ratchet_on_multiday_spreads=disable_ratchet,
+                disable_spot_t1_on_multiday_spreads=True,
+                disable_5m_chart_stop_on_multiday_debit_spreads=True,
+                historical_intrabar_bs_reprice=False,
+            ),
+        )
+        res = InstitutionalShortDteRunner(
+            cfg_r, chain_port=_RatchetPort(exp, long_peak_mid=long_peak_mid)
+        ).run({"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m)
+        return res, armed_states
+
+    exp_5_10 = date(2026, 6, 24)
+    exp_1_2 = date(2026, 6, 18)
+    # W7B-MED-2: verify runner arming guard directly (kills M8b)
+    res_md_blocked, armed_md_blocked = _run_ratchet("5_10_DTE", exp_5_10, True)
+    assert len(res_md_blocked.portfolio.trades) == 1
+    assert armed_md_blocked and all(not a for a in armed_md_blocked)
+    assert res_md_blocked.portfolio.trades[0].exit_reason != "PROFIT_RATCHET_STOP"
+
+    res_md_armed, armed_md_on = _run_ratchet("5_10_DTE", exp_5_10, False)
+    assert len(res_md_armed.portfolio.trades) == 1
+    assert any(armed_md_on)
+    assert res_md_armed.portfolio.trades[0].exit_reason == "PROFIT_RATCHET_STOP"
+
+    res_sd_armed, armed_sd_on = _run_ratchet("1_2_DTE", exp_1_2, True)
+    assert len(res_sd_armed.portfolio.trades) == 1
+    assert any(armed_sd_on)
+    assert res_sd_armed.portfolio.trades[0].exit_reason == "PROFIT_RATCHET_STOP"
+
+    res_lo_armed, armed_lo_on = _run_ratchet(
+        "5_10_DTE",
+        exp_5_10,
+        True,
+        struct_mode="DEFAULT",
+        account_equity=80_000.0,
+        long_peak_mid=13.00,
+    )
+    assert len(res_lo_armed.portfolio.trades) == 1
+    assert res_lo_armed.portfolio.trades[0].option_structure == "long_option"
+    assert any(armed_lo_on)
+    assert res_lo_armed.portfolio.trades[0].exit_reason == "PROFIT_RATCHET_STOP"
+
+
+def test_wave7b_m9_causal_sma_daily_trend_stop_and_future_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M9: CAUSAL_SMA DAILY_TREND_STOP obeys shift(1), is_full_stop=False, and future invariance."""
+    warmup_days = [
+        date(2026, 6, 8),
+        date(2026, 6, 9),
+        date(2026, 6, 10),
+        date(2026, 6, 11),
+        date(2026, 6, 12),
+        date(2026, 6, 15),
+    ]
+    d0 = date(2026, 6, 16)
+    d1 = date(2026, 6, 17)
+    d2 = date(2026, 6, 18)
+    exp_5_10 = date(2026, 6, 24)
+
+    # Build rising warmup sessions (588..598) with flat intraday bars so no warmup entries fire
+    frames_spy: list[pd.DataFrame] = []
+    for wd, px in zip(warmup_days, (588.0, 590.0, 592.0, 594.0, 596.0, 598.0), strict=True):
+        frames_spy.append(_make_rth_bars([wd], base_price=px, step_per_bar=0.0, volume=100_000.0))
+    frames_spy.append(_make_rth_bars([d0], base_price=600.0, step_per_bar=0.05, volume=150_000.0))
+    frames_spy.append(
+        _make_rth_bars([d1, d2], base_price=450.0, step_per_bar=0.0, volume=150_000.0)
+    )
+    spy_all = pd.concat(frames_spy)
+
+    # Crash d0 afternoon -25% to 450.0 after entry at 09:50 ET
+    spy_idx = pd.DatetimeIndex(spy_all.index)
+    d0_pm_mask = (spy_idx.date == d0) & (spy_idx.time >= time(12, 0, 0))
+    spy_all.loc[d0_pm_mask, ["open", "high", "low", "close"]] = 450.0
+
+    # Verify causal shift(1) daily regime: d0 BULLISH despite d0 -25% crash, d1 BEARISH
+    regimes = compute_causal_daily_trend_regime(
+        spy_all, fast_sessions=5, slow_sessions=6, fallback_bias="BEARISH"
+    )
+    assert regimes[d0.isoformat()] == "BULLISH"
+    assert regimes[d1.isoformat()] == "BEARISH"
+
+    qqq_all = _make_rth_bars(
+        [*warmup_days, d0, d1, d2], base_price=500.0, step_per_bar=0.05, volume=150_000.0
+    )
+    vix_all = _make_rth_bars(
+        [*warmup_days, d0, d1, d2], base_price=14.0, step_per_bar=-0.01, volume=0.0
+    )
+
+    class _StableTrendStopPort:
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_5_10,
+                        right="P", strike=595.0, bid=1.49, ask=1.53, iv=0.22, delta=-0.27, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_5_10,
+                        right="P", strike=590.0, bid=0.49, ask=0.51, iv=0.23, delta=-0.16, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_5_10,
+                        right="C", strike=595.0, bid=9.98, ask=10.02, iv=0.14, delta=0.62, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_5_10,
+                        right="C", strike=605.0, bid=4.98, ask=5.02, iv=0.14, delta=0.30, oi=5000,
+                    ),
+                ),
+            )
+
+    recorded_closes: list[tuple[bool, int, int]] = []
+    orig_close = SessionRiskTracker.record_trade_close
+
+    def _spy_close(
+        self_rt: SessionRiskTracker,
+        *,
+        direction: Any,
+        realized_pnl_usd: float,
+        is_full_stop: bool,
+    ) -> None:
+        orig_close(
+            self_rt,
+            direction=direction,
+            realized_pnl_usd=realized_pnl_usd,
+            is_full_stop=is_full_stop,
+        )
+        recorded_closes.append(
+            (is_full_stop, self_rt.consecutive_full_stops, self_rt.call_full_stops_today)
+        )
+
+    monkeypatch.setattr(SessionRiskTracker, "record_trade_close", _spy_close)
+
+    # Corrupt d2 with 10x OHLC and 100x volume for Hide-the-Future invariance
+    spy_dirty = spy_all.copy()
+    d2_mask = pd.DatetimeIndex(spy_dirty.index).date == d2
+    spy_dirty.loc[d2_mask, ["open", "high", "low", "close"]] *= 10.0
+    spy_dirty.loc[d2_mask, "volume"] *= 100.0
+
+    for struct_mode in ("BULL_PUT_CREDIT_SPREAD", "ALWAYS_DEBIT_SPREAD"):
+        recorded_closes.clear()
+        cfg_m9 = InstitutionalOptionsConfig(
+            account_equity=55_000.0,
+            daily_trend_bias="BEARISH",
+            primary_symbols=("SPY",),
+            macro_catalysts_et=(),
+            layer1=Layer1Config(
+                daily_trend_mode="CAUSAL_SMA",
+                daily_sma_fast_sessions=5,
+                daily_sma_slow_sessions=6,
+                exempt_bull_trend_calls_from_positive_gex=True,
+                require_bull_trend_for_calls=True,
+            ),
+            layer2=Layer2Config(
+                enable_put_setup_a=False,
+                enable_put_setup_b=False,
+                call_breadth_mode="CROSS_INDEX_IMPULSE",
+                call_impulse_min_ret_pct=0.0001,
+                defer_vwap_pullback_latch_until_accepted=True,
+            ),
+            layer3=Layer3Config(
+                call_structure_mode=cast(Any, struct_mode),
+                call_dte_tier_override="5_10_DTE",
+                debit_spread_fallback_to_long_option=False,
+                min_credit_dollars=0.35,
+                min_credit_to_width_ratio=0.10,
+            ),
+            risk=RiskLimitsConfig(
+                call_alloc_pct=0.015,
+                call_alloc_max_pct=0.020,
+                credit_spread_chart_stop_mode="NONE",
+                credit_spread_profit_target_pct=0.99,
+                credit_spread_stop_loss_mult=10.0,
+                disable_max_hold_on_credit_spreads=True,
+                disable_5m_chart_stop_on_multiday_debit_spreads=True,
+                disable_spot_t1_on_multiday_spreads=True,
+                disable_ratchet_on_multiday_spreads=True,
+                exit_spreads_on_bull_trend_loss=True,
+                call_t1_gain_pct=0.99,
+                call_time_stop_minutes=9999.0,
+                historical_intrabar_bs_reprice=False,
+            ),
+        )
+        res_clean = InstitutionalShortDteRunner(cfg_m9, chain_port=_StableTrendStopPort()).run(
+            {"SPY": spy_all, "QQQ": qqq_all}, vix_5m=vix_all
+        )
+        trades_clean = [t for t in res_clean.portfolio.trades if t.session_date <= d1.isoformat()]
+        assert len(trades_clean) == 1
+        t0 = trades_clean[0]
+        assert to_et_timestamp(t0.entry_time).date() == d0
+        assert to_et_timestamp(t0.exit_time).date() == d1
+        assert t0.exit_reason == "DAILY_TREND_STOP"
+        assert recorded_closes == [(False, 0, 0)]
+
+        res_dirty = InstitutionalShortDteRunner(cfg_m9, chain_port=_StableTrendStopPort()).run(
+            {"SPY": spy_dirty, "QQQ": qqq_all}, vix_5m=vix_all
+        )
+        trades_dirty = [t for t in res_dirty.portfolio.trades if t.session_date <= d1.isoformat()]
+        assert trades_dirty == trades_clean
+
+    # W7B-MED-1: direct unit guards on DAILY_TREND_STOP (kills M9f, M9g, M9h, M9i)
+    cfg_dts = RiskLimitsConfig(
+        exit_spreads_on_bull_trend_loss=True,
+        credit_spread_chart_stop_mode="NONE",
+        credit_spread_stop_loss_mult=10.0,
+        disable_max_hold_on_credit_spreads=True,
+        disable_5m_chart_stop_on_multiday_debit_spreads=True,
+        multiday_spread_min_trading_dte=3,
+        call_hard_premium_stop_pct=-0.95,
+        debit_spread_hard_stop_pct=-0.95,
+    )
+    pos_dts_cs = _make_wave7b_pos(
+        entry_structure="credit_spread",
+        direction="CALL",
+        right="P",
+        long_strike=590.0,
+        short_strike=595.0,
+        expiration=exp_5_10,
+        entry_ts="2026-06-16 09:50:00",
+        dte_trading_at_entry=6,
+        entry_fill_price=1.00,
+        max_hold_minutes=None,
+    )
+    pos_dts_ds = _make_wave7b_pos(
+        entry_structure="debit_spread",
+        direction="CALL",
+        right="C",
+        long_strike=595.0,
+        short_strike=605.0,
+        expiration=exp_5_10,
+        entry_ts="2026-06-16 09:50:00",
+        dte_trading_at_entry=6,
+        entry_fill_price=5.00,
+        max_hold_minutes=None,
+    )
+    for pos_dts, mid, bid in ((pos_dts_cs, 1.00, 0.98), (pos_dts_ds, 5.00, 4.98)):
+        for bias in ("NEUTRAL", "BEARISH"):
+            # Same-day bar must never trigger (kills M9f, M9g)
+            assert not evaluate_three_layer_stops(
+                pos_dts,
+                as_of_et=_ts("2026-06-16 10:05:00"),
+                current_mark_mid=mid,
+                current_bid=bid,
+                spot_5m_close=596.0,
+                is_5m_bar_close=True,
+                effective_daily_bias=cast(Any, bias),
+                config=cfg_dts,
+            ).triggered
+            # Next-day closed 5m bar must trigger DAILY_TREND_STOP with is_full_stop=False
+            d_next = evaluate_three_layer_stops(
+                pos_dts,
+                as_of_et=_ts("2026-06-17 09:35:00"),
+                current_mark_mid=mid,
+                current_bid=bid,
+                spot_5m_close=596.0,
+                is_5m_bar_close=True,
+                effective_daily_bias=cast(Any, bias),
+                config=cfg_dts,
+            )
+            assert (
+                d_next.triggered is True
+                and d_next.layer == "DAILY_TREND_STOP"
+                and d_next.is_full_stop is False
+            )
+        # Next-day unclosed bar must not trigger (kills M9i)
+        assert not evaluate_three_layer_stops(
+            pos_dts,
+            as_of_et=_ts("2026-06-17 09:36:00"),
+            current_mark_mid=mid,
+            current_bid=bid,
+            spot_5m_close=596.0,
+            is_5m_bar_close=False,
+            effective_daily_bias="BEARISH",
+            config=cfg_dts,
+        ).triggered
+
+    # Non-qualifying structures must not trigger DAILY_TREND_STOP (kills M9h)
+    for pos_skip in (
+        replace(
+            pos_dts_ds,
+            expiration=date(2026, 6, 18),
+            dte_trading_at_entry=2,
+            chart_invalidation_level=590.0,
+        ),
+        replace(
+            pos_dts_ds,
+            entry_structure="long_option",
+            short_strike=None,
+            chart_invalidation_level=590.0,
+        ),
+        replace(
+            pos_dts_ds,
+            entry_structure="long_option",
+            short_strike=600.0,
+            runner_lock_active=True,
+            locked_short_credit_per_share=5.00,
+            chart_invalidation_level=590.0,
+        ),
+    ):
+        assert not evaluate_three_layer_stops(
+            pos_skip,
+            as_of_et=_ts("2026-06-17 09:35:00"),
+            current_mark_mid=5.00,
+            current_bid=4.98,
+            spot_5m_close=596.0,
+            is_5m_bar_close=True,
+            effective_daily_bias="BEARISH",
+            config=cfg_dts,
+        ).triggered
+
+
+def test_wave7b_m10_hypothesis_grid_and_cli_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M10: wave7b 12-candidate lineage invariants and compact 2x3 --grid wave7b CLI smoke."""
+    import json
+
+    base_cfg = InstitutionalOptionsConfig()
+    w7b = build_wave7b_hypothesis_grid(base_cfg)
+    assert len(w7b) == 12
+    assert [c.complexity_rank for c in w7b] == list(range(12))
+    assert len({c.candidate_id for c in w7b}) == 12
+    assert all(c.candidate_id.startswith(f"W7B_C{i:02d}_") for i, c in enumerate(w7b))
+    assert all(
+        c.config.layer2.enable_put_setup_a is False
+        and c.config.layer2.enable_put_setup_b is False
+        for c in w7b
+    )
+
+    # C00 W6_C02-style call-only control
+    assert w7b[0].config.layer1.require_bull_trend_for_calls is False
+    assert w7b[0].config.layer2.enable_call_setup_a is True
+    assert w7b[0].config.layer2.enable_call_setup_b is True
+    assert w7b[0].config.layer2.call_max_vix_vwap_ratio == pytest.approx(1.0)
+    assert w7b[0].config.layer3.call_structure_mode == "DEFAULT"
+    assert w7b[0].config.layer3.call_dte_tier_override is None
+    assert w7b[0].config.risk.allow_selective_trend_window is False
+
+    # C01..C03 lineage (C03 inherits NONE from C01, NOT SHORT_STRIKE_TOUCH from C02)
+    assert w7b[1].config.layer3.call_structure_mode == "BULL_PUT_CREDIT_SPREAD"
+    assert w7b[1].config.layer3.call_dte_tier_override == "3_5_DTE"
+    assert w7b[1].config.risk.credit_spread_chart_stop_mode == "NONE"
+    assert w7b[1].config.risk.disable_max_hold_on_credit_spreads is True
+    assert w7b[2].config.risk.credit_spread_chart_stop_mode == "SHORT_STRIKE_TOUCH"
+    assert w7b[2].config.risk.credit_short_strike_stop_buffer_pct == pytest.approx(0.0)
+    assert w7b[3].config.risk.credit_spread_chart_stop_mode == "NONE"
+    assert w7b[3].config.layer2.call_max_vix_vwap_ratio == pytest.approx(1.015)
+    assert w7b[3].config.risk.exit_spreads_on_bull_trend_loss is True
+
+    # C04..C08 credit variants
+    assert w7b[4].config.layer3.call_dte_tier_override == "5_10_DTE"
+    assert w7b[4].config.layer3.credit_spread_put_short_delta == (0.18, 0.28)
+    assert w7b[5].config.risk.allow_selective_trend_window is True
+    assert w7b[6].config.layer3.call_dte_tier_override == "3_5_DTE"
+    assert w7b[6].config.risk.allow_selective_trend_window is True
+    assert w7b[7].config.layer3.call_structure_mode == "CREDIT_HIGH_IV_ONLY"
+    assert w7b[7].config.layer3.bull_credit_min_vix == pytest.approx(14.5)
+    assert w7b[7].config.layer3.bull_credit_min_iv_rank == pytest.approx(20.0)
+    assert w7b[8].config.layer2.enable_call_setup_b is False
+
+    # C09..C11 decoupled debit & hybrid variants
+    assert w7b[9].config.layer3.call_structure_mode == "ALWAYS_DEBIT_SPREAD"
+    assert w7b[9].config.layer3.call_dte_tier_override == "5_10_DTE"
+    assert w7b[9].config.risk.disable_spot_t1_on_multiday_spreads is True
+    assert w7b[9].config.risk.disable_5m_chart_stop_on_multiday_debit_spreads is True
+    assert w7b[9].config.risk.disable_ratchet_on_multiday_spreads is True
+    assert w7b[10].config.layer3.call_structure_mode == "CREDIT_HIGH_IV_DEBIT_LOW_IV"
+    assert w7b[10].config.layer3.credit_dte_tier_override == "3_5_DTE"
+    assert w7b[10].config.layer3.call_dte_tier_override == "5_10_DTE"
+    assert w7b[11].config.layer2.call_breadth_mode == "TICK_OR_NON_TICK_FALLBACK"
+    assert w7b[11].config.risk.credit_spread_chart_stop_mode == "SHORT_STRIKE_TOUCH"
+
+    # Compact 2x3 monkeypatched --grid wave7b CLI smoke test
+    q_syn = (
+        QuarterSlice("Q1", "2026-06-15", "2026-06-16"),
+        QuarterSlice("Q2", "2026-06-17", "2026-06-18"),
+        QuarterSlice("Q3", "2026-06-19", "2026-06-22"),
+    )
+    all_d = [
+        date(2026, 6, 15), date(2026, 6, 16),
+        date(2026, 6, 17), date(2026, 6, 18),
+        date(2026, 6, 19), date(2026, 6, 22),
+    ]
+    spy_5m = _make_rth_bars(all_d, base_price=600.0, step_per_bar=0.02, volume=150_000.0)
+    qqq_5m = _make_rth_bars(all_d, base_price=500.0, step_per_bar=0.02, volume=150_000.0)
+    vix_5m = _make_rth_bars(all_d, base_price=16.5, step_per_bar=-0.01, volume=0.0)
+    two_cands = (w7b[0], w7b[9])
+    monkeypatch.setattr(wfa_cli_mod, "DEFAULT_WAVE4_QUARTERS", q_syn)
+    monkeypatch.setattr(wfa_cli_mod, "build_wave7b_hypothesis_grid", lambda _cfg: two_cands)
+
+    d_5m = tmp_path / "ohlcv_5m"
+    store_5m = RthBarStore(d_5m, timeframe="5m", rth_only=False)
+    store_5m.save_symbol("SPY", spy_5m)
+    store_5m.save_symbol("QQQ", qqq_5m)
+    store_5m.save_symbol("$VIX", vix_5m)
+    out_wfa = tmp_path / "w7b_out"
+    rc = wfa_cli_main(
+        [
+            "--data-dir", str(d_5m),
+            "--out-dir", str(out_wfa),
+            "--vix-symbol", "$VIX",
+            "--grid", "wave7b",
+            "--train-quarters-rolling", "1",
+            "--min-is-trades", "15",
+            "--modified-sharpe",
+        ]
+    )
+    assert rc == 0
+    cfg_path = out_wfa / "selected_consensus_config.json"
+    meta_path = out_wfa / "selected_consensus_meta.json"
+    assert cfg_path.is_file()
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["candidate_id"] in {c.candidate_id for c in two_cands}
+    assert meta["total_anchored_folds"] == 2
+    assert meta["anchored_fold_wins"] >= 1
+    reloaded = InstitutionalOptionsConfig.from_json_file(cfg_path)
+    assert reloaded.layer2.enable_put_setup_a is False
+    assert reloaded.layer2.enable_put_setup_b is False
 
 
 

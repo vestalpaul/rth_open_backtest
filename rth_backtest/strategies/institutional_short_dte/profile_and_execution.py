@@ -171,6 +171,7 @@ class StopDecision:
     layer: Literal[
         "NONE",
         "CHART_STOP",
+        "DAILY_TREND_STOP",
         "HARD_PREMIUM_STOP",
         "TIME_STOP",
         "MAX_HOLD_FLATTEN",
@@ -977,7 +978,7 @@ def select_option_contract_with_reason(
                 or l3.default_dte_tier
             )
             use_credit_spread = True
-        elif mode == "CREDIT_HIGH_IV_DEBIT_LOW_IV":
+        elif mode in ("CREDIT_HIGH_IV_DEBIT_LOW_IV", "CREDIT_HIGH_IV_ONLY"):
             use_credit = (
                 vix_value is not None
                 and math.isfinite(vix_value)
@@ -996,6 +997,8 @@ def select_option_contract_with_reason(
                     or l3.default_dte_tier
                 )
                 use_credit_spread = True
+            elif mode == "CREDIT_HIGH_IV_ONLY":
+                return None, "CREDIT_IV_BELOW_MIN"
             else:
                 force_debit_spread = True
 
@@ -1777,6 +1780,20 @@ def rth_minutes_between(
     return float(start_rem + float(mid_bdays) * rth_day_min + end_elap)
 
 
+def _effective_entry_structure(
+    position: OpenOptionPosition,
+) -> Literal["long_option", "debit_spread", "credit_spread"]:
+    if position.entry_structure == "credit_spread":
+        return "credit_spread"
+    if position.entry_structure == "debit_spread" or (
+        position.entry_structure is None
+        and position.short_strike is not None
+        and not position.runner_lock_active
+    ):
+        return "debit_spread"
+    return "long_option"
+
+
 def evaluate_three_layer_stops(
     position: OpenOptionPosition,
     *,
@@ -1789,14 +1806,26 @@ def evaluate_three_layer_stops(
     calendar_gate: CalendarGateState | None = None,
     config: RiskLimitsConfig | None = None,
     update_excursions: bool = True,
+    effective_daily_bias: DailyTrendBias | None = None,
 ) -> StopDecision:
     """Evaluate Section 6.4 Three-Layer Stop Protocol (first trigger wins)."""
     cfg = config or RiskLimitsConfig()
     ts_et = to_et_timestamp(as_of_et)
     remaining_dte = (position.expiration - ts_et.date()).days
     remaining_trading_dte = trading_session_dte(ts_et.date(), position.expiration)
+    entry_date = to_et_timestamp(position.entry_timestamp_et).date()
+    entry_trading_dte = (
+        position.dte_trading_at_entry
+        if position.dte_trading_at_entry is not None
+        else trading_session_dte(entry_date, position.expiration)
+    )
+    eff_structure = _effective_entry_structure(position)
+    is_multiday_debit_spread = (
+        eff_structure == "debit_spread"
+        and entry_trading_dte >= cfg.multiday_spread_min_trading_dte
+    )
 
-    if position.entry_structure == "credit_spread":
+    if eff_structure == "credit_spread":
         spread_width = (
             abs(position.short_strike - position.long_strike)
             if position.short_strike is not None
@@ -1863,25 +1892,67 @@ def evaluate_three_layer_stops(
                 ),
             )
         if is_5m_bar_close and spot_5m_close is not None:
-            chart_breached = (
-                spot_5m_close > position.chart_invalidation_level
-                if position.direction == "PUT"
-                else spot_5m_close < position.chart_invalidation_level
-            )
-            if chart_breached:
-                return StopDecision(
-                    triggered=True,
-                    layer="CHART_STOP",
-                    exit_limit_price=btc_mkt_limit,
-                    is_full_stop=not position.t1_done,
-                    reason=(
-                        f"Closed 5m chart stop breached ({spot_5m_close:.2f} vs "
-                        f"{position.chart_invalidation_level:.2f})"
-                    ),
+            if cfg.credit_spread_chart_stop_mode == "INTRADAY_5M":
+                chart_breached = (
+                    spot_5m_close > position.chart_invalidation_level
+                    if position.direction == "PUT"
+                    else spot_5m_close < position.chart_invalidation_level
                 )
+                if chart_breached:
+                    return StopDecision(
+                        triggered=True,
+                        layer="CHART_STOP",
+                        exit_limit_price=btc_mkt_limit,
+                        is_full_stop=not position.t1_done,
+                        reason=(
+                            f"Closed 5m chart stop breached ({spot_5m_close:.2f} vs "
+                            f"{position.chart_invalidation_level:.2f})"
+                        ),
+                    )
+            elif (
+                cfg.credit_spread_chart_stop_mode == "SHORT_STRIKE_TOUCH"
+                and position.short_strike is not None
+            ):
+                if position.right == "P":
+                    strike_trigger = position.short_strike * (
+                        1.0 + cfg.credit_short_strike_stop_buffer_pct
+                    )
+                    strike_breached = spot_5m_close <= strike_trigger
+                else:
+                    strike_trigger = position.short_strike * (
+                        1.0 - cfg.credit_short_strike_stop_buffer_pct
+                    )
+                    strike_breached = spot_5m_close >= strike_trigger
+                if strike_breached:
+                    return StopDecision(
+                        triggered=True,
+                        layer="CHART_STOP",
+                        exit_limit_price=btc_mkt_limit,
+                        is_full_stop=not position.t1_done,
+                        reason=(
+                            f"Closed 5m short strike touch ({spot_5m_close:.2f} vs "
+                            f"{strike_trigger:.2f}, short={position.short_strike:.2f})"
+                        ),
+                    )
+        if (
+            cfg.exit_spreads_on_bull_trend_loss
+            and is_5m_bar_close
+            and position.direction == "CALL"
+            and effective_daily_bias is not None
+            and effective_daily_bias != "BULLISH"
+            and ts_et.date() > entry_date
+        ):
+            return StopDecision(
+                triggered=True,
+                layer="DAILY_TREND_STOP",
+                exit_limit_price=btc_mkt_limit,
+                is_full_stop=False,
+                reason=f"Daily trend regime lost BULLISH ({effective_daily_bias})",
+            )
         elapsed_rth_min = rth_minutes_between(position.entry_timestamp_et, ts_et)
         if (
-            position.max_hold_minutes is not None
+            not cfg.disable_max_hold_on_credit_spreads
+            and position.max_hold_minutes is not None
             and elapsed_rth_min >= float(position.max_hold_minutes)
         ):
             return StopDecision(
@@ -1963,6 +2034,7 @@ def evaluate_three_layer_stops(
         ratchet_floor_pct = cfg.single_contract_ratchet_floor_pct
     if (
         not is_zero_risk_locked
+        and not (is_multiday_debit_spread and cfg.disable_ratchet_on_multiday_spreads)
         and position.initial_contracts == 1
         and position.profit_ratchet_active
         and ratchet_arm_pct is not None
@@ -2018,7 +2090,11 @@ def evaluate_three_layer_stops(
         )
 
     # Layer 1: Closed-5m Chart Stop (strictly ignores unclosed intrabar wicks).
-    if is_5m_bar_close and spot_5m_close is not None:
+    if (
+        is_5m_bar_close
+        and spot_5m_close is not None
+        and not (is_multiday_debit_spread and cfg.disable_5m_chart_stop_on_multiday_debit_spreads)
+    ):
         chart_breached = (
             spot_5m_close > position.chart_invalidation_level
             if position.direction == "PUT"
@@ -2035,6 +2111,24 @@ def evaluate_three_layer_stops(
                     f"{position.chart_invalidation_level:.2f})"
                 ),
             )
+
+    if (
+        cfg.exit_spreads_on_bull_trend_loss
+        and is_multiday_debit_spread
+        and not is_zero_risk_locked
+        and is_5m_bar_close
+        and position.direction == "CALL"
+        and effective_daily_bias is not None
+        and effective_daily_bias != "BULLISH"
+        and ts_et.date() > entry_date
+    ):
+        return StopDecision(
+            triggered=True,
+            layer="DAILY_TREND_STOP",
+            exit_limit_price=mkt_limit,
+            is_full_stop=False,
+            reason=f"Daily trend regime lost BULLISH ({effective_daily_bias})",
+        )
 
     elapsed_rth_min = rth_minutes_between(position.entry_timestamp_et, ts_et)
 
@@ -2067,14 +2161,6 @@ def evaluate_three_layer_stops(
             )
 
     # Layer 3: Time Stop (0-1 trading-session DTE, strictly RTH elapsed minutes).
-    entry_trading_dte = (
-        position.dte_trading_at_entry
-        if position.dte_trading_at_entry is not None
-        else trading_session_dte(
-            to_et_timestamp(position.entry_timestamp_et).date(),
-            position.expiration,
-        )
-    )
     if 0 <= entry_trading_dte <= cfg.time_stop_max_dte:
         min_hold = (
             cfg.put_time_stop_minutes
@@ -2154,11 +2240,28 @@ def evaluate_profit_scaling(
     gain_pct = (effective_mark - position.entry_fill_price) / position.entry_fill_price
     t1_gain = cfg.put_t1_gain_pct if position.direction == "PUT" else cfg.call_t1_gain_pct
     t2_gain = cfg.put_t2_gain_pct if position.direction == "PUT" else cfg.call_t2_gain_pct
+    entry_trading_dte = (
+        position.dte_trading_at_entry
+        if position.dte_trading_at_entry is not None
+        else trading_session_dte(
+            to_et_timestamp(position.entry_timestamp_et).date(),
+            position.expiration,
+        )
+    )
+    is_multiday_debit_spread = (
+        _effective_entry_structure(position) == "debit_spread"
+        and entry_trading_dte >= cfg.multiday_spread_min_trading_dte
+    )
+    disable_spot_targets = is_multiday_debit_spread and cfg.disable_spot_t1_on_multiday_spreads
 
     t1_spot_hit = (
-        spot_price <= position.t1_price
-        if position.direction == "PUT"
-        else spot_price >= position.t1_price
+        False
+        if disable_spot_targets
+        else (
+            spot_price <= position.t1_price
+            if position.direction == "PUT"
+            else spot_price >= position.t1_price
+        )
     )
     if not position.t1_done and (gain_pct >= t1_gain or t1_spot_hit):
         if position.initial_contracts == 1 and cfg.single_contract_t1_trail_be:
@@ -2181,9 +2284,13 @@ def evaluate_profit_scaling(
         )
 
     t2_spot_hit = (
-        spot_price <= position.t2_price
-        if position.direction == "PUT"
-        else spot_price >= position.t2_price
+        False
+        if disable_spot_targets
+        else (
+            spot_price <= position.t2_price
+            if position.direction == "PUT"
+            else spot_price >= position.t2_price
+        )
     )
     if position.t1_done and not position.t2_done and position.remaining_contracts >= 2 and (
         gain_pct >= t2_gain or t2_spot_hit

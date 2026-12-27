@@ -32,6 +32,7 @@ from rth_backtest.options.pricing import (
     calendar_years_to_expiry,
     compute_causal_daily_hv,
     to_et_timestamp,
+    trading_session_dte,
     years_to_expiry,
 )
 from rth_backtest.strategies.institutional_short_dte.config import (
@@ -46,6 +47,7 @@ from rth_backtest.strategies.institutional_short_dte.profile_and_execution impor
     SessionRiskTracker,
     TargetLadder,
     VolumeProfile,
+    _effective_entry_structure,
     build_target_ladder,
     check_anti_chase_cancel,
     compute_asymmetric_position_size,
@@ -1583,6 +1585,23 @@ class InstitutionalShortDteRunner:
                 causal_iv = 0.25
 
             is_last_bar_of_session = row_idx == sym_sess_last_row.get((sym, sess_str))
+            paired_sym = "QQQ" if sym == "SPY" else "SPY"
+            if self.config.layer1.daily_trend_mode == "CAUSAL_SMA":
+                sym_bias = daily_trend_by_sym[sym].get(sess_str, self.config.daily_trend_bias)
+                if len(self.config.primary_symbols) == 1 or paired_sym not in daily_trend_by_sym:
+                    eff_daily_bias: DailyTrendBias = sym_bias
+                else:
+                    paired_bias = daily_trend_by_sym[paired_sym].get(
+                        sess_str, self.config.daily_trend_bias
+                    )
+                    if sym_bias == "BULLISH" and paired_bias == "BULLISH":
+                        eff_daily_bias = "BULLISH"
+                    elif sym_bias == "BEARISH" and paired_bias != "BULLISH":
+                        eff_daily_bias = "BEARISH"
+                    else:
+                        eff_daily_bias = "NEUTRAL"
+            else:
+                eff_daily_bias = self.config.daily_trend_bias
 
             # 1. Manage open position on this symbol first.
             if sym in active_positions:
@@ -1908,6 +1927,7 @@ class InstitutionalShortDteRunner:
                     execution_vehicle=self.config.execution_vehicle,
                     calendar_gate=cal_gate,
                     config=self.config.risk,
+                    effective_daily_bias=eff_daily_bias,
                 )
                 if stop_dec.triggered:
                     t_rec, tel_rec = self._finalize_position(
@@ -1992,8 +2012,25 @@ class InstitutionalShortDteRunner:
                         )
                         else self.config.risk.single_contract_ratchet_arm_pct
                     )
+                    act_entry_trading_dte = (
+                        act.position.dte_trading_at_entry
+                        if act.position.dte_trading_at_entry is not None
+                        else trading_session_dte(
+                            to_et_timestamp(act.position.entry_timestamp_et).date(),
+                            act.position.expiration,
+                        )
+                    )
+                    act_is_multiday_debit = (
+                        _effective_entry_structure(act.position) == "debit_spread"
+                        and act_entry_trading_dte
+                        >= self.config.risk.multiday_spread_min_trading_dte
+                    )
                     if (
                         act.position.entry_structure != "credit_spread"
+                        and not (
+                            act_is_multiday_debit
+                            and self.config.risk.disable_ratchet_on_multiday_spreads
+                        )
                         and arm_pct is not None
                         and act.position.initial_contracts == 1
                         and not act.position.profit_ratchet_active
@@ -2036,7 +2073,6 @@ class InstitutionalShortDteRunner:
                 continue
 
             # 2. Evaluate new signals if no position currently open for this symbol.
-            paired_sym = "QQQ" if sym == "SPY" else "SPY"
             lb_imp = self.config.layer2.call_impulse_lookback_bars
             primary_ret_nbar = _same_session_nbar_return(
                 arr.closes,
@@ -2317,23 +2353,6 @@ class InstitutionalShortDteRunner:
             else:
                 comp_vp = arr.comp_vp.snapshot()
 
-            if self.config.layer1.daily_trend_mode == "CAUSAL_SMA":
-                sym_bias = daily_trend_by_sym[sym].get(sess_str, self.config.daily_trend_bias)
-                if len(self.config.primary_symbols) == 1 or paired_sym not in daily_trend_by_sym:
-                    eff_daily_bias: DailyTrendBias = sym_bias
-                else:
-                    paired_bias = daily_trend_by_sym[paired_sym].get(
-                        sess_str, self.config.daily_trend_bias
-                    )
-                    if sym_bias == "BULLISH" and paired_bias == "BULLISH":
-                        eff_daily_bias = "BULLISH"
-                    elif sym_bias == "BEARISH" and paired_bias != "BULLISH":
-                        eff_daily_bias = "BEARISH"
-                    else:
-                        eff_daily_bias = "NEUTRAL"
-            else:
-                eff_daily_bias = self.config.daily_trend_bias
-
             # 80% Rule check on closed 30m bars today.
             eighty_sig = None
             if prior_vp.vah > prior_vp.val:
@@ -2555,8 +2574,18 @@ class InstitutionalShortDteRunner:
                 unit_risk_per_share = plan.max_risk_per_contract_usd / float(
                     self.config.risk.contract_multiplier
                 )
+                skip_chart_stop_geom = (
+                    plan.position_spec.structure == "credit_spread"
+                    and self.config.risk.credit_spread_chart_stop_mode != "INTRADAY_5M"
+                ) or (
+                    plan.position_spec.structure == "debit_spread"
+                    and self.config.risk.disable_5m_chart_stop_on_multiday_debit_spreads
+                    and plan.dte_trading_sessions
+                    >= self.config.risk.multiday_spread_min_trading_dte
+                )
                 if (
                     max_cs_pct is not None
+                    and not skip_chart_stop_geom
                     and (
                         not plan.is_spread_substitution
                         or self.config.layer3.apply_chart_stop_geometry_to_spreads

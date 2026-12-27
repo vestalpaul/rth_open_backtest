@@ -864,6 +864,235 @@ def build_wave7a_hypothesis_grid(
     )
 
 
+def build_wave7b_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12 pre-registered Wave 7B decoupled bull-options candidates."""
+    w6 = build_wave6a_hypothesis_grid(base_cfg)
+    w7b_c00_cfg = replace(
+        w6[2].config,
+        layer1=replace(w6[2].config.layer1, require_bull_trend_for_calls=False),
+        layer2=replace(
+            w6[2].config.layer2,
+            enable_put_setup_a=False,
+            enable_put_setup_b=False,
+            enable_call_setup_a=True,
+            enable_call_setup_b=True,
+            call_max_vix_vwap_ratio=1.0,
+        ),
+        layer3=replace(
+            w6[2].config.layer3,
+            call_structure_mode="DEFAULT",
+            call_dte_tier_override=None,
+            credit_dte_tier_override=None,
+        ),
+        risk=replace(w6[2].config.risk, allow_selective_trend_window=False),
+    )
+    w7b_c01_cfg = replace(
+        w7b_c00_cfg,
+        layer1=replace(
+            w7b_c00_cfg.layer1,
+            require_bull_trend_for_calls=True,
+            exempt_bull_trend_calls_from_positive_gex=True,
+            min_vix_entry_call=13.5,
+        ),
+        layer3=replace(
+            w7b_c00_cfg.layer3,
+            call_structure_mode="BULL_PUT_CREDIT_SPREAD",
+            call_dte_tier_override="3_5_DTE",
+            credit_spread_put_short_delta=(0.20, 0.30),
+            min_credit_dollars=0.35,
+            min_credit_to_width_ratio=0.10,
+            call_wall_front_run_positive_gex_only=True,
+        ),
+        risk=replace(
+            w7b_c00_cfg.risk,
+            call_alloc_pct=0.015,
+            call_alloc_max_pct=0.020,
+            credit_spread_chart_stop_mode="NONE",
+            disable_max_hold_on_credit_spreads=True,
+            credit_spread_profit_target_pct=0.50,
+            credit_spread_stop_loss_mult=1.75,
+            max_concurrent_same_direction=2,
+        ),
+    )
+    w7b_c02_cfg = replace(
+        w7b_c01_cfg,
+        risk=replace(
+            w7b_c01_cfg.risk,
+            credit_spread_chart_stop_mode="SHORT_STRIKE_TOUCH",
+            credit_short_strike_stop_buffer_pct=0.0,
+        ),
+    )
+    w7b_c03_cfg = replace(
+        w7b_c01_cfg,
+        layer2=replace(w7b_c01_cfg.layer2, call_max_vix_vwap_ratio=1.015),
+        risk=replace(w7b_c01_cfg.risk, exit_spreads_on_bull_trend_loss=True),
+    )
+    w7b_c04_cfg = replace(
+        w7b_c03_cfg,
+        layer3=replace(
+            w7b_c03_cfg.layer3,
+            call_dte_tier_override="5_10_DTE",
+            credit_spread_put_short_delta=(0.18, 0.28),
+            min_credit_dollars=0.35,
+            min_credit_to_width_ratio=0.09,
+        ),
+    )
+    w7b_c05_cfg = replace(
+        w7b_c04_cfg,
+        risk=replace(w7b_c04_cfg.risk, allow_selective_trend_window=True),
+    )
+    w7b_c06_cfg = replace(
+        w7b_c03_cfg,
+        risk=replace(w7b_c03_cfg.risk, allow_selective_trend_window=True),
+    )
+    w7b_c07_cfg = replace(
+        w7b_c06_cfg,
+        layer1=replace(w7b_c06_cfg.layer1, min_vix_entry_call=12.5),
+        layer2=replace(w7b_c06_cfg.layer2, call_breadth_allow_vwap_trend_pullback=True),
+        layer3=replace(
+            w7b_c06_cfg.layer3,
+            call_structure_mode="CREDIT_HIGH_IV_ONLY",
+            bull_credit_min_vix=14.5,
+            bull_credit_min_iv_rank=20.0,
+            credit_spread_put_short_delta=(0.22, 0.32),
+        ),
+    )
+    w7b_c08_cfg = replace(
+        w7b_c06_cfg,
+        layer1=replace(w7b_c06_cfg.layer1, min_vix_entry_call=12.0),
+        layer2=replace(
+            w7b_c06_cfg.layer2,
+            enable_call_setup_b=False,
+            call_breadth_allow_vwap_trend_pullback=True,
+        ),
+        layer3=replace(w7b_c06_cfg.layer3, credit_spread_put_short_delta=(0.22, 0.32)),
+    )
+    w7b_c09_cfg = replace(
+        w7b_c03_cfg,
+        layer3=replace(
+            w7b_c03_cfg.layer3,
+            call_structure_mode="ALWAYS_DEBIT_SPREAD",
+            call_dte_tier_override="5_10_DTE",
+            debit_spread_fallback_to_long_option=False,
+        ),
+        risk=replace(
+            w7b_c03_cfg.risk,
+            allow_selective_trend_window=True,
+            call_t1_gain_pct=0.35,
+            call_t2_gain_pct=0.70,
+            debit_spread_hard_stop_pct=-0.35,
+            disable_spot_t1_on_multiday_spreads=True,
+            disable_5m_chart_stop_on_multiday_debit_spreads=True,
+            disable_ratchet_on_multiday_spreads=True,
+        ),
+    )
+    w7b_c10_cfg = replace(
+        w7b_c09_cfg,
+        layer1=replace(w7b_c09_cfg.layer1, min_vix_entry_call=12.0),
+        layer3=replace(
+            w7b_c09_cfg.layer3,
+            call_structure_mode="CREDIT_HIGH_IV_DEBIT_LOW_IV",
+            credit_dte_tier_override="3_5_DTE",
+            call_dte_tier_override="5_10_DTE",
+            bull_credit_min_vix=15.0,
+            bull_credit_min_iv_rank=25.0,
+            credit_spread_put_short_delta=(0.20, 0.30),
+            min_credit_dollars=0.35,
+            min_credit_to_width_ratio=0.10,
+        ),
+    )
+    w7b_c11_cfg = replace(
+        w7b_c10_cfg,
+        layer2=replace(
+            w7b_c10_cfg.layer2,
+            call_breadth_mode="TICK_OR_NON_TICK_FALLBACK",
+            call_breadth_allow_vwap_trend_pullback=True,
+        ),
+        risk=replace(
+            w7b_c10_cfg.risk,
+            credit_spread_chart_stop_mode="SHORT_STRIKE_TOUCH",
+        ),
+    )
+
+    candidates = (
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C00_w7a_call_only_control",
+            complexity_rank=0,
+            description="W6_C02 call-only control (puts disabled, default structure)",
+            config=w7b_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C01_pos_gex_theta_credit_3_5dte_nostop",
+            complexity_rank=1,
+            description="W7B_C00 + bull credit 3_5_DTE d20-30 no 5m chart stop/max-hold SL1.75x",
+            config=w7b_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C02_theta_credit_3_5dte_short_strike_touch",
+            complexity_rank=2,
+            description="W7B_C01 + closed-5m SHORT_STRIKE_TOUCH chart stop (buffer 0%)",
+            config=w7b_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C03_theta_credit_3_5dte_daily_sma_exit",
+            complexity_rank=3,
+            description="W7B_C01 + VIX/VWAP ratio 1.015 + DAILY_TREND_STOP exit",
+            config=w7b_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C04_theta_credit_5_10dte_otm23_daily_sma",
+            complexity_rank=4,
+            description="W7B_C03 + 5_10_DTE OTM d18-28 cr>=0.35/9%",
+            config=w7b_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C05_theta_credit_5_10dte_selective_vix135",
+            complexity_rank=5,
+            description="W7B_C04 + allow_selective_trend_window=True",
+            config=w7b_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C06_theta_credit_3_5dte_selective_vix135",
+            complexity_rank=6,
+            description="W7B_C03 + allow_selective_trend_window=True",
+            config=w7b_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C07_theta_credit_high_iv_only_vix145",
+            complexity_rank=7,
+            description="W7B_C06 + CREDIT_HIGH_IV_ONLY (VIX>=14.5 or IVR>=20) d22-32",
+            config=w7b_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C08_theta_credit_setup_a_reclaim_only",
+            complexity_rank=8,
+            description="W7B_C06 + CALL_SETUP_A reclaim only (CALL_SETUP_B disabled) d22-32",
+            config=w7b_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C09_swing_call_debit_5_10dte_decoupled",
+            complexity_rank=9,
+            description="W7B_C03 + decoupled 5_10_DTE debit spread (no spot T1/5m stop/ratchet)",
+            config=w7b_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C10_hybrid_decoupled_credit35_vix15_debit510",
+            complexity_rank=10,
+            description="W7B_C09 + hybrid VIX>=15/IVR>=25 3_5 credit else decoupled 5_10 debit",
+            config=w7b_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W7B_C11_hybrid_decoupled_tick_fb_strike_touch",
+            complexity_rank=11,
+            description="W7B_C10 + TICK_OR_NON_TICK_FALLBACK + SHORT_STRIKE_TOUCH stop",
+            config=w7b_c11_cfg,
+        ),
+    )
+    return validate_unique_candidates(candidates)
+
+
 def select_modal_consensus_candidate(
     folds_df: pd.DataFrame,
     candidates: Sequence[ShortDteCandidateSpec],

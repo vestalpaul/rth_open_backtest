@@ -26,7 +26,9 @@ CallStructureMode = Literal[
     "ALWAYS_DEBIT_SPREAD",
     "BULL_PUT_CREDIT_SPREAD",
     "CREDIT_HIGH_IV_DEBIT_LOW_IV",
+    "CREDIT_HIGH_IV_ONLY",
 ]
+CreditChartStopMode = Literal["INTRADAY_5M", "SHORT_STRIKE_TOUCH", "NONE"]
 EodUnlockedFlattenMode = Literal["OFF", "SELECTIVE", "ALL"]
 
 
@@ -501,6 +503,7 @@ class Layer2Config:
     call_impulse_lookback_bars: int = 3
     call_impulse_min_ret_pct: float = 0.0008
     enable_call_setup_a: bool = True
+    enable_call_setup_b: bool = True
     call_breadth_allow_vwap_trend_pullback: bool = False
     call_setup_b_buffered_stop: bool = False
     enable_put_setup_a: bool = True
@@ -570,6 +573,10 @@ class Layer2Config:
             raise ValueError(
                 f"enable_call_setup_a must be a bool, got {self.enable_call_setup_a!r}"
             )
+        if not isinstance(self.enable_call_setup_b, bool):
+            raise ValueError(
+                f"enable_call_setup_b must be a bool, got {self.enable_call_setup_b!r}"
+            )
         if not isinstance(self.call_breadth_allow_vwap_trend_pullback, bool):
             raise ValueError(
                 "call_breadth_allow_vwap_trend_pullback must be a bool, "
@@ -625,6 +632,11 @@ class Layer2Config:
         if not isinstance(raw_enable_call_a, bool):
             raise ValueError(
                 f"enable_call_setup_a must be a bool, got {raw_enable_call_a!r}"
+            )
+        raw_enable_call_b = data.get("enable_call_setup_b", base.enable_call_setup_b)
+        if not isinstance(raw_enable_call_b, bool):
+            raise ValueError(
+                f"enable_call_setup_b must be a bool, got {raw_enable_call_b!r}"
             )
         raw_call_vwap_pb = data.get(
             "call_breadth_allow_vwap_trend_pullback",
@@ -728,6 +740,7 @@ class Layer2Config:
                 data.get("call_impulse_min_ret_pct", base.call_impulse_min_ret_pct)
             ),
             enable_call_setup_a=raw_enable_call_a,
+            enable_call_setup_b=raw_enable_call_b,
             call_breadth_allow_vwap_trend_pullback=raw_call_vwap_pb,
             call_setup_b_buffered_stop=raw_call_b_buf,
             enable_put_setup_a=raw_enable_put_a,
@@ -902,6 +915,7 @@ class Layer3Config:
             "ALWAYS_DEBIT_SPREAD",
             "BULL_PUT_CREDIT_SPREAD",
             "CREDIT_HIGH_IV_DEBIT_LOW_IV",
+            "CREDIT_HIGH_IV_ONLY",
         ):
             raise ValueError(f"Invalid call_structure_mode: {self.call_structure_mode!r}")
         if (
@@ -1366,6 +1380,14 @@ class RiskLimitsConfig:
     call_single_contract_ratchet_floor_pct: float | None = None
     credit_spread_profit_target_pct: float = 0.50
     credit_spread_stop_loss_mult: float = 1.25
+    credit_spread_chart_stop_mode: CreditChartStopMode = "INTRADAY_5M"
+    credit_short_strike_stop_buffer_pct: float = 0.0
+    disable_max_hold_on_credit_spreads: bool = False
+    multiday_spread_min_trading_dte: int = 3
+    disable_spot_t1_on_multiday_spreads: bool = False
+    disable_5m_chart_stop_on_multiday_debit_spreads: bool = False
+    disable_ratchet_on_multiday_spreads: bool = False
+    exit_spreads_on_bull_trend_loss: bool = False
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -1528,6 +1550,47 @@ class RiskLimitsConfig:
                 "credit_spread_stop_loss_mult must be finite and > 0, "
                 f"got {self.credit_spread_stop_loss_mult!r}"
             )
+        if not isinstance(self.credit_spread_chart_stop_mode, str) or (
+            self.credit_spread_chart_stop_mode not in ("INTRADAY_5M", "SHORT_STRIKE_TOUCH", "NONE")
+        ):
+            raise ValueError(
+                "Invalid credit_spread_chart_stop_mode: "
+                f"{self.credit_spread_chart_stop_mode!r}"
+            )
+        if (
+            isinstance(self.credit_short_strike_stop_buffer_pct, bool)
+            or not isinstance(self.credit_short_strike_stop_buffer_pct, (int, float))
+            or not math.isfinite(self.credit_short_strike_stop_buffer_pct)
+            or not (0.0 <= self.credit_short_strike_stop_buffer_pct <= 0.10)
+        ):
+            raise ValueError(
+                "credit_short_strike_stop_buffer_pct must be finite and in [0.0, 0.10], "
+                f"got {self.credit_short_strike_stop_buffer_pct!r}"
+            )
+        object.__setattr__(
+            self,
+            "credit_short_strike_stop_buffer_pct",
+            float(self.credit_short_strike_stop_buffer_pct),
+        )
+        if (
+            isinstance(self.multiday_spread_min_trading_dte, bool)
+            or not isinstance(self.multiday_spread_min_trading_dte, int)
+            or self.multiday_spread_min_trading_dte < 1
+        ):
+            raise ValueError(
+                "multiday_spread_min_trading_dte must be int >= 1, "
+                f"got {self.multiday_spread_min_trading_dte!r}"
+            )
+        for bool_field in (
+            "disable_max_hold_on_credit_spreads",
+            "disable_spot_t1_on_multiday_spreads",
+            "disable_5m_chart_stop_on_multiday_debit_spreads",
+            "disable_ratchet_on_multiday_spreads",
+            "exit_spreads_on_bull_trend_loss",
+        ):
+            val = getattr(self, bool_field)
+            if not isinstance(val, bool):
+                raise ValueError(f"{bool_field} must be a bool, got {val!r}")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
@@ -1542,6 +1605,15 @@ class RiskLimitsConfig:
             }
         )
         optional_int_fields = frozenset({"max_concurrent_same_direction"})
+        strict_bool_fields = frozenset(
+            {
+                "disable_max_hold_on_credit_spreads",
+                "disable_spot_t1_on_multiday_spreads",
+                "disable_5m_chart_stop_on_multiday_debit_spreads",
+                "disable_ratchet_on_multiday_spreads",
+                "exit_spreads_on_bull_trend_loss",
+            }
+        )
         kwargs: dict[str, Any] = {}
         for k, default_val in asdict(base).items():
             if k not in data:
@@ -1556,6 +1628,26 @@ class RiskLimitsConfig:
                 if val is not None and isinstance(val, bool):
                     raise ValueError(f"{k} must be an int or None, got bool {val}")
                 kwargs[k] = int(val) if val is not None else None
+            elif k in strict_bool_fields:
+                val = data[k]
+                if not isinstance(val, bool):
+                    raise ValueError(f"{k} must be a bool, got {val!r}")
+                kwargs[k] = val
+            elif k == "credit_spread_chart_stop_mode":
+                val = data[k]
+                if not isinstance(val, str):
+                    raise ValueError(f"{k} must be a string, got {val!r}")
+                kwargs[k] = cast(CreditChartStopMode, val)
+            elif k == "multiday_spread_min_trading_dte":
+                val = data[k]
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"{k} must be an int, got {val!r}")
+                kwargs[k] = val
+            elif k == "credit_short_strike_stop_buffer_pct":
+                val = data[k]
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(f"{k} must be a float, got {val!r}")
+                kwargs[k] = float(val)
             elif k == "eod_unlocked_flatten_mode":
                 kwargs[k] = cast(EodUnlockedFlattenMode, str(data[k]))
             elif k == "same_bar_symbol_priority":
