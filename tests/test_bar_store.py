@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tomllib
 from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import cast
@@ -259,3 +260,41 @@ def test_signed_internal_symbols_preserve_negative_and_zero_bars(tmp_path: Path)
     assert len(uni_5m["$TICK"]) == 1
     assert float(uni_5m["$TICK"]["open"].iloc[0]) == -1200.0
     assert float(uni_5m["$TICK"]["close"].iloc[0]) == -500.0
+
+
+def test_hygiene_pyproject_manifest_gitignore_and_push_script_contracts() -> None:
+    """Verify PEP 517 build metadata, root manifest parity, .gitignore, and push script guards."""
+    repo_root = Path(__file__).resolve().parent.parent
+
+    with (repo_root / "pyproject.toml").open("rb") as fh:
+        pyproject = tomllib.load(fh)
+
+    build_sys = pyproject["build-system"]
+    assert build_sys["build-backend"] == "setuptools.build_meta"
+    assert "setuptools" in "".join(build_sys["requires"])
+
+    find_cfg = pyproject["tool"]["setuptools"]["packages"]["find"]
+    assert find_cfg["namespaces"] is False
+    assert find_cfg["include"] == ["rth_backtest*"]
+    assert {"data*", "outputs*", "scripts*", "tests*", "tools*"}.issubset(set(find_cfg["exclude"]))
+
+    py_modules = set(pyproject["tool"]["setuptools"]["py-modules"])
+    pyright_include = set(pyproject["tool"]["basedpyright"]["include"])
+    for root_py in sorted(repo_root.glob("*.py")):
+        assert root_py.stem in py_modules, f"Missing {root_py.stem} in [tool.setuptools].py-modules"
+        assert root_py.name in pyright_include, (
+            f"Missing {root_py.name} in [tool.basedpyright].include"
+        )
+
+    gitignore_text = (repo_root / ".gitignore").read_text(encoding="utf-8")
+    gitignore_lines = {line.strip() for line in gitignore_text.splitlines()}
+    assert {"*.sqlite", "*.sqlite3", "*.db"}.issubset(gitignore_lines)
+    assert "handoff.md" not in gitignore_text
+
+    push_script = (repo_root / "push_to_github.ps1").read_text(encoding="utf-8")
+    assert '"add", "-A"' not in push_script
+    assert "add -A" not in push_script
+    assert '"add", "-u"' in push_script
+    assert r"handoff\.md" in push_script
+    assert r"schwab_token\.json" in push_script
+    assert r"\.(?:csv|png|html|sqlite|sqlite3|db)$" in push_script

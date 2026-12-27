@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "rth-open-backtest"
 version = "0.1.0"
@@ -37,7 +41,10 @@ py-modules = [
 ]
 
 [tool.setuptools.packages.find]
+where = ["."]
 include = ["rth_backtest*"]
+exclude = ["data*", "outputs*", "scripts*", "tests*", "tools*"]
+namespaces = false
 
 [tool.ruff]
 target-version = "py311"

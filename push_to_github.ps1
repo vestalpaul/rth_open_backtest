@@ -7,7 +7,8 @@
 #>
 param(
     [Parameter(Position = 0)]
-    [string]$Message = ""
+    [string]$Message = "",
+    [string[]]$IncludePaths = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,8 +46,26 @@ try {
             }
         }
 
-        Invoke-Git @("add", "-A")
-        Invoke-Git @("commit", "-m", $Message)
+        Invoke-Git @("add", "-u")
+        if ($IncludePaths.Count -gt 0) {
+            Invoke-Git (@("add", "--") + $IncludePaths)
+        }
+        $staged = @(& git diff --cached --name-only)
+        if ($LASTEXITCODE -ne 0) {
+            throw "git diff --cached --name-only failed."
+        }
+        $blockedPathPattern = '^(?:\.env|schwab_token\.json|\.agents[\\/]brain[\\/]handoff\.md|data[\\/]|outputs[\\/]|\.chain_mmap_cache[\\/])'
+        $blockedExtPattern = '\.(?:csv|png|html|sqlite|sqlite3|db)$'
+        foreach ($path in $staged) {
+            if ($path -match $blockedPathPattern -or $path -match $blockedExtPattern) {
+                throw "Refusing to commit blocked staged path: $path"
+            }
+        }
+        if ($staged.Count -eq 0) {
+            Write-Host "No tracked staged changes to commit." -ForegroundColor Yellow
+        } else {
+            Invoke-Git @("commit", "-m", $Message)
+        }
     } else {
         Write-Host "No local changes to commit. Checking for unpushed commits..." -ForegroundColor Yellow
     }
