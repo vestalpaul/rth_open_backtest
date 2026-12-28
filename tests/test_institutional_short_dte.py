@@ -36,6 +36,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     CALL_EFFICIENCY_WARNING_MSG,
     DEFAULT_WAVE4_QUARTERS,
     ClosedBarContext,
+    InstitutionalBacktestResult,
     InstitutionalOptionsConfig,
     InstitutionalShortDteRunner,
     Layer1Config,
@@ -64,11 +65,13 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave7a_hypothesis_grid,
     build_wave7b_hypothesis_grid,
     build_wave8a_hypothesis_grid,
+    build_wave8b_hypothesis_grid,
     check_anti_chase_cancel,
     check_overextension_guard,
     compute_anchored_vwap,
     compute_asymmetric_position_size,
     compute_causal_daily_trend_regime,
+    compute_causal_vpa_5m_features,
     compute_credit_entry_limit_price,
     compute_entry_limit_price,
     compute_expectancy,
@@ -119,6 +122,10 @@ from rth_backtest.strategies.institutional_short_dte.runner import (
     _default_anchors_for,
     _mark_position_quotes,
     _preindex_session_liquidity,
+)
+from rth_backtest.strategies.institutional_short_dte.signals import (
+    _PendingBreakdown,
+    _RecentSweep,
 )
 from rth_backtest.visualize import generate_tearsheets
 from walk_forward_short_dte import main as wfa_cli_main
@@ -12324,6 +12331,2191 @@ def test_wave8a_m6_wave8a_grid_and_cli_smoke(
     assert meta["candidate_id"] in {c.candidate_id for c in two_cands}
     reloaded = InstitutionalOptionsConfig.from_json_file(cfg_path)
     assert reloaded.account_equity == pytest.approx(10_000.0)
+
+
+# ---------------------------------------------------------------------------
+# Wave 8B Orthogonal Mutation-Killing Tests (M1-M7)
+# ---------------------------------------------------------------------------
+
+
+def _w8b_closed_bar_ctx(
+    *,
+    symbol: str = "SPY",
+    ts: str = "2026-06-16 10:00:00",
+    open_5m: float = 99.80,
+    high_5m: float = 100.10,
+    low_5m: float = 99.70,
+    close_5m: float = 99.85,
+    volume_5m: float = 100_000.0,
+    prev_open_5m: float = 99.90,
+    prev_high_5m: float = 99.95,
+    prev_low_5m: float = 99.70,
+    prev_close_5m: float = 99.80,
+    rvol_5m: float = 1.25,
+    intraday_vwap: float = 100.0,
+    vwap_plus1: float = 100.5,
+    vwap_minus1: float = 99.5,
+    vwap_plus2: float = 101.0,
+    vwap_minus2: float = 99.0,
+    pdh: float | None = None,
+    pdl: float | None = None,
+    onh: float | None = None,
+    onl: float | None = None,
+    orh_15: float | None = None,
+    orl_15: float | None = None,
+    or_mid: float | None = None,
+    paired_spot: float | None = 499.0,
+    paired_vwap: float | None = 500.0,
+    vix_close: float | None = 20.0,
+    vix_vwap: float | None = 19.0,
+    tick_close: float | None = 500.0,
+    tick_3bar_avg: float | None = 500.0,
+    spread_ratio_5m: float | None = 1.0,
+    clv_5m: float | None = 0.35,
+    upper_wick_ratio_5m: float | None = 0.50,
+    lower_wick_ratio_5m: float | None = 0.10,
+    prev_rvol_5m: float | None = 1.10,
+    prev2_rvol_5m: float | None = 1.00,
+    bar_timeframe_minutes: int = 5,
+) -> ClosedBarContext:
+    ts_et = _ts(ts)
+    liq = SessionLiquidityLevels(
+        as_of_et=ts_et,
+        session_date=ts_et.date().isoformat(),
+        pdh=pdh,
+        pdl=pdl,
+        pdc=None,
+        onh=onh,
+        onl=onl,
+        orh_15=orh_15,
+        orl_15=orl_15,
+        or_mid=or_mid,
+        ibh_60=None,
+        ibl_60=None,
+        unfilled_gap_zones=(),
+    )
+    return ClosedBarContext(
+        symbol=symbol,
+        bar_timestamp_et=ts_et,
+        is_closed_bar=True,
+        open_5m=open_5m,
+        high_5m=high_5m,
+        low_5m=low_5m,
+        close_5m=close_5m,
+        volume_5m=volume_5m,
+        prev_open_5m=prev_open_5m,
+        prev_high_5m=prev_high_5m,
+        prev_low_5m=prev_low_5m,
+        prev_close_5m=prev_close_5m,
+        rvol_5m=rvol_5m,
+        intraday_vwap=intraday_vwap,
+        vwap_plus1=vwap_plus1,
+        vwap_minus1=vwap_minus1,
+        vwap_plus2=vwap_plus2,
+        vwap_minus2=vwap_minus2,
+        liquidity=liq,
+        paired_spot=paired_spot,
+        paired_vwap=paired_vwap,
+        vix_close=vix_close,
+        vix_vwap=vix_vwap,
+        tick_close=tick_close,
+        tick_3bar_avg=tick_3bar_avg,
+        bar_timeframe_minutes=bar_timeframe_minutes,
+        spread_ratio_5m=spread_ratio_5m,
+        clv_5m=clv_5m,
+        upper_wick_ratio_5m=upper_wick_ratio_5m,
+        lower_wick_ratio_5m=lower_wick_ratio_5m,
+        prev_rvol_5m=prev_rvol_5m,
+        prev2_rvol_5m=prev2_rvol_5m,
+    )
+
+
+def test_wave8b_m1_causal_vpa_features_doji_and_session_epoch_boundaries() -> None:
+    """M1: VPA feature validation, geometry/doji/NaN guards, shift(1), RTH & epoch resets."""
+    expected_cols = [
+        "spread_ratio_5m",
+        "clv_5m",
+        "upper_wick_ratio_5m",
+        "lower_wick_ratio_5m",
+        "prev_rvol_5m",
+        "prev2_rvol_5m",
+    ]
+    base_bars = _make_rth_bars([date(2026, 6, 16)], base_price=100.0, volume=10_000.0).iloc[:5]
+    base_rvol = pd.Series(1.0, index=base_bars.index, dtype=float)
+
+    for bad_lb in (True, False, 0, -1, 1.5):
+        with pytest.raises(ValueError, match="spread_lookback_bars"):
+            compute_causal_vpa_5m_features(
+                base_bars,
+                rvol_5m=base_rvol,
+                spread_lookback_bars=cast(Any, bad_lb),
+            )
+    for bad_mp in (True, False, 0, -1, 4, 1.5):
+        with pytest.raises(ValueError, match="spread_min_periods"):
+            compute_causal_vpa_5m_features(
+                base_bars,
+                rvol_5m=base_rvol,
+                spread_lookback_bars=3,
+                spread_min_periods=cast(Any, bad_mp),
+            )
+
+    empty_df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    empty_out = compute_causal_vpa_5m_features(
+        empty_df,
+        rvol_5m=pd.Series(dtype=float),
+    )
+    assert empty_out.empty
+    assert list(empty_out.columns) == expected_cols
+
+    # Exact geometry, doji, non-finite open/close with finite high > low, inverted high < low
+    geom_idx = pd.DatetimeIndex(
+        [
+            _ts("2026-06-16 09:30:00"),
+            _ts("2026-06-16 09:35:00"),
+            _ts("2026-06-16 09:40:00"),
+            _ts("2026-06-16 09:45:00"),
+            _ts("2026-06-16 09:50:00"),
+            _ts("2026-06-16 09:55:00"),
+        ]
+    )
+    geom_df = pd.DataFrame(
+        {
+            "open": [100.0, 104.0, 100.0, float("nan"), 100.0, 100.0],
+            "high": [105.0, 105.0, 100.0, 105.0, 105.0, 99.0],
+            "low": [99.0, 99.0, 100.0, 99.0, 99.0, 101.0],
+            "close": [103.0, 100.0, 100.0, 103.0, float("inf"), 100.0],
+            "volume": [1000.0] * 6,
+        },
+        index=geom_idx,
+    )
+    geom_out = compute_causal_vpa_5m_features(
+        geom_df,
+        rvol_5m=pd.Series(1.0, index=geom_idx, dtype=float),
+        spread_lookback_bars=3,
+        spread_min_periods=3,
+    )
+    assert float(geom_out["clv_5m"].iloc[0]) == pytest.approx(4.0 / 6.0)
+    assert float(geom_out["upper_wick_ratio_5m"].iloc[0]) == pytest.approx(2.0 / 6.0)
+    assert float(geom_out["lower_wick_ratio_5m"].iloc[0]) == pytest.approx(1.0 / 6.0)
+    assert float(geom_out["clv_5m"].iloc[1]) == pytest.approx(1.0 / 6.0)
+    assert float(geom_out["upper_wick_ratio_5m"].iloc[1]) == pytest.approx(1.0 / 6.0)
+    assert float(geom_out["lower_wick_ratio_5m"].iloc[1]) == pytest.approx(1.0 / 6.0)
+    # Zero-range doji
+    assert float(geom_out["clv_5m"].iloc[2]) == pytest.approx(0.5)
+    assert float(geom_out["upper_wick_ratio_5m"].iloc[2]) == pytest.approx(0.0)
+    assert float(geom_out["lower_wick_ratio_5m"].iloc[2]) == pytest.approx(0.0)
+    # Non-finite open / close with finite high > low must emit NaN
+    for col in ("clv_5m", "upper_wick_ratio_5m", "lower_wick_ratio_5m"):
+        assert math.isnan(float(geom_out[col].iloc[3]))
+        assert math.isnan(float(geom_out[col].iloc[4]))
+        assert math.isnan(float(geom_out[col].iloc[5]))
+    assert math.isnan(float(geom_out["spread_ratio_5m"].iloc[5]))
+
+    # Strict shift(1) causality on spread_ratio_5m + Hide-the-Future prefix bit-identity
+    sp_idx = pd.DatetimeIndex(
+        [
+            _ts("2026-06-16 09:30:00"),
+            _ts("2026-06-16 09:35:00"),
+            _ts("2026-06-16 09:40:00"),
+            _ts("2026-06-16 09:45:00"),
+            _ts("2026-06-16 09:50:00"),
+        ]
+    )
+    spreads = [1.0, 2.0, 3.0, 20.0, 3.0]
+    sp_df = pd.DataFrame(
+        {
+            "open": [100.0] * 5,
+            "high": [100.0 + s for s in spreads],
+            "low": [100.0] * 5,
+            "close": [100.0 + 0.5 * s for s in spreads],
+            "volume": [10_000.0] * 5,
+        },
+        index=sp_idx,
+    )
+    sp_rvol = pd.Series([1.0, 1.1, 1.2, 1.3, 1.4], index=sp_idx, dtype=float)
+    sp_out = compute_causal_vpa_5m_features(
+        sp_df, rvol_5m=sp_rvol, spread_lookback_bars=3, spread_min_periods=3
+    )
+    assert bool(sp_out["spread_ratio_5m"].iloc[:3].isna().all())
+    assert float(sp_out["spread_ratio_5m"].iloc[3]) == pytest.approx(10.0)
+    assert float(sp_out["spread_ratio_5m"].iloc[4]) == pytest.approx(1.0)
+
+    # Hide-the-Future prefix bit-identity
+    corrupt_df = sp_df.copy()
+    corrupt_df.iloc[4, corrupt_df.columns.get_loc("high")] = 5000.0
+    corrupt_df.iloc[4, corrupt_df.columns.get_loc("close")] = float("nan")
+    corrupt_rvol = sp_rvol.copy()
+    corrupt_rvol.iloc[4] = 999.0
+    corrupt_out = compute_causal_vpa_5m_features(
+        corrupt_df, rvol_5m=corrupt_rvol, spread_lookback_bars=3, spread_min_periods=3
+    )
+    pd.testing.assert_frame_equal(sp_out.iloc[:4], corrupt_out.iloc[:4], check_exact=True)
+
+    # Non-RTH premarket/afterhours bars emit NaN across all 6 cols & never enter RTH median
+    ext_idx = pd.DatetimeIndex(
+        [
+            _ts("2026-06-16 08:30:00"),
+            _ts("2026-06-16 09:25:00"),
+            _ts("2026-06-16 16:00:00"),
+            _ts("2026-06-16 16:05:00"),
+        ]
+    )
+    ext_df = pd.DataFrame(
+        {
+            "open": [100.0] * 4,
+            "high": [200.0] * 4,
+            "low": [100.0] * 4,
+            "close": [150.0] * 4,
+            "volume": [999_999.0] * 4,
+        },
+        index=ext_idx,
+    )
+    mixed_df = pd.concat([sp_df, ext_df]).sort_index()
+    mixed_rvol = pd.concat([sp_rvol, pd.Series(99.0, index=ext_idx, dtype=float)]).sort_index()
+    mixed_out = compute_causal_vpa_5m_features(
+        mixed_df, rvol_5m=mixed_rvol, spread_lookback_bars=3, spread_min_periods=3
+    )
+    assert bool(mixed_out.loc[ext_idx].isna().all().all())
+    pd.testing.assert_frame_equal(mixed_out.loc[sp_idx], sp_out, check_exact=True)
+
+    # Overnight gap & 2026-06-01 epoch reset for prev_rvol_5m / prev2_rvol_5m
+    may_june_dates = [
+        date(2026, 5, 22),
+        date(2026, 5, 26),
+        date(2026, 5, 27),
+        date(2026, 5, 28),
+        date(2026, 5, 29),
+        date(2026, 6, 1),
+    ]
+    rows: list[dict[str, float | pd.Timestamp]] = []
+    for d in may_june_dates:
+        for hh, mm, vol in ((9, 30, 1000.0), (9, 35, 2000.0), (9, 40, 3000.0)):
+            rows.append(
+                {
+                    "timestamp": to_et_timestamp(datetime.combine(d, time(hh, mm, 0))),
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.0,
+                    "close": 100.5,
+                    "volume": vol,
+                }
+            )
+    mj_df = pd.DataFrame(rows).set_index("timestamp")
+    mj_rvol = compute_rvol_5m(
+        mj_df,
+        lookback_sessions=20,
+        min_periods=3,
+        epoch_reset_dates=("2026-06-01",),
+    )
+    mj_vpa = compute_causal_vpa_5m_features(mj_df, rvol_5m=mj_rvol)
+
+    d_may29_0930 = _ts("2026-05-29 09:30:00")
+    d_may29_0935 = _ts("2026-05-29 09:35:00")
+    d_may29_0940 = _ts("2026-05-29 09:40:00")
+    assert math.isfinite(float(mj_rvol.loc[d_may29_0930]))
+    assert math.isnan(float(mj_vpa.loc[d_may29_0930, "prev_rvol_5m"]))
+    assert math.isnan(float(mj_vpa.loc[d_may29_0930, "prev2_rvol_5m"]))
+    assert float(mj_vpa.loc[d_may29_0935, "prev_rvol_5m"]) == pytest.approx(
+        float(mj_rvol.loc[d_may29_0930])
+    )
+    assert math.isnan(float(mj_vpa.loc[d_may29_0935, "prev2_rvol_5m"]))
+    assert float(mj_vpa.loc[d_may29_0940, "prev_rvol_5m"]) == pytest.approx(
+        float(mj_rvol.loc[d_may29_0935])
+    )
+    assert float(mj_vpa.loc[d_may29_0940, "prev2_rvol_5m"]) == pytest.approx(
+        float(mj_rvol.loc[d_may29_0930])
+    )
+    for hh, mm in ((9, 30), (9, 35), (9, 40)):
+        ts_jun = to_et_timestamp(datetime.combine(date(2026, 6, 1), time(hh, mm, 0)))
+        assert math.isnan(float(mj_rvol.loc[ts_jun]))
+        assert math.isnan(float(mj_vpa.loc[ts_jun, "prev_rvol_5m"]))
+        assert math.isnan(float(mj_vpa.loc[ts_jun, "prev2_rvol_5m"]))
+
+
+def test_wave8b_m2_put_setup_a_vpa_upthrust_orthogonal_guards() -> None:
+    """M2: PUT_SETUP_A VPA upthrust isolates all 5 orthogonal guards with exact boundaries."""
+    cfg_off = Layer2Config(
+        enable_put_setup_a=True,
+        enable_put_setup_a_vpa_upthrust=False,
+        enable_put_setup_b=False,
+        enable_call_setup_a=False,
+        enable_call_setup_b=False,
+    )
+    cfg_on = replace(cfg_off, enable_put_setup_a_vpa_upthrust=True)
+
+    # close_5m (99.85) > open_5m (99.80) keeps bearish_engulfing & lower_high_rejection False
+    base_ctx = _w8b_closed_bar_ctx(
+        open_5m=99.80,
+        high_5m=100.10,
+        low_5m=99.70,
+        close_5m=99.85,
+        prev_high_5m=99.95,
+        intraday_vwap=100.0,
+        prev_rvol_5m=1.10,
+        upper_wick_ratio_5m=0.50,
+        clv_5m=0.35,
+        rvol_5m=1.25,
+    )
+    assert SetupStateMachine(cfg_off).evaluate_bar(base_ctx) == ()
+    sigs = SetupStateMachine(cfg_on).evaluate_bar(base_ctx)
+    assert len(sigs) == 1
+    assert sigs[0].setup_type == "PUT_SETUP_A"
+
+    # 1. prev_rvol_5m=None
+    assert SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, prev_rvol_5m=None)) == ()
+
+    # 2. high_5m == prev_high_5m and high_5m < prev_high_5m (still tagging VWAP)
+    assert SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, high_5m=99.95)) == ()
+    assert (
+        SetupStateMachine(cfg_on).evaluate_bar(
+            replace(base_ctx, prev_high_5m=100.10, high_5m=100.05)
+        )
+        == ()
+    )
+
+    # 3. upper_wick_ratio_5m boundaries
+    for bad_uw in (0.49, None, float("nan")):
+        assert (
+            SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, upper_wick_ratio_5m=bad_uw))
+            == ()
+        )
+    assert len(
+        SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, upper_wick_ratio_5m=0.50))
+    ) == 1
+
+    # 4. clv_5m boundaries
+    for bad_clv in (0.36, None, float("nan")):
+        assert SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, clv_5m=bad_clv)) == ()
+    assert len(SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, clv_5m=0.35))) == 1
+
+    # 5. rvol_5m boundaries
+    for bad_rvol in (1.24, float("nan")):
+        assert SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, rvol_5m=bad_rvol)) == ()
+    assert len(SetupStateMachine(cfg_on).evaluate_bar(replace(base_ctx, rvol_5m=1.25))) == 1
+
+
+def test_wave8b_m3_call_setup_b_orb_effort_pullback_dryup_and_cooldown() -> None:
+    """M3: CALL_SETUP_B ORB effort guards, pullback dry-up conjuncts, and 4-site cooldown."""
+    # Part A: ORH_15 effort filters (touched_vwap=False so path1_ready=False)
+    cfg_orb = Layer2Config(
+        enable_put_setup_a=False,
+        enable_put_setup_b=False,
+        enable_call_setup_a=False,
+        enable_call_setup_b=True,
+        call_setup_b_orb_min_clv=0.65,
+        call_setup_b_orb_min_spread_ratio=0.90,
+        call_setup_b_orb_max_upper_wick=0.35,
+    )
+    orb_ctx = _w8b_closed_bar_ctx(
+        open_5m=100.80,
+        high_5m=101.30,
+        low_5m=100.80,
+        close_5m=101.20,
+        prev_open_5m=100.70,
+        prev_high_5m=100.95,
+        prev_low_5m=100.65,
+        prev_close_5m=100.90,
+        rvol_5m=1.30,
+        intraday_vwap=100.0,
+        vwap_plus2=102.0,
+        vwap_minus2=98.0,
+        orh_15=101.0,
+        paired_spot=501.0,
+        paired_vwap=500.0,
+        vix_close=15.0,
+        vix_vwap=16.0,
+        tick_close=500.0,
+        clv_5m=0.65,
+        spread_ratio_5m=0.90,
+        upper_wick_ratio_5m=0.35,
+    )
+    sigs_orb = SetupStateMachine(cfg_orb).evaluate_bar(orb_ctx)
+    assert len(sigs_orb) == 1
+    assert sigs_orb[0].setup_type == "CALL_SETUP_B"
+    assert sigs_orb[0].reference_level_name == "ORH_15"
+
+    for bad_clv in (0.64, None, float("nan")):
+        assert SetupStateMachine(cfg_orb).evaluate_bar(replace(orb_ctx, clv_5m=bad_clv)) == ()
+    for bad_sp in (0.89, None, float("nan")):
+        assert (
+            SetupStateMachine(cfg_orb).evaluate_bar(replace(orb_ctx, spread_ratio_5m=bad_sp))
+            == ()
+        )
+    for bad_uw in (0.36, None, float("nan")):
+        assert (
+            SetupStateMachine(cfg_orb).evaluate_bar(replace(orb_ctx, upper_wick_ratio_5m=bad_uw))
+            == ()
+        )
+
+    # Part B: Intraday_VWAP pullback volume dry-up (orh_15=None so path2_ready=False)
+    cfg_pb = Layer2Config(
+        enable_put_setup_a=False,
+        enable_put_setup_b=False,
+        enable_call_setup_a=False,
+        enable_call_setup_b=True,
+        call_setup_b_pullback_require_volume_dryup=True,
+    )
+    pb_ctx = _w8b_closed_bar_ctx(
+        open_5m=100.02,
+        high_5m=100.25,
+        low_5m=99.98,
+        close_5m=100.20,
+        prev_open_5m=100.00,
+        prev_high_5m=100.15,
+        prev_low_5m=99.95,
+        prev_close_5m=100.05,
+        intraday_vwap=100.0,
+        vwap_plus2=102.0,
+        vwap_minus2=98.0,
+        orh_15=None,
+        paired_spot=501.0,
+        paired_vwap=500.0,
+        vix_close=15.0,
+        vix_vwap=16.0,
+        tick_close=500.0,
+        prev_rvol_5m=0.80,
+        rvol_5m=1.10,
+    )
+    for pr, cr in ((0.80, 1.10), (1.0, 1.05)):
+        s_ok = SetupStateMachine(cfg_pb).evaluate_bar(
+            replace(pb_ctx, prev_rvol_5m=pr, rvol_5m=cr)
+        )
+        assert len(s_ok) == 1
+        assert s_ok[0].reference_level_name == "Intraday_VWAP"
+    # Conjunct 1 failures (prev_rvol > 1.0 or missing/NaN)
+    for pr, cr in ((1.25, 1.50), (None, 1.50), (float("nan"), 1.50)):
+        assert (
+            SetupStateMachine(cfg_pb).evaluate_bar(replace(pb_ctx, prev_rvol_5m=pr, rvol_5m=cr))
+            == ()
+        )
+    # Conjunct 2 failures (rvol <= prev_rvol or NaN)
+    for pr, cr in ((0.80, 0.75), (0.80, 0.80), (0.80, float("nan"))):
+        assert (
+            SetupStateMachine(cfg_pb).evaluate_bar(replace(pb_ctx, prev_rvol_5m=pr, rvol_5m=cr))
+            == ()
+        )
+
+    # Part C: 4-site vwap_pullback_cooldown_bars=6 (30m on 5m bars) lifecycle
+    cfg_cd_defer = replace(
+        cfg_pb,
+        call_setup_b_pullback_require_volume_dryup=False,
+        vwap_pullback_cooldown_bars=6,
+        defer_vwap_pullback_latch_until_accepted=True,
+    )
+    sm_def = SetupStateMachine(cfg_cd_defer)
+    s_1000 = sm_def.evaluate_bar(replace(pb_ctx, bar_timestamp_et=_ts("2026-06-16 10:00:00")))
+    assert len(s_1000) == 1
+    # Unaccepted emission does NOT latch
+    s_1005 = sm_def.evaluate_bar(replace(pb_ctx, bar_timestamp_et=_ts("2026-06-16 10:05:00")))
+    assert len(s_1005) == 1
+    sm_def.mark_signal_accepted(s_1005[0], "2026-06-16")
+    assert (
+        sm_def.evaluate_bar(replace(pb_ctx, bar_timestamp_et=_ts("2026-06-16 10:30:00"))) == ()
+    )
+    assert (
+        len(sm_def.evaluate_bar(replace(pb_ctx, bar_timestamp_et=_ts("2026-06-16 10:35:00"))))
+        == 1
+    )
+
+    cfg_cd_imm = replace(cfg_cd_defer, defer_vwap_pullback_latch_until_accepted=False)
+    sm_imm = SetupStateMachine(cfg_cd_imm)
+    assert (
+        len(sm_imm.evaluate_bar(replace(pb_ctx, bar_timestamp_et=_ts("2026-06-16 10:00:00"))))
+        == 1
+    )
+    assert (
+        sm_imm.evaluate_bar(replace(pb_ctx, bar_timestamp_et=_ts("2026-06-16 10:25:00"))) == ()
+    )
+    assert (
+        len(sm_imm.evaluate_bar(replace(pb_ctx, bar_timestamp_et=_ts("2026-06-16 10:30:00"))))
+        == 1
+    )
+
+    # reset_session("SPY") clears SPY only; reset_session(None) clears all
+    sm_rs = SetupStateMachine(cfg_cd_imm)
+    assert (
+        len(
+            sm_rs.evaluate_bar(
+                replace(pb_ctx, symbol="SPY", bar_timestamp_et=_ts("2026-06-16 10:00:00"))
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            sm_rs.evaluate_bar(
+                replace(pb_ctx, symbol="QQQ", bar_timestamp_et=_ts("2026-06-16 10:00:00"))
+            )
+        )
+        == 1
+    )
+    sm_rs.reset_session("SPY")
+    assert (
+        len(
+            sm_rs.evaluate_bar(
+                replace(pb_ctx, symbol="SPY", bar_timestamp_et=_ts("2026-06-16 10:10:00"))
+            )
+        )
+        == 1
+    )
+    assert (
+        sm_rs.evaluate_bar(
+            replace(pb_ctx, symbol="QQQ", bar_timestamp_et=_ts("2026-06-16 10:10:00"))
+        )
+        == ()
+    )
+    sm_rs.reset_session(None)
+    assert (
+        len(
+            sm_rs.evaluate_bar(
+                replace(pb_ctx, symbol="QQQ", bar_timestamp_et=_ts("2026-06-16 10:10:00"))
+            )
+        )
+        == 1
+    )
+
+    # Evaluating with enable_call_setup_b=False pops sym from both cooldown dicts
+    assert (
+        len(
+            sm_rs.evaluate_bar(
+                replace(pb_ctx, symbol="SPY", bar_timestamp_et=_ts("2026-06-16 10:10:00"))
+            )
+        )
+        == 1
+    )
+    sm_rs.config = replace(cfg_cd_imm, enable_call_setup_b=False)
+    assert "SPY" in sm_rs._vwap_pullback_last_ts
+    assert "SPY" in sm_rs._vwap_pullback_fired_session
+    assert "QQQ" in sm_rs._vwap_pullback_last_ts
+    sm_rs.evaluate_bar(replace(pb_ctx, symbol="SPY", bar_timestamp_et=_ts("2026-06-16 10:15:00")))
+    assert "SPY" not in sm_rs._vwap_pullback_last_ts
+    assert "SPY" not in sm_rs._vwap_pullback_fired_session
+    assert "QQQ" in sm_rs._vwap_pullback_last_ts
+    assert "QQQ" in sm_rs._vwap_pullback_fired_session
+
+
+def test_wave8b_m4_put_setup_b_retest_dryup_and_call_setup_a_hammer() -> None:
+    """M4: PUT_SETUP_B retest dry-up disjuncts + CALL_SETUP_A sweep RVOL & stopping hammer."""
+    # Part A: PUT_SETUP_B retest volume dry-up (Phase 1 break_rvol=1.80)
+    cfg_pb = Layer2Config(
+        enable_put_setup_a=False,
+        enable_put_setup_b=True,
+        enable_call_setup_a=False,
+        enable_call_setup_b=False,
+        put_setup_b_require_retest_volume_dryup=True,
+    )
+    break_ctx = _w8b_closed_bar_ctx(
+        ts="2026-06-16 10:00:00",
+        open_5m=100.10,
+        high_5m=100.15,
+        low_5m=99.60,
+        close_5m=99.70,
+        prev_close_5m=100.20,
+        rvol_5m=1.80,
+        intraday_vwap=100.50,
+        vwap_plus2=102.0,
+        vwap_minus2=98.0,
+        pdl=100.0,
+    )
+    retest_ctx = _w8b_closed_bar_ctx(
+        ts="2026-06-16 10:05:00",
+        open_5m=99.90,
+        high_5m=99.95,
+        low_5m=99.65,
+        close_5m=99.75,
+        prev_close_5m=99.70,
+        intraday_vwap=100.50,
+        vwap_plus2=102.0,
+        vwap_minus2=98.0,
+        pdl=100.0,
+    )
+
+    for prev_r, cur_r, should_fire in (
+        (1.20, 2.00, True),  # disjunct 1 alone
+        (2.00, 1.20, True),  # disjunct 2 alone
+        (None, 1.20, True),  # disjunct 2 with prev_rvol=None
+        (2.00, 1.90, False),  # both fail
+        (1.80, 1.80, False),  # exact equality fails
+    ):
+        sm = SetupStateMachine(cfg_pb)
+        assert sm.evaluate_bar(break_ctx) == ()
+        assert sm._pending_breakdowns[("SPY", "PDL")].break_rvol == pytest.approx(1.80)
+        sigs = sm.evaluate_bar(replace(retest_ctx, prev_rvol_5m=prev_r, rvol_5m=cur_r))
+        if should_fire:
+            assert len(sigs) == 1
+            assert sigs[0].setup_type == "PUT_SETUP_B"
+        else:
+            assert sigs == ()
+
+    # NaN break_rvol fails dry-up check
+    sm_nan = SetupStateMachine(cfg_pb)
+    sm_nan._pending_breakdowns[("SPY", "PDL")] = _PendingBreakdown(
+        level_name="PDL", level_price=100.0, bars_elapsed=0, break_rvol=float("nan")
+    )
+    assert sm_nan.evaluate_bar(replace(retest_ctx, prev_rvol_5m=1.0, rvol_5m=1.0)) == ()
+
+    # Part B: CALL_SETUP_A sweep_min_rvol=1.30
+    cfg_sw = Layer2Config(
+        enable_put_setup_a=False,
+        enable_put_setup_b=False,
+        enable_call_setup_a=True,
+        enable_call_setup_b=False,
+        call_setup_a_sweep_min_rvol=1.30,
+    )
+    sweep_ctx = _w8b_closed_bar_ctx(
+        ts="2026-06-16 10:00:00",
+        open_5m=100.05,
+        high_5m=100.10,
+        low_5m=99.80,
+        close_5m=99.90,
+        intraday_vwap=100.20,
+        vwap_plus2=102.0,
+        vwap_minus2=98.0,
+        pdl=100.0,
+        paired_spot=501.0,
+        paired_vwap=500.0,
+        vix_close=15.0,
+        vix_vwap=16.0,
+        tick_close=500.0,
+    )
+    reclaim_ctx = replace(
+        sweep_ctx,
+        bar_timestamp_et=_ts("2026-06-16 10:05:00"),
+        open_5m=99.95,
+        high_5m=100.50,
+        low_5m=99.90,
+        close_5m=100.40,
+        rvol_5m=1.25,
+    )
+    for bad_sw_rvol in (1.29, float("nan")):
+        sm_sw = SetupStateMachine(cfg_sw)
+        assert sm_sw.evaluate_bar(replace(sweep_ctx, rvol_5m=bad_sw_rvol)) == ()
+        assert ("SPY", "PDL") not in sm_sw._recent_sweeps
+    sm_sw_ok = SetupStateMachine(cfg_sw)
+    assert sm_sw_ok.evaluate_bar(replace(sweep_ctx, rvol_5m=1.30)) == ()
+    assert ("SPY", "PDL") in sm_sw_ok._recent_sweeps
+    rec_sigs = sm_sw_ok.evaluate_bar(reclaim_ctx)
+    assert len(rec_sigs) == 1
+    assert rec_sigs[0].setup_type == "CALL_SETUP_A"
+
+    # Stopping hammer (6 orthogonal guards + invalidation formula + sweep pop)
+    cfg_hm = replace(
+        cfg_sw,
+        enable_call_setup_a_stopping_hammer=True,
+        call_setup_a_hammer_min_lower_wick=0.55,
+        call_setup_a_hammer_min_clv=0.65,
+        call_setup_a_hammer_min_rvol=1.50,
+        rvol_reclaim_min=5.0,
+    )
+    hm_ctx = _w8b_closed_bar_ctx(
+        ts="2026-06-16 10:10:00",
+        open_5m=100.15,
+        high_5m=100.30,
+        low_5m=99.80,
+        close_5m=100.25,
+        intraday_vwap=100.10,
+        vwap_plus2=102.0,
+        vwap_minus2=98.0,
+        pdl=100.0,
+        paired_spot=501.0,
+        paired_vwap=500.0,
+        vix_close=15.0,
+        vix_vwap=16.0,
+        tick_close=500.0,
+        lower_wick_ratio_5m=0.55,
+        clv_5m=0.65,
+        rvol_5m=1.50,
+    )
+    sm_hm = SetupStateMachine(cfg_hm)
+    sm_hm._recent_sweeps[("SPY", "PDL")] = _RecentSweep(
+        level_name="PDL", level_price=100.0, bars_elapsed=0
+    )
+    hm_sigs = sm_hm.evaluate_bar(hm_ctx)
+    assert len(hm_sigs) == 1
+    assert hm_sigs[0].setup_type == "CALL_SETUP_A"
+    assert hm_sigs[0].chart_invalidation_level == pytest.approx(
+        max(100.0 - sm_hm._stop_buffer("PDL", 100.25), 100.10)
+    )
+    assert ("SPY", "PDL") not in sm_hm._recent_sweeps
+
+    # Also verify invalidation when pdl - stop_buffer > intraday_vwap
+    hm_sigs_lvl = SetupStateMachine(cfg_hm).evaluate_bar(replace(hm_ctx, intraday_vwap=98.50))
+    assert len(hm_sigs_lvl) == 1
+    assert hm_sigs_lvl[0].chart_invalidation_level == pytest.approx(
+        100.0 - sm_hm._stop_buffer("PDL", 100.25)
+    )
+
+    # Flip all 6 hammer guards one by one
+    bad_hm_overrides: list[dict[str, Any]] = [
+        {"low_5m": 100.00},
+        {"close_5m": 100.00, "intraday_vwap": 99.90},
+        {"close_5m": 100.10, "primary_reclaim_pivot": 99.0},
+        {"intraday_vwap": float("nan"), "primary_reclaim_pivot": 99.0},
+        {"lower_wick_ratio_5m": 0.54},
+        {"lower_wick_ratio_5m": None},
+        {"lower_wick_ratio_5m": float("nan")},
+        {"clv_5m": 0.64},
+        {"clv_5m": None},
+        {"clv_5m": float("nan")},
+        {"rvol_5m": 1.49},
+        {"rvol_5m": float("nan")},
+    ]
+    for ov in bad_hm_overrides:
+        assert SetupStateMachine(cfg_hm).evaluate_bar(replace(hm_ctx, **ov)) == ()
+
+
+def test_wave8b_m5_vpa_climax_lock_anomaly_scratch_runner_lock_ceiling_and_precedence() -> None:
+    """M5: Climax lock, anomaly scratch, RUNNER_LOCK ceiling, precedence & runner replay."""
+    entry_ts = _ts("2026-06-16 10:00:00")
+    eval_ts = _ts("2026-06-16 10:15:00")
+    exp_d = date(2026, 6, 17)
+
+    def _mk_pos(
+        *,
+        direction: str = "PUT",
+        short_strike: float | None = None,
+        entry_structure: str | None = "long_option",
+        initial_contracts: int = 2,
+        remaining_contracts: int = 1,
+        t1_done: bool = True,
+        breakeven_stop_active: bool = False,
+        profit_ratchet_active: bool = False,
+        runner_lock_active: bool = False,
+        locked_short_credit_per_share: float = 0.0,
+        chart_invalidation_level: float = 110.0,
+        max_hold_minutes: int | None = 360,
+        dte_trading_at_entry: int = 1,
+    ) -> OpenOptionPosition:
+        right: OptionRight = "P" if direction == "PUT" else "C"
+        return OpenOptionPosition(
+            trade_id="T_W8B",
+            symbol="SPY",
+            vehicle="SPY",
+            direction=cast(Any, direction),
+            entry_timestamp_et=entry_ts,
+            dte_at_entry=1,
+            right=right,
+            long_strike=100.0,
+            short_strike=short_strike,
+            expiration=exp_d,
+            entry_fill_price=1.00,
+            initial_contracts=initial_contracts,
+            remaining_contracts=remaining_contracts,
+            chart_invalidation_level=chart_invalidation_level,
+            t1_price=98.0 if direction == "PUT" else 102.0,
+            t2_price=96.0 if direction == "PUT" else 104.0,
+            t1_done=t1_done,
+            breakeven_stop_active=breakeven_stop_active,
+            profit_ratchet_active=profit_ratchet_active,
+            runner_lock_active=runner_lock_active,
+            locked_short_credit_per_share=locked_short_credit_per_share,
+            max_hold_minutes=max_hold_minutes,
+            dte_trading_at_entry=dte_trading_at_entry,
+            entry_structure=cast(Any, entry_structure),
+        )
+
+    cfg_vpa = RiskLimitsConfig(
+        enable_vpa_climax_profit_lock=True,
+        vpa_climax_min_gain_pct=0.28,
+        vpa_climax_min_rvol=1.60,
+        vpa_climax_reversal_wick_min=0.50,
+        vpa_climax_stall_max_spread_ratio=0.65,
+        enable_vpa_anomaly_scratch=True,
+        vpa_scratch_max_elapsed_minutes=20.0,
+        vpa_scratch_min_loss_pct=-0.06,
+        vpa_scratch_min_rvol=1.50,
+        stop_marketable_limit_offset=0.02,
+    )
+
+    # 4 VPA_CLIMAX_PROFIT_LOCK direction x branch paths
+    climax_cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "PUT",
+            {
+                "bar_5m_lower_wick_ratio": 0.50,
+                "bar_5m_clv": 0.60,
+                "bar_5m_spread_ratio": 0.90,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.9,
+            },
+        ),
+        (
+            "PUT",
+            {
+                "bar_5m_lower_wick_ratio": 0.20,
+                "bar_5m_clv": 0.50,
+                "bar_5m_spread_ratio": 0.65,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.1,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_upper_wick_ratio": 0.50,
+                "bar_5m_clv": 0.40,
+                "bar_5m_spread_ratio": 0.90,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.1,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_upper_wick_ratio": 0.20,
+                "bar_5m_clv": 0.50,
+                "bar_5m_spread_ratio": 0.65,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.9,
+            },
+        ),
+    ]
+    for direction, kw in climax_cases:
+        inv = 110.0 if direction == "PUT" else 90.0
+        dec = evaluate_three_layer_stops(
+            _mk_pos(direction=direction, chart_invalidation_level=inv),
+            as_of_et=eval_ts,
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_rvol=1.60,
+            **kw,
+        )
+        assert dec.triggered is True
+        assert dec.layer == "VPA_CLIMAX_PROFIT_LOCK"
+        assert dec.is_full_stop is False
+        assert dec.exit_limit_price == pytest.approx(1.31)
+
+    # Climax sub-guard failures (including spot == open NOT triggering stall)
+    climax_fail_cases: list[tuple[str, dict[str, Any]]] = [
+        ("PUT", {"bar_5m_lower_wick_ratio": 0.49, "bar_5m_clv": 0.60, "bar_5m_spread_ratio": 0.9}),
+        ("PUT", {"bar_5m_lower_wick_ratio": 0.55, "bar_5m_clv": 0.59, "bar_5m_spread_ratio": 0.9}),
+        (
+            "PUT",
+            {
+                "bar_5m_lower_wick_ratio": 0.2,
+                "bar_5m_clv": 0.5,
+                "bar_5m_spread_ratio": 0.66,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.1,
+            },
+        ),
+        (
+            "PUT",
+            {
+                "bar_5m_lower_wick_ratio": 0.2,
+                "bar_5m_clv": 0.5,
+                "bar_5m_spread_ratio": 0.5,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.0,
+            },
+        ),
+        ("CALL", {"bar_5m_upper_wick_ratio": 0.49, "bar_5m_clv": 0.40, "bar_5m_spread_ratio": 0.9}),
+        ("CALL", {"bar_5m_upper_wick_ratio": 0.55, "bar_5m_clv": 0.41, "bar_5m_spread_ratio": 0.9}),
+        (
+            "CALL",
+            {
+                "bar_5m_upper_wick_ratio": 0.2,
+                "bar_5m_clv": 0.5,
+                "bar_5m_spread_ratio": 0.66,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.9,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_upper_wick_ratio": 0.2,
+                "bar_5m_clv": 0.5,
+                "bar_5m_spread_ratio": 0.5,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.0,
+            },
+        ),
+    ]
+    for direction, kw in climax_fail_cases:
+        inv = 110.0 if direction == "PUT" else 90.0
+        dec = evaluate_three_layer_stops(
+            _mk_pos(direction=direction, chart_invalidation_level=inv),
+            as_of_et=eval_ts,
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_rvol=1.60,
+            **kw,
+        )
+        assert dec.layer == "NONE"
+
+    # Sub-threshold / missing RVOL & exact gain-boundary checks on VPA_CLIMAX_PROFIT_LOCK
+    for direction in ("PUT", "CALL"):
+        inv = 110.0 if direction == "PUT" else 90.0
+        valid_climax_wick_kw: dict[str, Any] = (
+            {
+                "bar_5m_lower_wick_ratio": 0.50,
+                "bar_5m_clv": 0.60,
+                "bar_5m_spread_ratio": 0.90,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.9,
+            }
+            if direction == "PUT"
+            else {
+                "bar_5m_upper_wick_ratio": 0.50,
+                "bar_5m_clv": 0.40,
+                "bar_5m_spread_ratio": 0.90,
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.1,
+            }
+        )
+        for bad_rvol in (1.59, None, float("nan")):
+            assert (
+                evaluate_three_layer_stops(
+                    _mk_pos(direction=direction, chart_invalidation_level=inv),
+                    as_of_et=eval_ts,
+                    current_mark_mid=1.35,
+                    current_bid=1.33,
+                    is_5m_bar_close=True,
+                    config=cfg_vpa,
+                    bar_5m_rvol=bad_rvol,
+                    **valid_climax_wick_kw,
+                ).layer
+                == "NONE"
+            )
+        assert (
+            evaluate_three_layer_stops(
+                _mk_pos(direction=direction, chart_invalidation_level=inv),
+                as_of_et=eval_ts,
+                current_mark_mid=1.28,
+                current_bid=1.26,
+                is_5m_bar_close=True,
+                config=cfg_vpa,
+                bar_5m_rvol=1.60,
+                **valid_climax_wick_kw,
+            ).layer
+            == "VPA_CLIMAX_PROFIT_LOCK"
+        )
+        assert (
+            evaluate_three_layer_stops(
+                _mk_pos(direction=direction, chart_invalidation_level=inv),
+                as_of_et=eval_ts,
+                current_mark_mid=1.27,
+                current_bid=1.25,
+                is_5m_bar_close=True,
+                config=cfg_vpa,
+                bar_5m_rvol=1.60,
+                **valid_climax_wick_kw,
+            ).layer
+            == "NONE"
+        )
+
+    # RUNNER_LOCK ceiling guard (single-leg PUT 0.60, CALL 0.45; debit spread still fires)
+    for direction, below_m, at_m in (("PUT", 1.59, 1.60), ("CALL", 1.44, 1.45)):
+        inv = 110.0 if direction == "PUT" else 90.0
+        kw_rl: dict[str, Any] = (
+            {"bar_5m_lower_wick_ratio": 0.55, "bar_5m_clv": 0.65}
+            if direction == "PUT"
+            else {"bar_5m_upper_wick_ratio": 0.55, "bar_5m_clv": 0.35}
+        )
+        d_below = evaluate_three_layer_stops(
+            _mk_pos(direction=direction, chart_invalidation_level=inv),
+            as_of_et=eval_ts,
+            current_mark_mid=below_m,
+            current_bid=below_m - 0.02,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_rvol=1.80,
+            **kw_rl,
+        )
+        d_at = evaluate_three_layer_stops(
+            _mk_pos(direction=direction, chart_invalidation_level=inv),
+            as_of_et=eval_ts,
+            current_mark_mid=at_m,
+            current_bid=at_m - 0.02,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_rvol=1.80,
+            **kw_rl,
+        )
+        assert d_below.layer == "VPA_CLIMAX_PROFIT_LOCK"
+        assert d_at.layer == "NONE"
+
+    for direction in ("PUT", "CALL"):
+        inv = 110.0 if direction == "PUT" else 90.0
+        kw_ds: dict[str, Any] = (
+            {"bar_5m_lower_wick_ratio": 0.55, "bar_5m_clv": 0.65}
+            if direction == "PUT"
+            else {"bar_5m_upper_wick_ratio": 0.55, "bar_5m_clv": 0.35}
+        )
+        d_ds = evaluate_three_layer_stops(
+            _mk_pos(
+                direction=direction,
+                short_strike=95.0 if direction == "PUT" else 105.0,
+                entry_structure="debit_spread",
+                runner_lock_active=False,
+                chart_invalidation_level=inv,
+            ),
+            as_of_et=eval_ts,
+            current_mark_mid=1.65,
+            current_bid=1.63,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_rvol=1.80,
+            **kw_ds,
+        )
+        assert d_ds.layer == "VPA_CLIMAX_PROFIT_LOCK"
+
+    # 4 VPA_ANOMALY_SCRATCH direction x branch paths
+    scratch_cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "PUT",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.2,
+                "bar_5m_clv": 0.70,
+                "bar_5m_lower_wick_ratio": 0.45,
+                "bar_5m_rvol": 1.50,
+                "prev_5m_rvol": 1.50,
+            },
+        ),
+        (
+            "PUT",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.2,
+                "bar_5m_clv": 0.70,
+                "bar_5m_lower_wick_ratio": 0.20,
+                "bar_5m_rvol": 1.51,
+                "prev_5m_rvol": 1.50,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.8,
+                "bar_5m_clv": 0.30,
+                "bar_5m_upper_wick_ratio": 0.45,
+                "bar_5m_rvol": 1.50,
+                "prev_5m_rvol": 1.50,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.8,
+                "bar_5m_clv": 0.30,
+                "bar_5m_upper_wick_ratio": 0.20,
+                "bar_5m_rvol": 1.51,
+                "prev_5m_rvol": 1.50,
+            },
+        ),
+    ]
+    for direction, kw in scratch_cases:
+        inv = 110.0 if direction == "PUT" else 90.0
+        dec = evaluate_three_layer_stops(
+            _mk_pos(direction=direction, t1_done=False, chart_invalidation_level=inv),
+            as_of_et=eval_ts,
+            current_mark_mid=0.92,
+            current_bid=0.90,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            **kw,
+        )
+        assert dec.triggered is True
+        assert dec.layer == "VPA_ANOMALY_SCRATCH"
+        assert dec.is_full_stop is False
+        assert dec.exit_limit_price == pytest.approx(0.88)
+
+    # Anomaly scratch sub-guard failures
+    scratch_fails: list[tuple[str, dict[str, Any]]] = [
+        (
+            "PUT",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.0,
+                "bar_5m_clv": 0.75,
+                "bar_5m_lower_wick_ratio": 0.50,
+                "bar_5m_rvol": 1.8,
+                "prev_5m_rvol": 1.0,
+            },
+        ),
+        (
+            "PUT",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.2,
+                "bar_5m_clv": 0.69,
+                "bar_5m_lower_wick_ratio": 0.50,
+                "bar_5m_rvol": 1.8,
+                "prev_5m_rvol": 1.0,
+            },
+        ),
+        (
+            "PUT",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.2,
+                "bar_5m_clv": 0.75,
+                "bar_5m_lower_wick_ratio": 0.44,
+                "bar_5m_rvol": 1.50,
+                "prev_5m_rvol": 1.50,
+            },
+        ),
+        (
+            "PUT",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.2,
+                "bar_5m_clv": 0.75,
+                "bar_5m_lower_wick_ratio": 0.44,
+                "bar_5m_rvol": 1.50,
+                "prev_5m_rvol": None,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.8,
+                "bar_5m_clv": 0.31,
+                "bar_5m_upper_wick_ratio": 0.50,
+                "bar_5m_rvol": 1.8,
+                "prev_5m_rvol": 1.0,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.8,
+                "bar_5m_clv": 0.25,
+                "bar_5m_upper_wick_ratio": 0.44,
+                "bar_5m_rvol": 1.50,
+                "prev_5m_rvol": 1.50,
+            },
+        ),
+        (
+            "CALL",
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.8,
+                "bar_5m_clv": 0.25,
+                "bar_5m_upper_wick_ratio": 0.44,
+                "bar_5m_rvol": 1.50,
+                "prev_5m_rvol": None,
+            },
+        ),
+    ]
+    for direction, kw in scratch_fails:
+        inv = 110.0 if direction == "PUT" else 90.0
+        dec = evaluate_three_layer_stops(
+            _mk_pos(direction=direction, t1_done=False, chart_invalidation_level=inv),
+            as_of_et=eval_ts,
+            current_mark_mid=0.92,
+            current_bid=0.90,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            **kw,
+        )
+        assert dec.layer == "NONE"
+
+    # Sub-threshold / missing RVOL & exact time/loss-boundary checks on VPA_ANOMALY_SCRATCH
+    for direction in ("PUT", "CALL"):
+        inv = 110.0 if direction == "PUT" else 90.0
+        valid_scratch_wick_kw: dict[str, Any] = (
+            {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 100.2,
+                "bar_5m_clv": 0.70,
+                "bar_5m_lower_wick_ratio": 0.45,
+                "prev_5m_rvol": 1.50,
+            }
+            if direction == "PUT"
+            else {
+                "bar_5m_open": 100.0,
+                "spot_5m_close": 99.8,
+                "bar_5m_clv": 0.30,
+                "bar_5m_upper_wick_ratio": 0.45,
+                "prev_5m_rvol": 1.50,
+            }
+        )
+        for bad_rvol in (1.49, None, float("nan")):
+            assert (
+                evaluate_three_layer_stops(
+                    _mk_pos(direction=direction, t1_done=False, chart_invalidation_level=inv),
+                    as_of_et=eval_ts,
+                    current_mark_mid=0.92,
+                    current_bid=0.90,
+                    is_5m_bar_close=True,
+                    config=cfg_vpa,
+                    bar_5m_rvol=bad_rvol,
+                    **valid_scratch_wick_kw,
+                ).layer
+                == "NONE"
+            )
+        assert (
+            evaluate_three_layer_stops(
+                _mk_pos(direction=direction, t1_done=False, chart_invalidation_level=inv),
+                as_of_et=_ts("2026-06-16 10:20:00"),
+                current_mark_mid=0.94,
+                current_bid=0.92,
+                is_5m_bar_close=True,
+                config=cfg_vpa,
+                bar_5m_rvol=1.50,
+                **valid_scratch_wick_kw,
+            ).layer
+            == "VPA_ANOMALY_SCRATCH"
+        )
+        assert (
+            evaluate_three_layer_stops(
+                _mk_pos(direction=direction, t1_done=False, chart_invalidation_level=inv),
+                as_of_et=_ts("2026-06-16 10:21:00"),
+                current_mark_mid=0.94,
+                current_bid=0.92,
+                is_5m_bar_close=True,
+                config=cfg_vpa,
+                bar_5m_rvol=1.50,
+                **valid_scratch_wick_kw,
+            ).layer
+            == "NONE"
+        )
+
+    # Precedence: hard/BE/ratchet/chart/daily_trend win over VPA; VPA wins over EOD/time/max_hold
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=False),
+            as_of_et=eval_ts,
+            current_mark_mid=0.70,
+            current_bid=0.68,
+            spot_5m_close=100.2,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_open=100.0,
+            bar_5m_clv=0.80,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "HARD_PREMIUM_STOP"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=False, breakeven_stop_active=True),
+            as_of_et=eval_ts,
+            current_mark_mid=0.92,
+            current_bid=0.90,
+            spot_5m_close=100.2,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_open=100.0,
+            bar_5m_clv=0.80,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "BREAKEVEN_STOP"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(initial_contracts=1, t1_done=True, profit_ratchet_active=True),
+            as_of_et=eval_ts,
+            current_mark_mid=1.28,
+            current_bid=1.26,
+            spot_5m_close=100.2,
+            is_5m_bar_close=True,
+            config=replace(
+                cfg_vpa,
+                single_contract_ratchet_arm_pct=0.40,
+                single_contract_ratchet_floor_pct=0.30,
+            ),
+            bar_5m_open=100.0,
+            bar_5m_clv=0.80,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "PROFIT_RATCHET_STOP"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=True, chart_invalidation_level=99.0),
+            as_of_et=eval_ts,
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_clv=0.65,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "CHART_STOP"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(
+                direction="CALL",
+                short_strike=105.0,
+                entry_structure="debit_spread",
+                dte_trading_at_entry=5,
+                chart_invalidation_level=90.0,
+                t1_done=True,
+            ),
+            as_of_et=_ts("2026-06-17 10:00:00"),
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=replace(cfg_vpa, exit_spreads_on_bull_trend_loss=True),
+            effective_daily_bias="BEARISH",
+            bar_5m_upper_wick_ratio=0.55,
+            bar_5m_clv=0.35,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "DAILY_TREND_STOP"
+    )
+    # VPA wins over EOD_UNLOCKED_FLATTEN, TIME_STOP, and MAX_HOLD_FLATTEN
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=True, max_hold_minutes=5),
+            as_of_et=_ts("2026-06-16 15:50:00"),
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=replace(cfg_vpa, eod_unlocked_flatten_mode="ALL"),
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_clv=0.65,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "VPA_CLIMAX_PROFIT_LOCK"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=False, max_hold_minutes=5),
+            as_of_et=eval_ts,
+            current_mark_mid=0.92,
+            current_bid=0.90,
+            spot_5m_close=100.2,
+            is_5m_bar_close=True,
+            config=replace(cfg_vpa, put_time_stop_minutes=5.0, put_time_stop_mfe_min_pct=0.50),
+            bar_5m_open=100.0,
+            bar_5m_clv=0.80,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "VPA_ANOMALY_SCRATCH"
+    )
+
+    # Negative scope guards
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=True),
+            as_of_et=eval_ts,
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=False,
+            config=cfg_vpa,
+            bar_5m_lower_wick_ratio=0.60,
+            bar_5m_clv=0.70,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=True),
+            as_of_et=entry_ts,
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_lower_wick_ratio=0.60,
+            bar_5m_clv=0.70,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(entry_structure="credit_spread", short_strike=95.0, t1_done=True),
+            as_of_et=eval_ts,
+            current_mark_mid=0.50,
+            current_bid=0.48,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_lower_wick_ratio=0.60,
+            bar_5m_clv=0.70,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(
+                t1_done=True,
+                short_strike=95.0,
+                runner_lock_active=True,
+                locked_short_credit_per_share=1.00,
+            ),
+            as_of_et=eval_ts,
+            current_mark_mid=0.35,
+            current_bid=0.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_lower_wick_ratio=0.60,
+            bar_5m_clv=0.70,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(remaining_contracts=2, t1_done=True),
+            as_of_et=eval_ts,
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_lower_wick_ratio=0.60,
+            bar_5m_clv=0.70,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(remaining_contracts=1, t1_done=False),
+            as_of_et=eval_ts,
+            current_mark_mid=1.35,
+            current_bid=1.33,
+            spot_5m_close=100.0,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_lower_wick_ratio=0.60,
+            bar_5m_clv=0.70,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=True),
+            as_of_et=eval_ts,
+            current_mark_mid=0.92,
+            current_bid=0.90,
+            spot_5m_close=100.2,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_open=100.0,
+            bar_5m_clv=0.80,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=False),
+            as_of_et=_ts("2026-06-16 10:25:00"),
+            current_mark_mid=0.92,
+            current_bid=0.90,
+            spot_5m_close=100.2,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_open=100.0,
+            bar_5m_clv=0.80,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+    assert (
+        evaluate_three_layer_stops(
+            _mk_pos(t1_done=False),
+            as_of_et=eval_ts,
+            current_mark_mid=0.95,
+            current_bid=0.93,
+            spot_5m_close=100.2,
+            is_5m_bar_close=True,
+            config=cfg_vpa,
+            bar_5m_open=100.0,
+            bar_5m_clv=0.80,
+            bar_5m_lower_wick_ratio=0.55,
+            bar_5m_rvol=2.0,
+        ).layer
+        == "NONE"
+    )
+
+    # End-to-end InstitutionalShortDteRunner replay for all 3 exits + 34-col schema check
+    assert len(fields(TradeTelemetryRecord)) == 34
+    r_days = [date(2026, 6, 15), date(2026, 6, 16), date(2026, 6, 17)]
+    exp_r = date(2026, 6, 19)
+
+    def _run_vpa_scenario(scenario: str) -> list[TradeTelemetryRecord]:
+        spy = _make_rth_bars(r_days, base_price=600.0, step_per_bar=0.0, volume=100_000.0)
+        qqq = _make_rth_bars(r_days, base_price=500.0, step_per_bar=0.0, volume=100_000.0)
+        vix = _make_rth_bars(r_days, base_price=18.0, step_per_bar=0.0, volume=0.0)
+        is_put = scenario == "put_climax_wick"
+        d3 = r_days[2]
+        ts_orb1 = _ts("2026-06-17 09:30:00")
+        ts_orb2 = _ts("2026-06-17 09:35:00")
+        ts_orb3 = _ts("2026-06-17 09:40:00")
+        ts_sig = _ts("2026-06-17 09:45:00")
+        ts_m1 = _ts("2026-06-17 09:50:00")
+        ts_m2 = _ts("2026-06-17 09:55:00")
+
+        if is_put:
+            # Ensure put alignment gate passes on 2026-06-17: VIX > VIX VWAP, QQQ < QQQ VWAP
+            vix.loc[ts_orb1, ["open", "high", "low", "close"]] = [17.0, 17.2, 16.8, 17.0]
+            qqq.loc[ts_orb1, ["open", "high", "low", "close"]] = [500.0, 500.2, 499.8, 500.0]
+            for hh, mm in ((9, 35), (9, 40), (9, 45), (9, 50), (9, 55), (10, 0), (10, 5), (10, 10)):
+                ts_k = to_et_timestamp(datetime.combine(d3, time(hh, mm, 0)))
+                vix.loc[ts_k, ["open", "high", "low", "close"]] = [19.0, 19.1, 18.9, 19.0]
+                qqq.loc[ts_k, ["open", "high", "low", "close"]] = [499.0, 499.2, 498.5, 498.6]
+            # Signal bar 09:45 (closes 09:50): PUT_SETUP_A lower-high rejection at VWAP
+            spy.loc[ts_orb1, ["open", "high", "low", "close"]] = [600.0, 600.5, 599.5, 600.1]
+            spy.loc[ts_orb2, ["open", "high", "low", "close"]] = [600.0, 600.5, 599.5, 600.1]
+            spy.loc[ts_orb3, ["open", "high", "low", "close"]] = [600.0, 600.4, 599.5, 600.1]
+            spy.loc[ts_sig, ["open", "high", "low", "close", "volume"]] = [
+                599.9, 600.0, 598.6, 598.8, 200_000.0
+            ]
+            # 09:50 (close 09:55) arms T1_BE (+0.30); 09:55 triggers lower-wick climax lock
+            spy.loc[ts_m1, ["open", "high", "low", "close", "volume"]] = [
+                598.8, 599.0, 598.3, 598.5, 100_000.0
+            ]
+            spy.loc[ts_m2, ["open", "high", "low", "close", "volume"]] = [
+                599.10, 599.30, 597.80, 599.00, 220_000.0
+            ]
+        else:
+            # Ensure call alignment gate passes on 2026-06-17: VIX < VIX VWAP, QQQ > VWAP
+            vix.loc[ts_orb1, ["open", "high", "low", "close"]] = [19.0, 19.2, 18.8, 19.0]
+            for hh, mm in ((9, 35), (9, 40), (9, 45), (9, 50), (9, 55), (10, 0), (10, 5), (10, 10)):
+                ts_k = to_et_timestamp(datetime.combine(d3, time(hh, mm, 0)))
+                vix.loc[ts_k, ["open", "high", "low", "close"]] = [17.0, 17.1, 16.9, 17.0]
+                qqq.loc[ts_k, ["open", "high", "low", "close"]] = [501.0, 501.5, 500.8, 501.4]
+            # Signal bar 09:45 (closes 09:50): CALL_SETUP_B VWAP pullback
+            spy.loc[ts_orb1, ["open", "high", "low", "close"]] = [600.0, 600.5, 599.2, 600.0]
+            spy.loc[ts_orb2, ["open", "high", "low", "close"]] = [600.0, 600.5, 599.5, 600.0]
+            spy.loc[ts_orb3, ["open", "high", "low", "close"]] = [600.0, 600.4, 599.5, 600.0]
+            spy.loc[ts_sig, ["open", "high", "low", "close", "volume"]] = [
+                600.1, 601.5, 600.0, 601.2, 200_000.0
+            ]
+            if scenario == "climax":
+                # 09:50 (close 09:55) arms T1_BE (+0.30); 09:55 (close 10:00) triggers climax lock
+                spy.loc[ts_m1, ["open", "high", "low", "close", "volume"]] = [
+                    601.2, 601.8, 601.1, 601.6, 100_000.0
+                ]
+                spy.loc[ts_m2, ["open", "high", "low", "close", "volume"]] = [
+                    601.5, 602.5, 601.0, 601.2, 220_000.0
+                ]
+            elif scenario == "climax_stall":
+                # 09:50 arms T1_BE; 09:55 narrow opposing stall (spread<=0.65, upper_wick<0.50)
+                spy.loc[ts_m1, ["open", "high", "low", "close", "volume"]] = [
+                    601.2, 601.8, 601.1, 601.6, 100_000.0
+                ]
+                spy.loc[ts_m2, ["open", "high", "low", "close", "volume"]] = [
+                    601.50, 601.52, 601.38, 601.40, 220_000.0
+                ]
+            elif scenario == "runner_lock":
+                # 09:50 arms T1_BE (+0.30); 09:55 jumps to +0.65 -> RUNNER_LOCK beats climax lock
+                spy.loc[ts_m1, ["open", "high", "low", "close", "volume"]] = [
+                    601.2, 601.8, 601.1, 601.6, 100_000.0
+                ]
+                spy.loc[ts_m2, ["open", "high", "low", "close", "volume"]] = [
+                    601.5, 602.5, 601.0, 601.2, 220_000.0
+                ]
+            else:
+                # 09:50 (close 09:55, 5m elapsed): adverse opposing bar at -0.10 -> anomaly scratch
+                spy.loc[ts_m1, ["open", "high", "low", "close", "volume"]] = [
+                    601.3, 601.5, 600.5, 600.6, 220_000.0
+                ]
+
+        class _VpaReplayPort:
+            def get_chain(
+                self,
+                underlying: str,
+                as_of_et: pd.Timestamp,
+                spot_price: float,
+                *,
+                causal_iv: float | None = None,
+                min_dte: int = 0,
+                max_dte: int = 60,
+            ) -> OptionChainSnapshot:
+                del causal_iv, min_dte, max_dte
+                ts_q = to_et_timestamp(as_of_et)
+                # Entry 09:50 -> 2.00; 09:55 -> 2.60 (climax/stall/put/rl) or 1.80 (scratch);
+                # 10:00 -> 2.70 (climax/stall/put) or 3.30 (runner_lock)
+                if ts_q <= _ts("2026-06-17 09:50:00"):
+                    long_mid = 2.00
+                    short_mid = 0.80
+                elif ts_q <= _ts("2026-06-17 09:55:00"):
+                    long_mid = (
+                        2.60
+                        if scenario in ("climax", "climax_stall", "put_climax_wick", "runner_lock")
+                        else 1.80
+                    )
+                    short_mid = 1.10
+                elif ts_q <= _ts("2026-06-17 10:00:00"):
+                    long_mid = 3.30 if scenario == "runner_lock" else 2.70
+                    short_mid = 2.20 if scenario == "runner_lock" else 1.20
+                else:
+                    long_mid = 2.00
+                    short_mid = 0.80
+                right_ch: OptionRight = "P" if is_put else "C"
+                long_delta = -0.60 if is_put else 0.60
+                short_strike_ch = 595.0 if is_put else 605.0
+                short_delta = -0.30 if is_put else 0.30
+                return OptionChainSnapshot(
+                    as_of_et=ts_q,
+                    underlying=underlying,
+                    spot_price=spot_price,
+                    contracts=(
+                        _make_contract(
+                            as_of_et=ts_q,
+                            underlying=underlying,
+                            spot=spot_price,
+                            expiration=exp_r,
+                            right=right_ch,
+                            strike=600.0,
+                            bid=round(long_mid - 0.01, 2),
+                            ask=round(long_mid + 0.01, 2),
+                            iv=0.20,
+                            delta=long_delta,
+                            oi=5000,
+                        ),
+                        _make_contract(
+                            as_of_et=ts_q,
+                            underlying=underlying,
+                            spot=spot_price,
+                            expiration=exp_r,
+                            right=right_ch,
+                            strike=short_strike_ch,
+                            bid=round(short_mid - 0.01, 2),
+                            ask=round(short_mid + 0.01, 2),
+                            iv=0.20,
+                            delta=short_delta,
+                            oi=5000,
+                        ),
+                    ),
+                )
+
+        cfg_rep = InstitutionalOptionsConfig(
+            account_equity=10_000.0,
+            daily_trend_bias="BEARISH" if is_put else "BULLISH",
+            primary_symbols=("SPY",),
+            macro_catalysts_et=(),
+            layer1=Layer1Config(
+                positive_gex_sizing_mult=1.0,
+                exempt_bull_trend_calls_from_positive_gex=not is_put,
+            ),
+            layer2=Layer2Config(
+                rvol_min_periods=2,
+                enable_put_setup_a=is_put,
+                enable_put_setup_b=False,
+                enable_call_setup_a=not is_put,
+                enable_call_setup_b=not is_put,
+                call_breadth_mode="CROSS_INDEX_IMPULSE",
+                call_impulse_min_ret_pct=0.0001,
+            ),
+            layer3=Layer3Config(
+                allow_high_iv_call_debit_spread=False,
+                allow_high_iv_put_debit_spread=False,
+            ),
+            risk=RiskLimitsConfig(
+                put_alloc_pct=0.025,
+                put_alloc_max_pct=0.030,
+                put_t1_gain_pct=0.20,
+                call_alloc_pct=0.025,
+                call_alloc_max_pct=0.030,
+                call_t1_gain_pct=0.20,
+                single_contract_t1_trail_be=True,
+                enable_vpa_climax_profit_lock=True,
+                vpa_climax_min_gain_pct=0.28,
+                vpa_climax_min_rvol=1.60,
+                vpa_climax_reversal_wick_min=0.50,
+                vpa_climax_stall_max_spread_ratio=0.65,
+                enable_vpa_anomaly_scratch=True,
+                vpa_scratch_max_elapsed_minutes=20.0,
+                vpa_scratch_min_loss_pct=-0.06,
+                vpa_scratch_min_rvol=1.50,
+            ),
+        )
+        res = InstitutionalShortDteRunner(cfg_rep, chain_port=_VpaReplayPort()).run(
+            {"SPY": spy, "QQQ": qqq}, vix_5m=vix, start_date="2026-06-17"
+        )
+        return res.telemetry_records
+
+    tel_climax = _run_vpa_scenario("climax")
+    assert len(tel_climax) >= 1
+    assert "VPA_CLIMAX_PROFIT_LOCK" in tel_climax[0].exit_reason
+    assert len(tel_climax[0].to_dict()) == 34
+
+    tel_climax_stall = _run_vpa_scenario("climax_stall")
+    assert len(tel_climax_stall) >= 1
+    assert "VPA_CLIMAX_PROFIT_LOCK" in tel_climax_stall[0].exit_reason
+    assert len(tel_climax_stall[0].to_dict()) == 34
+
+    tel_put_climax_wick = _run_vpa_scenario("put_climax_wick")
+    assert len(tel_put_climax_wick) >= 1
+    assert "VPA_CLIMAX_PROFIT_LOCK" in tel_put_climax_wick[0].exit_reason
+    assert len(tel_put_climax_wick[0].to_dict()) == 34
+
+    tel_scratch = _run_vpa_scenario("scratch")
+    assert len(tel_scratch) >= 1
+    assert "VPA_ANOMALY_SCRATCH" in tel_scratch[0].exit_reason
+    assert len(tel_scratch[0].to_dict()) == 34
+
+    tel_rl = _run_vpa_scenario("runner_lock")
+    assert len(tel_rl) >= 1
+    assert "RUNNER_LOCK" in tel_rl[0].exit_reason
+    assert "VPA_CLIMAX_PROFIT_LOCK" not in tel_rl[0].exit_reason
+
+
+def test_wave8b_m6_config_validation_and_legacy_backward_compat_oracle() -> None:
+    """M6: Validate all 26 Wave 8B fields + canonical W8A/W8B bit-identical replay oracle."""
+    bad_l2_fields: dict[str, tuple[Any, ...]] = {
+        "vpa_spread_lookback_bars": (True, False, 0, -1, 1.5, "20"),
+        "vpa_spread_min_periods": (True, False, 0, -1, 21, 1.5, "5"),
+        "enable_put_setup_a_vpa_upthrust": (1, 0, "true", None),
+        "put_setup_a_upthrust_min_upper_wick": (
+            True, 0.0, -0.1, 1.01, float("nan"), float("inf"), float("-inf"), "0.5",
+        ),
+        "put_setup_a_upthrust_max_clv": (
+            True, -0.01, 1.0, 1.5, float("nan"), float("inf"), float("-inf"), "0.35",
+        ),
+        "put_setup_a_upthrust_min_rvol": (
+            True, -0.01, float("nan"), float("inf"), float("-inf"), "1.25",
+        ),
+        "call_setup_b_orb_min_clv": (
+            True, 0.0, -0.1, 1.01, float("nan"), float("inf"), float("-inf"), "0.65",
+        ),
+        "call_setup_b_orb_min_spread_ratio": (
+            True, 0.0, -0.5, float("nan"), float("inf"), float("-inf"), "0.9",
+        ),
+        "call_setup_b_orb_max_upper_wick": (
+            True, -0.01, 1.0, 1.2, float("nan"), float("inf"), float("-inf"), "0.35",
+        ),
+        "call_setup_b_pullback_require_volume_dryup": (1, 0, "false", None),
+        "vwap_pullback_cooldown_bars": (True, False, 0, -1, 1.5, "6"),
+        "put_setup_b_require_retest_volume_dryup": (1, 0, "true", None),
+        "call_setup_a_sweep_min_rvol": (
+            True, -0.01, float("nan"), float("inf"), float("-inf"), "1.3",
+        ),
+        "enable_call_setup_a_stopping_hammer": (1, 0, "true", None),
+        "call_setup_a_hammer_min_lower_wick": (
+            True, 0.0, -0.1, 1.01, float("nan"), float("inf"), float("-inf"), "0.55",
+        ),
+        "call_setup_a_hammer_min_clv": (
+            True, 0.0, -0.1, 1.01, float("nan"), float("inf"), float("-inf"), "0.65",
+        ),
+        "call_setup_a_hammer_min_rvol": (
+            True, 0.0, -0.1, float("nan"), float("inf"), float("-inf"), "1.5",
+        ),
+    }
+    assert len(bad_l2_fields) == 17
+    for field_name, bad_vals in bad_l2_fields.items():
+        for bv in bad_vals:
+            payload: dict[str, Any] = (
+                {"vpa_spread_lookback_bars": bv, "vpa_spread_min_periods": 1}
+                if field_name == "vpa_spread_lookback_bars"
+                else {field_name: bv}
+            )
+            with pytest.raises(ValueError, match=rf"^{field_name}\b"):
+                Layer2Config(**cast(Any, payload))
+            with pytest.raises(ValueError, match=rf"^{field_name}\b"):
+                Layer2Config.from_dict(payload)
+
+    bad_risk_fields: dict[str, tuple[Any, ...]] = {
+        "enable_vpa_climax_profit_lock": (1, 0, "true", None),
+        "vpa_climax_min_gain_pct": (
+            True, 0.0, -0.1, 5.0, float("nan"), float("inf"), float("-inf"), "0.28",
+        ),
+        "vpa_climax_min_rvol": (
+            True, 0.0, -0.5, float("nan"), float("inf"), float("-inf"), "1.6",
+        ),
+        "vpa_climax_reversal_wick_min": (
+            True, 0.0, -0.1, 1.01, float("nan"), float("inf"), float("-inf"), "0.5",
+        ),
+        "vpa_climax_stall_max_spread_ratio": (
+            True, 0.0, -0.1, float("nan"), float("inf"), float("-inf"), "0.65",
+        ),
+        "enable_vpa_anomaly_scratch": (1, 0, "false", None),
+        "vpa_scratch_max_elapsed_minutes": (
+            True, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), "20",
+        ),
+        "vpa_scratch_min_loss_pct": (
+            True, -1.0, -1.5, 0.01, float("nan"), float("inf"), float("-inf"), "-0.06",
+        ),
+        "vpa_scratch_min_rvol": (
+            True, 0.0, -0.5, float("nan"), float("inf"), float("-inf"), "1.5",
+        ),
+    }
+    assert len(bad_risk_fields) == 9
+    for field_name, bad_vals in bad_risk_fields.items():
+        for bv in bad_vals:
+            with pytest.raises(ValueError, match=rf"^{field_name}\b"):
+                RiskLimitsConfig(**cast(Any, {field_name: bv}))
+            with pytest.raises(ValueError, match=rf"^{field_name}\b"):
+                RiskLimitsConfig.from_dict({field_name: bv})
+
+    # Round-trip to_dict() / from_dict() with non-default values across all 26 fields
+    non_def_cfg = InstitutionalOptionsConfig(
+        layer2=Layer2Config(
+            vpa_spread_lookback_bars=15,
+            vpa_spread_min_periods=4,
+            enable_put_setup_a_vpa_upthrust=True,
+            put_setup_a_upthrust_min_upper_wick=0.55,
+            put_setup_a_upthrust_max_clv=0.30,
+            put_setup_a_upthrust_min_rvol=1.40,
+            call_setup_b_orb_min_clv=0.68,
+            call_setup_b_orb_min_spread_ratio=0.95,
+            call_setup_b_orb_max_upper_wick=0.30,
+            call_setup_b_pullback_require_volume_dryup=True,
+            vwap_pullback_cooldown_bars=6,
+            put_setup_b_require_retest_volume_dryup=True,
+            call_setup_a_sweep_min_rvol=1.35,
+            enable_call_setup_a_stopping_hammer=True,
+            call_setup_a_hammer_min_lower_wick=0.60,
+            call_setup_a_hammer_min_clv=0.70,
+            call_setup_a_hammer_min_rvol=1.60,
+        ),
+        risk=RiskLimitsConfig(
+            enable_vpa_climax_profit_lock=True,
+            vpa_climax_min_gain_pct=0.32,
+            vpa_climax_min_rvol=1.75,
+            vpa_climax_reversal_wick_min=0.52,
+            vpa_climax_stall_max_spread_ratio=0.60,
+            enable_vpa_anomaly_scratch=True,
+            vpa_scratch_max_elapsed_minutes=15.0,
+            vpa_scratch_min_loss_pct=-0.08,
+            vpa_scratch_min_rvol=1.65,
+        ),
+    )
+    assert InstitutionalOptionsConfig.from_dict(non_def_cfg.to_dict()) == non_def_cfg
+
+    # Canonical read-only parity: W8A_C00 == W8B_C00 and W8A_C02 == W8B_C01
+    canon_cfg = InstitutionalOptionsConfig.from_json_file(
+        Path("outputs/canonical_tier13_short_dte.json")
+    )
+    w8a_canon = build_wave8a_hypothesis_grid(canon_cfg)
+    w8b_canon = build_wave8b_hypothesis_grid(canon_cfg)
+    assert w8a_canon[0].config == w8b_canon[0].config
+    assert w8a_canon[2].config == w8b_canon[1].config
+
+    # Deterministic multi-trade replay where W8A_C00 emits CALL_SETUP_B that W8A_C02 suppresses
+    days_m6 = [
+        date(2026, 6, 15),
+        date(2026, 6, 16),
+        date(2026, 6, 17),
+        date(2026, 6, 18),
+        date(2026, 6, 19),
+        date(2026, 6, 22),
+    ]
+    spy_m6 = _make_rth_bars(days_m6, base_price=600.0, step_per_bar=0.0, volume=100_000.0)
+    qqq_m6 = _make_rth_bars(days_m6, base_price=500.0, step_per_bar=0.0, volume=100_000.0)
+    vix_m6 = _make_rth_bars(days_m6, base_price=22.0, step_per_bar=0.0, volume=0.0)
+    tick_m6 = _make_rth_bars(days_m6, base_price=500.0, step_per_bar=0.0, volume=0.0)
+    breadth_m6 = _make_rth_bars(days_m6, base_price=200.0, step_per_bar=0.0, volume=100_000.0)
+
+    # Day 6 (2026-06-22): 09:45 CALL_SETUP_B ORB/VWAP pullback + 14:00 PUT_SETUP_A rejection
+    d6 = days_m6[-1]
+    vix_m6.loc[_ts("2026-06-22 09:30:00"), ["open", "high", "low", "close"]] = [
+        23.5, 23.6, 23.4, 23.5
+    ]
+    for hh, mm in ((9, 35), (9, 40), (9, 45), (9, 50), (9, 55), (10, 0), (10, 5)):
+        ts_k = to_et_timestamp(datetime.combine(d6, time(hh, mm, 0)))
+        vix_m6.loc[ts_k, ["open", "high", "low", "close"]] = [21.5, 21.6, 21.4, 21.5]
+        qqq_m6.loc[ts_k, ["open", "high", "low", "close"]] = [501.0, 501.4, 500.8, 501.3]
+        breadth_m6.loc[ts_k, ["open", "high", "low", "close"]] = [201.0, 201.5, 200.9, 201.4]
+    spy_m6.loc[_ts("2026-06-22 09:30:00"), ["open", "high", "low", "close"]] = [
+        600.0, 600.5, 599.2, 600.0
+    ]
+    spy_m6.loc[_ts("2026-06-22 09:35:00"), ["open", "high", "low", "close"]] = [
+        600.0, 600.5, 599.5, 600.0
+    ]
+    spy_m6.loc[_ts("2026-06-22 09:40:00"), ["open", "high", "low", "close"]] = [
+        600.0, 600.4, 599.5, 600.0
+    ]
+    spy_m6.loc[_ts("2026-06-22 09:45:00"), ["open", "high", "low", "close", "volume"]] = [
+        600.1, 601.5, 600.0, 601.2, 220_000.0
+    ]
+    # Afternoon PUT_SETUP_A setup at 14:00
+    for hh, mm in ((13, 55), (14, 0)):
+        ts_k = to_et_timestamp(datetime.combine(d6, time(hh, mm, 0)))
+        vix_m6.loc[ts_k, ["open", "high", "low", "close"]] = [24.0, 24.5, 23.8, 24.3]
+        qqq_m6.loc[ts_k, ["open", "high", "low", "close"]] = [498.5, 498.8, 498.0, 498.2]
+        tick_m6.loc[ts_k, ["open", "high", "low", "close"]] = [-500.0, -400.0, -600.0, -500.0]
+    spy_m6.loc[_ts("2026-06-22 13:55:00"), ["open", "high", "low", "close"]] = [
+        599.5, 600.2, 599.4, 600.1
+    ]
+    spy_m6.loc[_ts("2026-06-22 14:00:00"), ["open", "high", "low", "close", "volume"]] = [
+        600.1, 600.15, 599.1, 599.2, 200_000.0
+    ]
+
+    w8a_def = build_wave8a_hypothesis_grid(InstitutionalOptionsConfig())
+    w8b_def = build_wave8b_hypothesis_grid(InstitutionalOptionsConfig())
+
+    exp_m6 = date(2026, 6, 24)
+
+    class _CompatChainPort:
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts_q = to_et_timestamp(as_of_et)
+            c_strike = round(spot_price)
+            p_strike = round(spot_price)
+            return OptionChainSnapshot(
+                as_of_et=ts_q,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts_q,
+                        underlying=underlying,
+                        spot=spot_price,
+                        expiration=exp_m6,
+                        right="C",
+                        strike=c_strike,
+                        bid=1.79,
+                        ask=1.81,
+                        iv=0.22,
+                        delta=0.60,
+                        oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts_q,
+                        underlying=underlying,
+                        spot=spot_price,
+                        expiration=exp_m6,
+                        right="P",
+                        strike=p_strike,
+                        bid=1.79,
+                        ask=1.81,
+                        iv=0.22,
+                        delta=-0.52,
+                        oi=5000,
+                    ),
+                ),
+            )
+
+    def _run_compat(cfg: InstitutionalOptionsConfig) -> InstitutionalBacktestResult:
+        eff_cfg = replace(
+            cfg,
+            layer1=replace(
+                cfg.layer1,
+                block_calls_in_bear_trend=False,
+                exempt_bull_trend_calls_from_positive_gex=True,
+            ),
+        )
+        return InstitutionalShortDteRunner(eff_cfg, chain_port=_CompatChainPort()).run(
+            {"SPY": spy_m6, "QQQ": qqq_m6},
+            vix_5m=vix_m6,
+            tick_1m=tick_m6,
+            breadth_5m=breadth_m6,
+            start_date="2026-06-22",
+        )
+
+    res_a0 = _run_compat(w8a_def[0].config)
+    res_b0 = _run_compat(w8b_def[0].config)
+    res_a2 = _run_compat(w8a_def[2].config)
+    res_b1 = _run_compat(w8b_def[1].config)
+
+    assert len(res_a0.portfolio.trades) >= 1
+    assert any(r.setup_type == "CALL_SETUP_B" for r in res_a0.telemetry_records)
+    assert all(r.setup_type != "CALL_SETUP_B" for r in res_a2.telemetry_records)
+
+    assert res_a0.portfolio.trades == res_b0.portfolio.trades
+    assert res_a0.telemetry_records == res_b0.telemetry_records
+    pd.testing.assert_frame_equal(
+        res_a0.portfolio.equity_curve, res_b0.portfolio.equity_curve, check_exact=True
+    )
+    assert res_a2.portfolio.trades == res_b1.portfolio.trades
+    assert res_a2.telemetry_records == res_b1.telemetry_records
+    pd.testing.assert_frame_equal(
+        res_a2.portfolio.equity_curve, res_b1.portfolio.equity_curve, check_exact=True
+    )
+
+
+def test_wave8b_m7_wave8b_grid_12row_oracle_and_cli_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M7: Exact 12-row Wave 8B grid oracle on default & canonical cfg + --grid wave8b CLI."""
+    import json
+
+    from walk_forward_short_dte import main as wfa_cli_main
+
+    w8b_def = build_wave8b_hypothesis_grid(InstitutionalOptionsConfig())
+    canon_cfg = InstitutionalOptionsConfig.from_json_file(
+        Path("outputs/canonical_tier13_short_dte.json")
+    )
+    w8b_canon = build_wave8b_hypothesis_grid(canon_cfg)
+
+    expected_ids = [
+        "W8B_C00_w8ac00_10k_tier1_control",
+        "W8B_C01_w8ac02_no_call_b_control",
+        "W8B_C02_call_b_vpa_effort_filter",
+        "W8B_C03_put_a_vpa_upthrust",
+        "W8B_C04_retest_dryup_stopping_hammer",
+        "W8B_C05_vpa_entry_suite_full",
+        "W8B_C06_climax_profit_lock_only",
+        "W8B_C07_anomaly_scratch_only",
+        "W8B_C08_climax_lock_plus_scratch",
+        "W8B_C09_vpa_entries_plus_climax_lock",
+        "W8B_C10_vpa_full_post_pdt_reentry",
+        "W8B_C11_vpa_full_eod_all_stoprisk",
+    ]
+
+    # (call_b, upthrust, orb_clv, orb_sp, orb_uw, pb_dry, cd, put_b_dry, sw_rvol, hammer,
+    #  climax, scratch, eod_mode, sizing_mode, put_sr, call_sr, cap_pct)
+    expected_rows: tuple[
+        tuple[
+            bool, bool, float | None, float | None, float | None, bool, int | None,
+            bool, float, bool, bool, bool, str, str, float | None, float | None, float | None,
+        ],
+        ...,
+    ] = (
+        (
+            True, False, None, None, None, False, None, False, 0.0, False,
+            False, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            False, False, None, None, None, False, None, False, 0.0, False,
+            False, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            True, False, 0.65, 0.90, 0.35, True, None, False, 0.0, False,
+            False, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            False, True, None, None, None, False, None, False, 0.0, False,
+            False, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            False, False, None, None, None, False, None, True, 1.30, True,
+            False, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            True, True, 0.65, 0.90, 0.35, True, None, True, 1.30, True,
+            False, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            False, False, None, None, None, False, None, False, 0.0, False,
+            True, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            False, False, None, None, None, False, None, False, 0.0, False,
+            False, True, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            False, False, None, None, None, False, None, False, 0.0, False,
+            True, True, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            True, True, 0.65, 0.90, 0.35, True, None, True, 1.30, True,
+            True, False, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            True, True, 0.65, 0.90, 0.35, True, 6, True, 1.30, True,
+            True, True, "SELECTIVE", "NOTIONAL_ALLOC", None, None, None,
+        ),
+        (
+            True, True, 0.65, 0.90, 0.35, True, 6, True, 1.30, True,
+            True, True, "ALL", "STOP_RISK_PCT", 0.0125, 0.0110, 0.070,
+        ),
+    )
+
+    for grid in (w8b_def, w8b_canon):
+        assert len(grid) == 12
+        assert [c.candidate_id for c in grid] == expected_ids
+        assert [c.complexity_rank for c in grid] == list(range(12))
+        assert all(c.config.account_equity == pytest.approx(10_000.0) for c in grid)
+        assert all(c.config.layer3.allow_high_iv_put_debit_spread is True for c in grid)
+        for cand, exp_row in zip(grid, expected_rows, strict=True):
+            l2 = cand.config.layer2
+            rk = cand.config.risk
+            actual_row = (
+                l2.enable_call_setup_b,
+                l2.enable_put_setup_a_vpa_upthrust,
+                l2.call_setup_b_orb_min_clv,
+                l2.call_setup_b_orb_min_spread_ratio,
+                l2.call_setup_b_orb_max_upper_wick,
+                l2.call_setup_b_pullback_require_volume_dryup,
+                l2.vwap_pullback_cooldown_bars,
+                l2.put_setup_b_require_retest_volume_dryup,
+                l2.call_setup_a_sweep_min_rvol,
+                l2.enable_call_setup_a_stopping_hammer,
+                rk.enable_vpa_climax_profit_lock,
+                rk.enable_vpa_anomaly_scratch,
+                rk.eod_unlocked_flatten_mode,
+                rk.sizing_mode,
+                rk.put_stop_risk_pct,
+                rk.call_stop_risk_pct,
+                rk.max_position_notional_pct,
+            )
+            assert actual_row == exp_row
+
+    # Compact 2x3 monkeypatched --grid wave8b CLI smoke test
+    q_syn = (
+        QuarterSlice("Q1", "2026-06-15", "2026-06-16"),
+        QuarterSlice("Q2", "2026-06-17", "2026-06-18"),
+        QuarterSlice("Q3", "2026-06-19", "2026-06-22"),
+    )
+    all_d = [
+        date(2026, 6, 15), date(2026, 6, 16),
+        date(2026, 6, 17), date(2026, 6, 18),
+        date(2026, 6, 19), date(2026, 6, 22),
+    ]
+    spy_5m = _make_rth_bars(all_d, base_price=600.0, step_per_bar=0.02, volume=150_000.0)
+    qqq_5m = _make_rth_bars(all_d, base_price=500.0, step_per_bar=0.02, volume=150_000.0)
+    vix_5m = _make_rth_bars(all_d, base_price=16.5, step_per_bar=-0.01, volume=0.0)
+    two_cands = (w8b_def[0], w8b_def[11])
+    monkeypatch.setattr(wfa_cli_mod, "DEFAULT_WAVE4_QUARTERS", q_syn)
+    monkeypatch.setattr(wfa_cli_mod, "build_wave8b_hypothesis_grid", lambda _cfg: two_cands)
+
+    d_5m = tmp_path / "ohlcv_5m"
+    store_5m = RthBarStore(d_5m, timeframe="5m", rth_only=False)
+    store_5m.save_symbol("SPY", spy_5m)
+    store_5m.save_symbol("QQQ", qqq_5m)
+    store_5m.save_symbol("$VIX", vix_5m)
+    out_wfa = tmp_path / "w8b_out"
+    rc = wfa_cli_main(
+        [
+            "--data-dir", str(d_5m),
+            "--out-dir", str(out_wfa),
+            "--vix-symbol", "$VIX",
+            "--grid", "wave8b",
+            "--train-quarters-rolling", "1",
+            "--min-is-trades", "15",
+            "--modified-sharpe",
+        ]
+    )
+    assert rc == 0
+    cfg_path = out_wfa / "selected_consensus_config.json"
+    meta_path = out_wfa / "selected_consensus_meta.json"
+    assert cfg_path.is_file()
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["candidate_id"] in {c.candidate_id for c in two_cands}
+    reloaded = InstitutionalOptionsConfig.from_json_file(cfg_path)
+    assert reloaded.account_equity == pytest.approx(10_000.0)
+
 
 
 

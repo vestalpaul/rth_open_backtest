@@ -75,6 +75,7 @@ from rth_backtest.strategies.institutional_short_dte.signals import (
     SetupSignal,
     SetupStateMachine,
     UnfilledGapZone,
+    compute_causal_vpa_5m_features,
     compute_intraday_vwap_bands,
     compute_multi_anchor_avwaps,
     compute_rolling_multi_anchor_avwaps,
@@ -468,6 +469,12 @@ class _Symbol5mArrays:
     vp_bar_minutes: int
     vp_dates: list[date]
     vp_bounds: dict[date, tuple[int, int]]
+    vpa_spread_ratio: np.ndarray
+    vpa_clv: np.ndarray
+    vpa_upper_wick: np.ndarray
+    vpa_lower_wick: np.ndarray
+    vpa_prev_rvol: np.ndarray
+    vpa_prev2_rvol: np.ndarray
     vp_session_profiles: dict[date, IncrementalVolumeProfile] = field(default_factory=dict)
     climax_low_b_arr: np.ndarray | None = None
 
@@ -1195,6 +1202,12 @@ class InstitutionalShortDteRunner:
                 min_periods=self.config.layer2.rvol_min_periods,
                 epoch_reset_dates=self.config.layer2.rvol_epoch_reset_dates,
             )
+            vpa_df = compute_causal_vpa_5m_features(
+                df5,
+                rvol_5m=rvol_s,
+                spread_lookback_bars=self.config.layer2.vpa_spread_lookback_bars,
+                spread_min_periods=self.config.layer2.vpa_spread_min_periods,
+            )
             daily_trend_by_sym[sym] = compute_causal_daily_trend_regime(
                 df5,
                 fast_sessions=self.config.layer1.daily_sma_fast_sessions,
@@ -1285,6 +1298,12 @@ class InstitutionalShortDteRunner:
                 vp_bar_minutes=src_bm,
                 vp_dates=vp_dates,
                 vp_bounds=vp_bounds,
+                vpa_spread_ratio=vpa_df["spread_ratio_5m"].to_numpy(dtype=float),
+                vpa_clv=vpa_df["clv_5m"].to_numpy(dtype=float),
+                vpa_upper_wick=vpa_df["upper_wick_ratio_5m"].to_numpy(dtype=float),
+                vpa_lower_wick=vpa_df["lower_wick_ratio_5m"].to_numpy(dtype=float),
+                vpa_prev_rvol=vpa_df["prev_rvol_5m"].to_numpy(dtype=float),
+                vpa_prev2_rvol=vpa_df["prev2_rvol_5m"].to_numpy(dtype=float),
                 climax_low_b_arr=climax_low_b_arr,
             )
 
@@ -1917,6 +1936,12 @@ class InstitutionalShortDteRunner:
                     if short_valid and short_q is not None:
                         half_sp = max(half_sp, short_q.half_spread)
                     act.last_valid_half_spread = half_sp
+                vpa_rvol_raw = float(arr.rvol[row_idx])
+                vpa_clv_raw = float(arr.vpa_clv[row_idx])
+                vpa_sp_raw = float(arr.vpa_spread_ratio[row_idx])
+                vpa_uw_raw = float(arr.vpa_upper_wick[row_idx])
+                vpa_lw_raw = float(arr.vpa_lower_wick[row_idx])
+                vpa_pr_raw = float(arr.vpa_prev_rvol[row_idx])
                 stop_dec = evaluate_three_layer_stops(
                     act.position,
                     as_of_et=bar_close_et,
@@ -1928,6 +1953,13 @@ class InstitutionalShortDteRunner:
                     calendar_gate=cal_gate,
                     config=self.config.risk,
                     effective_daily_bias=eff_daily_bias,
+                    bar_5m_open=bar_open if math.isfinite(bar_open) else None,
+                    bar_5m_rvol=vpa_rvol_raw if math.isfinite(vpa_rvol_raw) else None,
+                    bar_5m_clv=vpa_clv_raw if math.isfinite(vpa_clv_raw) else None,
+                    bar_5m_spread_ratio=vpa_sp_raw if math.isfinite(vpa_sp_raw) else None,
+                    bar_5m_upper_wick_ratio=vpa_uw_raw if math.isfinite(vpa_uw_raw) else None,
+                    bar_5m_lower_wick_ratio=vpa_lw_raw if math.isfinite(vpa_lw_raw) else None,
+                    prev_5m_rvol=vpa_pr_raw if math.isfinite(vpa_pr_raw) else None,
                 )
                 if stop_dec.triggered:
                     t_rec, tel_rec = self._finalize_position(
@@ -2236,6 +2268,36 @@ class InstitutionalShortDteRunner:
                 paired_session_open=paired_session_open,
                 breadth_session_open=(
                     breadth_session_open.get(bar_date) if breadth_close is not None else None
+                ),
+                spread_ratio_5m=(
+                    float(arr.vpa_spread_ratio[row_idx])
+                    if math.isfinite(float(arr.vpa_spread_ratio[row_idx]))
+                    else None
+                ),
+                clv_5m=(
+                    float(arr.vpa_clv[row_idx])
+                    if math.isfinite(float(arr.vpa_clv[row_idx]))
+                    else None
+                ),
+                upper_wick_ratio_5m=(
+                    float(arr.vpa_upper_wick[row_idx])
+                    if math.isfinite(float(arr.vpa_upper_wick[row_idx]))
+                    else None
+                ),
+                lower_wick_ratio_5m=(
+                    float(arr.vpa_lower_wick[row_idx])
+                    if math.isfinite(float(arr.vpa_lower_wick[row_idx]))
+                    else None
+                ),
+                prev_rvol_5m=(
+                    float(arr.vpa_prev_rvol[row_idx])
+                    if math.isfinite(float(arr.vpa_prev_rvol[row_idx]))
+                    else None
+                ),
+                prev2_rvol_5m=(
+                    float(arr.vpa_prev2_rvol[row_idx])
+                    if math.isfinite(float(arr.vpa_prev2_rvol[row_idx]))
+                    else None
                 ),
             )
 

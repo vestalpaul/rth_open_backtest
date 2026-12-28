@@ -177,6 +177,8 @@ class StopDecision:
         "MAX_HOLD_FLATTEN",
         "PROFIT_RATCHET_STOP",
         "BREAKEVEN_STOP",
+        "VPA_CLIMAX_PROFIT_LOCK",
+        "VPA_ANOMALY_SCRATCH",
         "EOD_0DTE_FLATTEN",
         "EOD_UNLOCKED_FLATTEN",
         "PRE_CATALYST_FLATTEN",
@@ -1921,6 +1923,13 @@ def evaluate_three_layer_stops(
     config: RiskLimitsConfig | None = None,
     update_excursions: bool = True,
     effective_daily_bias: DailyTrendBias | None = None,
+    bar_5m_open: float | None = None,
+    bar_5m_rvol: float | None = None,
+    bar_5m_clv: float | None = None,
+    bar_5m_spread_ratio: float | None = None,
+    bar_5m_upper_wick_ratio: float | None = None,
+    bar_5m_lower_wick_ratio: float | None = None,
+    prev_5m_rvol: float | None = None,
 ) -> StopDecision:
     """Evaluate Section 6.4 Three-Layer Stop Protocol (first trigger wins)."""
     cfg = config or RiskLimitsConfig()
@@ -2245,6 +2254,144 @@ def evaluate_three_layer_stops(
         )
 
     elapsed_rth_min = rth_minutes_between(position.entry_timestamp_et, ts_et)
+
+    if (
+        is_5m_bar_close
+        and ts_et > to_et_timestamp(position.entry_timestamp_et)
+        and not is_zero_risk_locked
+    ):
+        if cfg.enable_vpa_climax_profit_lock:
+            runner_lock_thresh = (
+                cfg.runner_lock_put_gain_pct
+                if position.direction == "PUT"
+                else cfg.runner_lock_call_gain_pct
+            )
+            climax_rvol_ok = (
+                bar_5m_rvol is not None
+                and math.isfinite(bar_5m_rvol)
+                and bar_5m_rvol >= cfg.vpa_climax_min_rvol
+            )
+            if (
+                position.remaining_contracts == 1
+                and position.t1_done
+                and unrealized_pct >= cfg.vpa_climax_min_gain_pct - 1e-9
+                and not (
+                    position.short_strike is None
+                    and unrealized_pct >= runner_lock_thresh - 1e-9
+                )
+                and climax_rvol_ok
+            ):
+                if position.direction == "PUT":
+                    opp_climax = (
+                        bar_5m_lower_wick_ratio is not None
+                        and math.isfinite(bar_5m_lower_wick_ratio)
+                        and bar_5m_lower_wick_ratio >= cfg.vpa_climax_reversal_wick_min
+                        and bar_5m_clv is not None
+                        and math.isfinite(bar_5m_clv)
+                        and bar_5m_clv >= 0.60
+                    ) or (
+                        bar_5m_spread_ratio is not None
+                        and math.isfinite(bar_5m_spread_ratio)
+                        and bar_5m_spread_ratio <= cfg.vpa_climax_stall_max_spread_ratio
+                        and bar_5m_open is not None
+                        and spot_5m_close is not None
+                        and spot_5m_close > bar_5m_open
+                    )
+                else:
+                    opp_climax = (
+                        bar_5m_upper_wick_ratio is not None
+                        and math.isfinite(bar_5m_upper_wick_ratio)
+                        and bar_5m_upper_wick_ratio >= cfg.vpa_climax_reversal_wick_min
+                        and bar_5m_clv is not None
+                        and math.isfinite(bar_5m_clv)
+                        and bar_5m_clv <= 0.40
+                    ) or (
+                        bar_5m_spread_ratio is not None
+                        and math.isfinite(bar_5m_spread_ratio)
+                        and bar_5m_spread_ratio <= cfg.vpa_climax_stall_max_spread_ratio
+                        and bar_5m_open is not None
+                        and spot_5m_close is not None
+                        and spot_5m_close < bar_5m_open
+                    )
+                if opp_climax:
+                    return StopDecision(
+                        triggered=True,
+                        layer="VPA_CLIMAX_PROFIT_LOCK",
+                        exit_limit_price=mkt_limit,
+                        is_full_stop=False,
+                        reason=(
+                            f"VPA climax profit lock ({unrealized_pct * 100.0:.1f}%, "
+                            f"rvol={bar_5m_rvol:.2f})"
+                        ),
+                    )
+
+        if cfg.enable_vpa_anomaly_scratch:
+            scratch_rvol_ok = (
+                bar_5m_rvol is not None
+                and math.isfinite(bar_5m_rvol)
+                and bar_5m_rvol >= cfg.vpa_scratch_min_rvol
+            )
+            if (
+                not position.t1_done
+                and 0.0 < elapsed_rth_min <= cfg.vpa_scratch_max_elapsed_minutes + 1e-9
+                and unrealized_pct <= cfg.vpa_scratch_min_loss_pct + 1e-9
+                and scratch_rvol_ok
+            ):
+                if position.direction == "PUT":
+                    opp_abs = (
+                        bar_5m_open is not None
+                        and spot_5m_close is not None
+                        and spot_5m_close > bar_5m_open
+                        and bar_5m_clv is not None
+                        and math.isfinite(bar_5m_clv)
+                        and bar_5m_clv >= 0.70
+                        and (
+                            (
+                                bar_5m_lower_wick_ratio is not None
+                                and math.isfinite(bar_5m_lower_wick_ratio)
+                                and bar_5m_lower_wick_ratio >= 0.45
+                            )
+                            or (
+                                prev_5m_rvol is not None
+                                and math.isfinite(prev_5m_rvol)
+                                and bar_5m_rvol is not None
+                                and bar_5m_rvol > prev_5m_rvol
+                            )
+                        )
+                    )
+                else:
+                    opp_abs = (
+                        bar_5m_open is not None
+                        and spot_5m_close is not None
+                        and spot_5m_close < bar_5m_open
+                        and bar_5m_clv is not None
+                        and math.isfinite(bar_5m_clv)
+                        and bar_5m_clv <= 0.30
+                        and (
+                            (
+                                bar_5m_upper_wick_ratio is not None
+                                and math.isfinite(bar_5m_upper_wick_ratio)
+                                and bar_5m_upper_wick_ratio >= 0.45
+                            )
+                            or (
+                                prev_5m_rvol is not None
+                                and math.isfinite(prev_5m_rvol)
+                                and bar_5m_rvol is not None
+                                and bar_5m_rvol > prev_5m_rvol
+                            )
+                        )
+                    )
+                if opp_abs:
+                    return StopDecision(
+                        triggered=True,
+                        layer="VPA_ANOMALY_SCRATCH",
+                        exit_limit_price=mkt_limit,
+                        is_full_stop=False,
+                        reason=(
+                            f"VPA anomaly scratch ({unrealized_pct * 100.0:.1f}%, "
+                            f"elapsed={elapsed_rth_min:.1f}m, rvol={bar_5m_rvol:.2f})"
+                        ),
+                    )
 
     # EOD unlocked single-leg flatten (never shadows price stops).
     if (

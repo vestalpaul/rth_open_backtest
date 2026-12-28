@@ -111,6 +111,12 @@ class ClosedBarContext:
     primary_session_open: float | None = None
     paired_session_open: float | None = None
     breadth_session_open: float | None = None
+    spread_ratio_5m: float | None = None
+    clv_5m: float | None = None
+    upper_wick_ratio_5m: float | None = None
+    lower_wick_ratio_5m: float | None = None
+    prev_rvol_5m: float | None = None
+    prev2_rvol_5m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -593,6 +599,142 @@ def compute_rvol_5m(
     return pd.Series(rvol, index=bars_5m.index, name="rvol_5m", dtype=float)
 
 
+def compute_causal_vpa_5m_features(
+    bars_5m: pd.DataFrame,
+    *,
+    rvol_5m: pd.Series,
+    spread_lookback_bars: int = 20,
+    spread_min_periods: int = 5,
+) -> pd.DataFrame:
+    """Compute strictly causal RTH-only 5m VPA bar-geometry and lagged RVOL features."""
+    if (
+        isinstance(spread_lookback_bars, bool)
+        or not isinstance(spread_lookback_bars, int)
+        or spread_lookback_bars < 1
+    ):
+        raise ValueError(
+            f"spread_lookback_bars must be int >= 1, got {spread_lookback_bars!r}"
+        )
+    if (
+        isinstance(spread_min_periods, bool)
+        or not isinstance(spread_min_periods, int)
+        or not (1 <= spread_min_periods <= spread_lookback_bars)
+    ):
+        raise ValueError(
+            "spread_min_periods must be int in [1, spread_lookback_bars], "
+            f"got {spread_min_periods!r}"
+        )
+
+    cols = (
+        "spread_ratio_5m",
+        "clv_5m",
+        "upper_wick_ratio_5m",
+        "lower_wick_ratio_5m",
+        "prev_rvol_5m",
+        "prev2_rvol_5m",
+    )
+    if bars_5m.empty:
+        return pd.DataFrame(columns=list(cols), index=bars_5m.index, dtype=float)
+
+    n = len(bars_5m)
+    et_idx = _to_et_index(bars_5m)
+    et_times = et_idx.time
+    is_rth = np.asarray(
+        (et_times >= time(9, 30, 0)) & (et_times < time(16, 0, 0)),
+        dtype=bool,
+    )
+    dates = et_idx.date
+
+    opens = bars_5m["open"].to_numpy(dtype=float)
+    highs = bars_5m["high"].to_numpy(dtype=float)
+    lows = bars_5m["low"].to_numpy(dtype=float)
+    closes = bars_5m["close"].to_numpy(dtype=float)
+
+    clv_arr = np.full(n, np.nan, dtype=float)
+    upper_arr = np.full(n, np.nan, dtype=float)
+    lower_arr = np.full(n, np.nan, dtype=float)
+    spread_arr = np.full(n, np.nan, dtype=float)
+
+    for i in range(n):
+        if not bool(is_rth[i]):
+            continue
+        op = float(opens[i])
+        hi = float(highs[i])
+        lo = float(lows[i])
+        cl = float(closes[i])
+        if math.isfinite(hi) and math.isfinite(lo) and hi >= lo:
+            spread_arr[i] = max(0.0, hi - lo)
+        if not (
+            math.isfinite(op) and math.isfinite(hi) and math.isfinite(lo) and math.isfinite(cl)
+        ):
+            continue
+        rng = hi - lo
+        if rng < 0.0:
+            continue
+        if rng > 1e-9:
+            clv_arr[i] = min(1.0, max(0.0, (cl - lo) / rng))
+            upper_arr[i] = min(1.0, max(0.0, (hi - max(op, cl)) / rng))
+            lower_arr[i] = min(1.0, max(0.0, (min(op, cl) - lo) / rng))
+        else:
+            clv_arr[i] = 0.5
+            upper_arr[i] = 0.0
+            lower_arr[i] = 0.0
+
+    spread_ratio_arr = np.full(n, np.nan, dtype=float)
+    if bool(is_rth.any()):
+        rth_positions = np.flatnonzero(is_rth)
+        rth_spreads = pd.Series(
+            spread_arr[rth_positions],
+            index=bars_5m.index[rth_positions],
+            dtype=float,
+        )
+        rth_baselines = (
+            rth_spreads.shift(1)
+            .rolling(spread_lookback_bars, min_periods=spread_min_periods)
+            .median()
+            .to_numpy(dtype=float)
+        )
+        for pos_idx, bar_i in enumerate(rth_positions.tolist()):
+            base_v = float(rth_baselines[pos_idx])
+            sp_v = float(spread_arr[bar_i])
+            if math.isfinite(base_v) and base_v > 1e-9 and math.isfinite(sp_v):
+                spread_ratio_arr[bar_i] = sp_v / base_v
+
+    rvol_arr = rvol_5m.reindex(bars_5m.index).to_numpy(dtype=float)
+    prev_rvol_arr = np.full(n, np.nan, dtype=float)
+    prev2_rvol_arr = np.full(n, np.nan, dtype=float)
+    for i in range(n):
+        if not bool(is_rth[i]):
+            continue
+        if (
+            i >= 1
+            and bool(is_rth[i - 1])
+            and dates[i - 1] == dates[i]
+            and math.isfinite(float(rvol_arr[i - 1]))
+        ):
+            prev_rvol_arr[i] = float(rvol_arr[i - 1])
+        if (
+            i >= 2
+            and bool(is_rth[i - 2])
+            and dates[i - 2] == dates[i]
+            and math.isfinite(float(rvol_arr[i - 2]))
+        ):
+            prev2_rvol_arr[i] = float(rvol_arr[i - 2])
+
+    return pd.DataFrame(
+        {
+            "spread_ratio_5m": spread_ratio_arr,
+            "clv_5m": clv_arr,
+            "upper_wick_ratio_5m": upper_arr,
+            "lower_wick_ratio_5m": lower_arr,
+            "prev_rvol_5m": prev_rvol_arr,
+            "prev2_rvol_5m": prev2_rvol_arr,
+        },
+        index=bars_5m.index,
+        dtype=float,
+    )
+
+
 def compute_vix_intraday_vwap(
     vix_bars: pd.DataFrame,
 ) -> tuple[pd.Series, Literal["VWAP", "TWAP_FALLBACK"]]:
@@ -880,6 +1022,7 @@ class _PendingBreakdown:
     level_name: str
     level_price: float
     bars_elapsed: int = 0
+    break_rvol: float = float("nan")
 
 
 @dataclass
@@ -899,6 +1042,9 @@ class SetupStateMachine:
     )
     _recent_sweeps: dict[tuple[str, str], _RecentSweep] = field(default_factory=dict, init=False)
     _vwap_pullback_fired_session: dict[str, str] = field(default_factory=dict, init=False)
+    _vwap_pullback_last_ts: dict[str, tuple[str, pd.Timestamp]] = field(
+        default_factory=dict, init=False
+    )
 
     def reset_session(self, symbol: str | None = None) -> None:
         """Clear intraday state between trading sessions."""
@@ -906,6 +1052,7 @@ class SetupStateMachine:
             self._pending_breakdowns.clear()
             self._recent_sweeps.clear()
             self._vwap_pullback_fired_session.clear()
+            self._vwap_pullback_last_ts.clear()
             return
         sym = symbol.upper()
         self._pending_breakdowns = {
@@ -913,6 +1060,7 @@ class SetupStateMachine:
         }
         self._recent_sweeps = {k: v for k, v in self._recent_sweeps.items() if k[0] != sym}
         self._vwap_pullback_fired_session.pop(sym, None)
+        self._vwap_pullback_last_ts.pop(sym, None)
 
     def mark_signal_accepted(self, signal: SetupSignal, session_date: str) -> None:
         """Commit the per-session VWAP pullback latch once a signal is accepted."""
@@ -920,7 +1068,9 @@ class SetupStateMachine:
             signal.setup_type == "CALL_SETUP_B"
             and signal.reference_level_name == "Intraday_VWAP"
         ):
-            self._vwap_pullback_fired_session[signal.symbol.upper()] = session_date
+            sym_u = signal.symbol.upper()
+            self._vwap_pullback_fired_session[sym_u] = session_date
+            self._vwap_pullback_last_ts[sym_u] = (session_date, signal.timestamp_et)
 
     def _stop_buffer(self, level_name: str, spot: float) -> float:
         pct_buf = spot * self.config.chart_stop_buffer_pct
@@ -996,11 +1146,24 @@ class SetupStateMachine:
                 ctx.close_5m < ctx.open_5m
                 and ctx.high_5m <= ctx.prev_high_5m
             )
+            vpa_upthrust_rejection = (
+                self.config.enable_put_setup_a_vpa_upthrust
+                and ctx.prev_rvol_5m is not None
+                and ctx.high_5m > ctx.prev_high_5m
+                and ctx.upper_wick_ratio_5m is not None
+                and math.isfinite(ctx.upper_wick_ratio_5m)
+                and ctx.upper_wick_ratio_5m >= self.config.put_setup_a_upthrust_min_upper_wick
+                and ctx.clv_5m is not None
+                and math.isfinite(ctx.clv_5m)
+                and ctx.clv_5m <= self.config.put_setup_a_upthrust_max_clv
+                and math.isfinite(ctx.rvol_5m)
+                and ctx.rvol_5m >= self.config.put_setup_a_upthrust_min_rvol
+            )
             put_a_rvol_ok = self.config.put_setup_a_min_rvol <= 0.0 or (
                 math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.put_setup_a_min_rvol
             )
             if (
-                (bearish_engulfing or lower_high_rejection)
+                (bearish_engulfing or lower_high_rejection or vpa_upthrust_rejection)
                 and put_ext.passed
                 and put_gate.passed
                 and put_a_rvol_ok
@@ -1068,11 +1231,29 @@ class SetupStateMachine:
                     math.isfinite(ctx.rvol_5m)
                     and ctx.rvol_5m >= self.config.put_setup_b_retest_min_rvol
                 )
+                put_b_retest_dryup_ok = (
+                    not self.config.put_setup_b_require_retest_volume_dryup
+                    or (
+                        math.isfinite(pending.break_rvol)
+                        and (
+                            (
+                                ctx.prev_rvol_5m is not None
+                                and math.isfinite(ctx.prev_rvol_5m)
+                                and ctx.prev_rvol_5m < pending.break_rvol
+                            )
+                            or (
+                                math.isfinite(ctx.rvol_5m)
+                                and ctx.rvol_5m < pending.break_rvol
+                            )
+                        )
+                    )
+                )
                 if (
                     not put_b_emitted
                     and touched_from_below
                     and bearish_close
                     and put_b_retest_rvol_ok
+                    and put_b_retest_dryup_ok
                     and put_ext.passed
                     and put_gate.passed
                 ):
@@ -1113,6 +1294,7 @@ class SetupStateMachine:
                             level_name=name,
                             level_price=lvl,
                             bars_elapsed=0,
+                            break_rvol=ctx.rvol_5m,
                         )
 
         # 3. CALL_SETUP_A — Liquidity-Sweep Double-Bottom Reclaim
@@ -1172,12 +1354,65 @@ class SetupStateMachine:
                     del self._recent_sweeps[key]
                     call_a_emitted = True
 
+            if (
+                self.config.enable_call_setup_a_stopping_hammer
+                and not call_a_emitted
+                and call_ext.passed
+                and call_gate.passed
+            ):
+                for name, lvl in sweep_levels:
+                    if (
+                        ctx.low_5m < lvl
+                        and ctx.close_5m > lvl
+                        and math.isfinite(ctx.intraday_vwap)
+                        and ctx.close_5m > ctx.intraday_vwap
+                        and ctx.lower_wick_ratio_5m is not None
+                        and math.isfinite(ctx.lower_wick_ratio_5m)
+                        and ctx.lower_wick_ratio_5m
+                        >= self.config.call_setup_a_hammer_min_lower_wick
+                        and ctx.clv_5m is not None
+                        and math.isfinite(ctx.clv_5m)
+                        and ctx.clv_5m >= self.config.call_setup_a_hammer_min_clv
+                        and math.isfinite(ctx.rvol_5m)
+                        and ctx.rvol_5m >= self.config.call_setup_a_hammer_min_rvol
+                    ):
+                        stop_lvl = max(
+                            lvl - self._stop_buffer(name, ctx.close_5m),
+                            ctx.intraday_vwap,
+                        )
+                        signals.append(
+                            SetupSignal(
+                                symbol=sym,
+                                timestamp_et=ctx.bar_timestamp_et,
+                                direction="CALL",
+                                setup_type="CALL_SETUP_A",
+                                reference_level_name=name,
+                                reference_level_price=lvl,
+                                chart_invalidation_level=stop_lvl,
+                                signal_close=ctx.close_5m,
+                                rvol_5m=ctx.rvol_5m,
+                                reason=f"Stopping-volume hammer reclaim of {name} + VWAP",
+                            )
+                        )
+                        self._recent_sweeps.pop((sym, name), None)
+                        call_a_emitted = True
+                        break
+
             # Detect new sweep (either prior bar swept and same bar can't trigger without >=1 bar,
             # or bar itself flushes beneath support and closes below -> subsequent 1..6 bars
             # reclaim).
+            sweep_rvol_ok = self.config.call_setup_a_sweep_min_rvol <= 0.0 or (
+                math.isfinite(ctx.rvol_5m)
+                and ctx.rvol_5m >= self.config.call_setup_a_sweep_min_rvol
+            )
             for name, lvl in sweep_levels:
                 key = (sym, name)
-                if ctx.low_5m < lvl and ctx.close_5m <= lvl and key not in self._recent_sweeps:
+                if (
+                    sweep_rvol_ok
+                    and ctx.low_5m < lvl
+                    and ctx.close_5m <= lvl
+                    and key not in self._recent_sweeps
+                ):
                     self._recent_sweeps[key] = _RecentSweep(
                         level_name=name,
                         level_price=lvl,
@@ -1187,6 +1422,7 @@ class SetupStateMachine:
         # 4. CALL_SETUP_B — Post-Catalyst ORB / VWAP Pullback Hold
         if not self.config.enable_call_setup_b:
             self._vwap_pullback_fired_session.pop(sym, None)
+            self._vwap_pullback_last_ts.pop(sym, None)
         elif call_ext.passed and call_gate.passed and math.isfinite(ctx.intraday_vwap):
             sess_key = ctx.liquidity.session_date
             pb_tol = self.config.vwap_pullback_tolerance_pct
@@ -1202,22 +1438,65 @@ class SetupStateMachine:
             call_b_rvol_ok = self.config.call_setup_b_min_rvol <= 0.0 or (
                 math.isfinite(ctx.rvol_5m) and ctx.rvol_5m >= self.config.call_setup_b_min_rvol
             )
+            if self.config.vwap_pullback_cooldown_bars is None:
+                pullback_not_latched = self._vwap_pullback_fired_session.get(sym) != sess_key
+            else:
+                last_entry = self._vwap_pullback_last_ts.get(sym)
+                pullback_not_latched = (
+                    last_entry is None
+                    or last_entry[0] != sess_key
+                    or (ctx.bar_timestamp_et - last_entry[1])
+                    >= pd.Timedelta(
+                        minutes=ctx.bar_timeframe_minutes
+                        * self.config.vwap_pullback_cooldown_bars
+                    )
+                )
+            pullback_dryup_ok = (
+                not self.config.call_setup_b_pullback_require_volume_dryup
+                or (
+                    ctx.prev_rvol_5m is not None
+                    and math.isfinite(ctx.prev_rvol_5m)
+                    and ctx.prev_rvol_5m <= 1.0
+                    and math.isfinite(ctx.rvol_5m)
+                    and ctx.rvol_5m > ctx.prev_rvol_5m
+                )
+            )
             path1_ready = (
-                self._vwap_pullback_fired_session.get(sym) != sess_key
+                pullback_not_latched
                 and touched_vwap
                 and bullish_hold
                 and call_b_rvol_ok
+                and pullback_dryup_ok
             )
             orh = ctx.liquidity.orh_15
+            orb_clv_ok = self.config.call_setup_b_orb_min_clv is None or (
+                ctx.clv_5m is not None
+                and math.isfinite(ctx.clv_5m)
+                and ctx.clv_5m >= self.config.call_setup_b_orb_min_clv
+            )
+            orb_spread_ok = self.config.call_setup_b_orb_min_spread_ratio is None or (
+                ctx.spread_ratio_5m is not None
+                and math.isfinite(ctx.spread_ratio_5m)
+                and ctx.spread_ratio_5m >= self.config.call_setup_b_orb_min_spread_ratio
+            )
+            orb_wick_ok = self.config.call_setup_b_orb_max_upper_wick is None or (
+                ctx.upper_wick_ratio_5m is not None
+                and math.isfinite(ctx.upper_wick_ratio_5m)
+                and ctx.upper_wick_ratio_5m <= self.config.call_setup_b_orb_max_upper_wick
+            )
             path2_ready = (
                 orh is not None
                 and ctx.close_5m > orh
                 and ctx.prev_close_5m <= orh
                 and rvol_ok
+                and orb_clv_ok
+                and orb_spread_ok
+                and orb_wick_ok
             )
             if path1_ready or path2_ready:
                 if path1_ready and not self.config.defer_vwap_pullback_latch_until_accepted:
                     self._vwap_pullback_fired_session[sym] = sess_key
+                    self._vwap_pullback_last_ts[sym] = (sess_key, ctx.bar_timestamp_et)
                 if self.config.call_setup_b_buffered_stop:
                     stop_buf = ctx.close_5m * self.config.chart_stop_buffer_pct
                     if path1_ready:

@@ -1285,6 +1285,244 @@ def build_wave8a_hypothesis_grid(
     return validate_unique_candidates(candidates)
 
 
+def build_wave8b_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the pre-registered 12-candidate Wave 8B VPA hypothesis grid."""
+    w8a_grid = build_wave8a_hypothesis_grid(base_cfg)
+
+    def _pin_defaults(cfg: InstitutionalOptionsConfig) -> InstitutionalOptionsConfig:
+        return replace(
+            cfg,
+            layer2=replace(
+                cfg.layer2,
+                vpa_spread_lookback_bars=20,
+                vpa_spread_min_periods=5,
+                enable_put_setup_a_vpa_upthrust=False,
+                put_setup_a_upthrust_min_upper_wick=0.50,
+                put_setup_a_upthrust_max_clv=0.35,
+                put_setup_a_upthrust_min_rvol=1.25,
+                call_setup_b_orb_min_clv=None,
+                call_setup_b_orb_min_spread_ratio=None,
+                call_setup_b_orb_max_upper_wick=None,
+                call_setup_b_pullback_require_volume_dryup=False,
+                vwap_pullback_cooldown_bars=None,
+                put_setup_b_require_retest_volume_dryup=False,
+                call_setup_a_sweep_min_rvol=0.0,
+                enable_call_setup_a_stopping_hammer=False,
+                call_setup_a_hammer_min_lower_wick=0.55,
+                call_setup_a_hammer_min_clv=0.65,
+                call_setup_a_hammer_min_rvol=1.50,
+            ),
+            layer3=replace(cfg.layer3, allow_high_iv_put_debit_spread=True),
+            risk=replace(
+                cfg.risk,
+                enable_vpa_climax_profit_lock=False,
+                vpa_climax_min_gain_pct=0.28,
+                vpa_climax_min_rvol=1.60,
+                vpa_climax_reversal_wick_min=0.50,
+                vpa_climax_stall_max_spread_ratio=0.65,
+                enable_vpa_anomaly_scratch=False,
+                vpa_scratch_max_elapsed_minutes=20.0,
+                vpa_scratch_min_loss_pct=-0.06,
+                vpa_scratch_min_rvol=1.50,
+            ),
+        )
+
+    w8b_c00_cfg = _pin_defaults(w8a_grid[0].config)
+    w8b_c01_cfg = _pin_defaults(w8a_grid[2].config)
+
+    c02_l2 = replace(
+        w8b_c00_cfg.layer2,
+        call_setup_b_orb_min_clv=0.65,
+        call_setup_b_orb_min_spread_ratio=0.90,
+        call_setup_b_orb_max_upper_wick=0.35,
+        call_setup_b_pullback_require_volume_dryup=True,
+    )
+    w8b_c02_cfg = replace(w8b_c00_cfg, layer2=c02_l2)
+
+    w8b_c03_cfg = replace(
+        w8b_c01_cfg,
+        layer2=replace(
+            w8b_c01_cfg.layer2,
+            enable_put_setup_a_vpa_upthrust=True,
+            put_setup_a_upthrust_min_upper_wick=0.50,
+            put_setup_a_upthrust_max_clv=0.35,
+            put_setup_a_upthrust_min_rvol=1.25,
+        ),
+    )
+
+    w8b_c04_cfg = replace(
+        w8b_c01_cfg,
+        layer2=replace(
+            w8b_c01_cfg.layer2,
+            put_setup_b_require_retest_volume_dryup=True,
+            call_setup_a_sweep_min_rvol=1.30,
+            enable_call_setup_a_stopping_hammer=True,
+            call_setup_a_hammer_min_lower_wick=0.55,
+            call_setup_a_hammer_min_clv=0.65,
+            call_setup_a_hammer_min_rvol=1.50,
+        ),
+    )
+
+    w8b_c05_cfg = replace(
+        w8b_c02_cfg,
+        layer2=replace(
+            w8b_c02_cfg.layer2,
+            enable_put_setup_a_vpa_upthrust=True,
+            put_setup_a_upthrust_min_upper_wick=0.50,
+            put_setup_a_upthrust_max_clv=0.35,
+            put_setup_a_upthrust_min_rvol=1.25,
+            put_setup_b_require_retest_volume_dryup=True,
+            call_setup_a_sweep_min_rvol=1.30,
+            enable_call_setup_a_stopping_hammer=True,
+            call_setup_a_hammer_min_lower_wick=0.55,
+            call_setup_a_hammer_min_clv=0.65,
+            call_setup_a_hammer_min_rvol=1.50,
+        ),
+    )
+
+    w8b_c06_cfg = replace(
+        w8b_c01_cfg,
+        risk=replace(
+            w8b_c01_cfg.risk,
+            enable_vpa_climax_profit_lock=True,
+            vpa_climax_min_gain_pct=0.28,
+            vpa_climax_min_rvol=1.60,
+            vpa_climax_reversal_wick_min=0.50,
+            vpa_climax_stall_max_spread_ratio=0.65,
+        ),
+    )
+
+    w8b_c07_cfg = replace(
+        w8b_c01_cfg,
+        risk=replace(
+            w8b_c01_cfg.risk,
+            enable_vpa_anomaly_scratch=True,
+            vpa_scratch_max_elapsed_minutes=20.0,
+            vpa_scratch_min_loss_pct=-0.06,
+            vpa_scratch_min_rvol=1.50,
+        ),
+    )
+
+    w8b_c08_cfg = replace(
+        w8b_c06_cfg,
+        risk=replace(
+            w8b_c06_cfg.risk,
+            enable_vpa_anomaly_scratch=True,
+            vpa_scratch_max_elapsed_minutes=20.0,
+            vpa_scratch_min_loss_pct=-0.06,
+            vpa_scratch_min_rvol=1.50,
+        ),
+    )
+
+    w8b_c09_cfg = replace(
+        w8b_c05_cfg,
+        risk=replace(
+            w8b_c05_cfg.risk,
+            enable_vpa_climax_profit_lock=True,
+            vpa_climax_min_gain_pct=0.28,
+            vpa_climax_min_rvol=1.60,
+            vpa_climax_reversal_wick_min=0.50,
+            vpa_climax_stall_max_spread_ratio=0.65,
+        ),
+    )
+
+    w8b_c10_cfg = replace(
+        w8b_c05_cfg,
+        layer2=replace(w8b_c05_cfg.layer2, vwap_pullback_cooldown_bars=6),
+        risk=w8b_c08_cfg.risk,
+    )
+
+    w8b_c11_cfg = replace(
+        w8b_c10_cfg,
+        risk=replace(
+            w8b_c10_cfg.risk,
+            eod_unlocked_flatten_mode="ALL",
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0125,
+            call_stop_risk_pct=0.0110,
+            max_position_notional_pct=0.070,
+        ),
+    )
+
+    candidates = (
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C00_w8ac00_10k_tier1_control",
+            complexity_rank=0,
+            description="W8A_C00 $10k Tier 1 baseline control with Wave 8B defaults pinned",
+            config=w8b_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C01_w8ac02_no_call_b_control",
+            complexity_rank=1,
+            description="W8A_C02 $10k Tier 1 no-CALL-B baseline control with Wave 8B defaults",
+            config=w8b_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C02_call_b_vpa_effort_filter",
+            complexity_rank=2,
+            description="W8B_C00 + CALL_SETUP_B ORB effort & pullback dry-up VPA filters",
+            config=w8b_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C03_put_a_vpa_upthrust",
+            complexity_rank=3,
+            description="W8B_C01 + PUT_SETUP_A VPA upthrust rejection entry",
+            config=w8b_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C04_retest_dryup_stopping_hammer",
+            complexity_rank=4,
+            description="W8B_C01 + PUT_B retest dry-up + CALL_A sweep RVOL & stopping hammer",
+            config=w8b_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C05_vpa_entry_suite_full",
+            complexity_rank=5,
+            description="W8B_C02 + C03 upthrust + C04 retest dry-up & stopping hammer",
+            config=w8b_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C06_climax_profit_lock_only",
+            complexity_rank=6,
+            description="W8B_C01 + VPA climax profit lock exit on 1-lot post-T1 runner",
+            config=w8b_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C07_anomaly_scratch_only",
+            complexity_rank=7,
+            description="W8B_C01 + VPA anomaly scratch exit on early opposing absorption",
+            config=w8b_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C08_climax_lock_plus_scratch",
+            complexity_rank=8,
+            description="W8B_C06 + VPA anomaly scratch exit",
+            config=w8b_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C09_vpa_entries_plus_climax_lock",
+            complexity_rank=9,
+            description="W8B_C05 + VPA climax profit lock exit",
+            config=w8b_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C10_vpa_full_post_pdt_reentry",
+            complexity_rank=10,
+            description="W8B_C05 + C08 VPA exits + vwap_pullback_cooldown_bars=6",
+            config=w8b_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8B_C11_vpa_full_eod_all_stoprisk",
+            complexity_rank=11,
+            description="W8B_C10 + EOD ALL flatten + STOP_RISK_PCT (1.25%/1.10%, cap 7.0%)",
+            config=w8b_c11_cfg,
+        ),
+    )
+    return validate_unique_candidates(candidates)
+
+
 def select_modal_consensus_candidate(
     folds_df: pd.DataFrame,
     candidates: Sequence[ShortDteCandidateSpec],

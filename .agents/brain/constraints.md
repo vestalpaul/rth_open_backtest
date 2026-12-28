@@ -1,8 +1,8 @@
 # Hard Constraints — rth_open_backtest
 
 ## Shared Schwab App Key OAuth Token Rotation Invariant
-- **Rule:** Always reuse `./schwab_token.json` via `--token-path` and inject `schwab.auth.client_from_token_file` (never `easy_client`) in automated/scripted pulls so expired tokens fail fast without launching browser OAuth unless the user gives explicit `"yes"` confirmation in chat.
-- **Break Condition:** Completing browser OAuth rotates the refresh token for the shared App Key and invalidates sibling apps (`schwab_autotrader`, `Stock Analyzer`, `SchwabQuantAndroid`).
+- **Rule:** Reuse `./schwab_token.json` via `--token-path` with `schwab.auth.client_from_token_file` (never `easy_client`) in automated/scripted pulls so expired tokens fail fast without browser OAuth unless confirmed with explicit `"yes"` in chat.
+- **Break Condition:** Browser OAuth rotates the shared App Key refresh token, invalidating sibling apps (`schwab_autotrader`, `Stock Analyzer`, `SchwabQuantAndroid`).
 - **Maintenance Tax:** Re-authenticating all sibling Schwab workspaces and Android Keystore vault.
 
 ## Zero-Lookahead & Disjoint Walk-Forward Invariant
@@ -11,8 +11,8 @@
 - **Maintenance Tax:** Invalidated backtest research and full re-run of 48-combo sweeps and WFA.
 
 ## Conservative Intrabar Fill & Friction Invariant
-- **Rule:** Preserve `$0.01` `limit_trade_through`, `conservative_same_bar_be`, `1.5x` stop slippage, `1%` causal bar-volume sizing cap, and `credit_spread` `(width - credit) * 100` collateral sizing with `[0.01, width]`-clamped `+offset` buy-to-close stop slippage.
-- **Break Condition:** Optimistic limit-touch, same-bar stop ordering, under-margined credit sizing, or inverted `-offset` credit buyback slippage masking execution drag.
+- **Rule:** Preserve `$0.01` `limit_trade_through`, `conservative_same_bar_be`, `1.5x` stop slippage, `1%` causal bar-volume sizing cap, `credit_spread` `(width - credit) * 100` collateral sizing with `[0.01, width]`-clamped `+offset` buy-to-close stop slippage, and `RUNNER_LOCK` precedence over closed-5m profit-lock exits on single-leg 1-lot surges (`>= runner_lock_*_gain_pct`).
+- **Break Condition:** Optimistic limit-touch, same-bar stop ordering, under-margined credit sizing, inverted `-offset` buyback slippage, or `evaluate_three_layer_stops` closing 1-lot (`remaining_contracts == 1`) winners before `evaluate_free_spread_runner_lock`.
 - **Maintenance Tax:** Strategy over-allocation to illiquid/fragile intraday setups.
 
 ## Schwab Downloader Rate-Limit Invariant
@@ -21,11 +21,11 @@
 - **Maintenance Tax:** Blocked market-data pulls and wasted ~25-minute backfill cycles.
 
 ## ThetaData Single-Session Multiprocess Invariant
-- **Rule:** Authenticate `ThetaClient` once in `main()` and propagate its `session_uuid` to `--processes > 1` workers via `ThetaClient(existing_authorized_client=...)` (never re-call `ThetaClient(api_key=...)` per worker), redacting both `api_key` and `session_uuid`.
-- **Break Condition:** Per-worker `auth_user` logins revoke sibling workers' and `main()`'s `session_uuid` (`UNAUTHENTICATED`), permanently failing `(N-1)/N` expirations and aborting subsequent symbols.
+- **Rule:** Authenticate `ThetaClient` once in `main()` and propagate `session_uuid` to `--processes > 1` workers via `ThetaClient(existing_authorized_client=...)` (never per-worker `ThetaClient(api_key=...)`), redacting `api_key` and `session_uuid`.
+- **Break Condition:** Per-worker `auth_user` logins revoke sibling and `main()` `session_uuid` (`UNAUTHENTICATED`), failing `(N-1)/N` expirations and aborting remaining symbols.
 - **Maintenance Tax:** Hours of degraded 1-worker throughput, partial symbol backfills, and mandatory retry sweeps.
 
 ## Feed-Epoch, Sliced-Warmup & RTH Session-Boundary Invariant
-- **Rule:** Read ticker/config files with BOM-safe `utf-8-sig` and `exclude_internals=True` on unscoped equity loads, partition rolling volume features (`rvol_5m`, `comp_vp`) across `2026-06-01` (IEX-to-SIP), seed `prior_session_atm_ivs` causally before `--start-date`, guard `$TICK`/`breadth_5m`/`N`-bar returns by `bar_date`, clamp `END_OF_BACKTEST` to `< 16:00 ET` RTH, and preserve immutable `entry_structure` across `RUNNER_LOCK`.
-- **Break Condition:** UTF-8 BOM (`\ufeffNVDA`) dropping ticker 1, `$VIX`/`$TICK` polluting equity calendars, cross-feed `~35x` RVOL spikes, unseeded `None` IV Rank, overnight/post-close leakage, or `RUNNER_LOCK` misattributed to `debit_spread`.
+- **Rule:** Read ticker/config files with BOM-safe `utf-8-sig` and `exclude_internals=True` on unscoped equity loads, partition rolling volume features (`rvol_5m`, `comp_vp`) across `2026-06-01` (IEX-to-SIP), seed `prior_session_atm_ivs` causally before `--start-date`, guard `$TICK`/`breadth_5m`/`N`-bar returns and `prev_*_5m` comparisons by same-session RTH `bar_date`, clamp `END_OF_BACKTEST` to `< 16:00 ET` RTH, and preserve immutable `entry_structure` across `RUNNER_LOCK`.
+- **Break Condition:** UTF-8 BOM (`\ufeffNVDA`) dropping ticker 1, `$VIX`/`$TICK` polluting equity calendars, cross-feed `~35x` RVOL spikes, unseeded `None` IV Rank, RTH bar-0 comparing premarket/prior-day bars (`rth_only=False`), overnight/post-close leakage, or `RUNNER_LOCK` misattributed to `debit_spread`.
 - **Maintenance Tax:** Invalidated OOT/WFA attribution, survivorship-biased option-structure splits, and full multi-quarter backtest re-runs.

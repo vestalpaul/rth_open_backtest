@@ -509,6 +509,23 @@ class Layer2Config:
     call_setup_b_buffered_stop: bool = False
     enable_put_setup_a: bool = True
     call_max_vix_vwap_ratio: float = 1.0
+    vpa_spread_lookback_bars: int = 20
+    vpa_spread_min_periods: int = 5
+    enable_put_setup_a_vpa_upthrust: bool = False
+    put_setup_a_upthrust_min_upper_wick: float = 0.50
+    put_setup_a_upthrust_max_clv: float = 0.35
+    put_setup_a_upthrust_min_rvol: float = 1.25
+    call_setup_b_orb_min_clv: float | None = None
+    call_setup_b_orb_min_spread_ratio: float | None = None
+    call_setup_b_orb_max_upper_wick: float | None = None
+    call_setup_b_pullback_require_volume_dryup: bool = False
+    vwap_pullback_cooldown_bars: int | None = None
+    put_setup_b_require_retest_volume_dryup: bool = False
+    call_setup_a_sweep_min_rvol: float = 0.0
+    enable_call_setup_a_stopping_hammer: bool = False
+    call_setup_a_hammer_min_lower_wick: float = 0.55
+    call_setup_a_hammer_min_clv: float = 0.65
+    call_setup_a_hammer_min_rvol: float = 1.50
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
@@ -602,6 +619,85 @@ class Layer2Config:
                 "call_max_vix_vwap_ratio must be finite and >= 1.0, "
                 f"got {self.call_max_vix_vwap_ratio!r}"
             )
+        if (
+            isinstance(self.vpa_spread_lookback_bars, bool)
+            or not isinstance(self.vpa_spread_lookback_bars, int)
+            or self.vpa_spread_lookback_bars < 1
+        ):
+            raise ValueError(
+                "vpa_spread_lookback_bars must be int >= 1, "
+                f"got {self.vpa_spread_lookback_bars!r}"
+            )
+        if (
+            isinstance(self.vpa_spread_min_periods, bool)
+            or not isinstance(self.vpa_spread_min_periods, int)
+            or not (1 <= self.vpa_spread_min_periods <= self.vpa_spread_lookback_bars)
+        ):
+            raise ValueError(
+                "vpa_spread_min_periods must be int in [1, vpa_spread_lookback_bars], "
+                f"got {self.vpa_spread_min_periods!r}"
+            )
+        for bool_field in (
+            "enable_put_setup_a_vpa_upthrust",
+            "call_setup_b_pullback_require_volume_dryup",
+            "put_setup_b_require_retest_volume_dryup",
+            "enable_call_setup_a_stopping_hammer",
+        ):
+            val = getattr(self, bool_field)
+            if not isinstance(val, bool):
+                raise ValueError(f"{bool_field} must be a bool, got {val!r}")
+        if self.vwap_pullback_cooldown_bars is not None and (
+            isinstance(self.vwap_pullback_cooldown_bars, bool)
+            or not isinstance(self.vwap_pullback_cooldown_bars, int)
+            or self.vwap_pullback_cooldown_bars < 1
+        ):
+            raise ValueError(
+                "vwap_pullback_cooldown_bars must be int >= 1 or None, "
+                f"got {self.vwap_pullback_cooldown_bars!r}"
+            )
+        for field_name, lo, hi, lo_inc, hi_inc in (
+            ("put_setup_a_upthrust_min_upper_wick", 0.0, 1.0, False, True),
+            ("put_setup_a_upthrust_max_clv", 0.0, 1.0, True, False),
+            ("put_setup_a_upthrust_min_rvol", 0.0, None, True, False),
+            ("call_setup_a_sweep_min_rvol", 0.0, None, True, False),
+            ("call_setup_a_hammer_min_lower_wick", 0.0, 1.0, False, True),
+            ("call_setup_a_hammer_min_clv", 0.0, 1.0, False, True),
+            ("call_setup_a_hammer_min_rvol", 0.0, None, False, False),
+        ):
+            raw_v = getattr(self, field_name)
+            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                raise ValueError(f"{field_name} must be a finite float, got {raw_v!r}")
+            fv = float(raw_v)
+            if not math.isfinite(fv):
+                raise ValueError(f"{field_name} must be finite, got {raw_v!r}")
+            if (fv < lo) if lo_inc else (fv <= lo):
+                op = ">=" if lo_inc else ">"
+                raise ValueError(f"{field_name} must be {op} {lo}, got {raw_v!r}")
+            if hi is not None and ((fv > hi) if hi_inc else (fv >= hi)):
+                op = "<=" if hi_inc else "<"
+                raise ValueError(f"{field_name} must be {op} {hi}, got {raw_v!r}")
+            object.__setattr__(self, field_name, fv)
+        for field_name, lo, hi, lo_inc, hi_inc in (
+            ("call_setup_b_orb_min_clv", 0.0, 1.0, False, True),
+            ("call_setup_b_orb_min_spread_ratio", 0.0, None, False, False),
+            ("call_setup_b_orb_max_upper_wick", 0.0, 1.0, True, False),
+        ):
+            raw_v = getattr(self, field_name)
+            if raw_v is not None:
+                if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                    raise ValueError(
+                        f"{field_name} must be a finite float or None, got {raw_v!r}"
+                    )
+                fv = float(raw_v)
+                if not math.isfinite(fv):
+                    raise ValueError(f"{field_name} must be finite, got {raw_v!r}")
+                if (fv < lo) if lo_inc else (fv <= lo):
+                    op = ">=" if lo_inc else ">"
+                    raise ValueError(f"{field_name} must be {op} {lo}, got {raw_v!r}")
+                if hi is not None and ((fv > hi) if hi_inc else (fv >= hi)):
+                    op = "<=" if hi_inc else "<"
+                    raise ValueError(f"{field_name} must be {op} {hi}, got {raw_v!r}")
+                object.__setattr__(self, field_name, fv)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer2Config:
@@ -667,6 +763,60 @@ class Layer2Config:
             raise ValueError(
                 f"call_max_vix_vwap_ratio must be a float, got {raw_call_vix_ratio!r}"
             )
+        raw_vpa_lb = data.get("vpa_spread_lookback_bars", base.vpa_spread_lookback_bars)
+        if isinstance(raw_vpa_lb, bool) or not isinstance(raw_vpa_lb, int):
+            raise ValueError(
+                f"vpa_spread_lookback_bars must be an int, got {raw_vpa_lb!r}"
+            )
+        raw_vpa_mp = data.get("vpa_spread_min_periods", base.vpa_spread_min_periods)
+        if isinstance(raw_vpa_mp, bool) or not isinstance(raw_vpa_mp, int):
+            raise ValueError(
+                f"vpa_spread_min_periods must be an int, got {raw_vpa_mp!r}"
+            )
+        raw_cd_bars = data.get("vwap_pullback_cooldown_bars", base.vwap_pullback_cooldown_bars)
+        if raw_cd_bars is not None and (
+            isinstance(raw_cd_bars, bool) or not isinstance(raw_cd_bars, int)
+        ):
+            raise ValueError(
+                f"vwap_pullback_cooldown_bars must be an int or None, got {raw_cd_bars!r}"
+            )
+        w8b_bools: dict[str, bool] = {}
+        for bool_field in (
+            "enable_put_setup_a_vpa_upthrust",
+            "call_setup_b_pullback_require_volume_dryup",
+            "put_setup_b_require_retest_volume_dryup",
+            "enable_call_setup_a_stopping_hammer",
+        ):
+            raw_b = data.get(bool_field, getattr(base, bool_field))
+            if not isinstance(raw_b, bool):
+                raise ValueError(f"{bool_field} must be a bool, got {raw_b!r}")
+            w8b_bools[bool_field] = raw_b
+        w8b_floats: dict[str, float] = {}
+        for float_field in (
+            "put_setup_a_upthrust_min_upper_wick",
+            "put_setup_a_upthrust_max_clv",
+            "put_setup_a_upthrust_min_rvol",
+            "call_setup_a_sweep_min_rvol",
+            "call_setup_a_hammer_min_lower_wick",
+            "call_setup_a_hammer_min_clv",
+            "call_setup_a_hammer_min_rvol",
+        ):
+            raw_f = data.get(float_field, getattr(base, float_field))
+            if isinstance(raw_f, bool) or not isinstance(raw_f, (int, float)):
+                raise ValueError(f"{float_field} must be a float, got {raw_f!r}")
+            w8b_floats[float_field] = float(raw_f)
+        w8b_opt_floats: dict[str, float | None] = {}
+        for opt_float_field in (
+            "call_setup_b_orb_min_clv",
+            "call_setup_b_orb_min_spread_ratio",
+            "call_setup_b_orb_max_upper_wick",
+        ):
+            raw_of = data.get(opt_float_field, getattr(base, opt_float_field))
+            if raw_of is not None and (
+                isinstance(raw_of, bool) or not isinstance(raw_of, (int, float))
+            ):
+                raise ValueError(f"{opt_float_field} must be a float or None, got {raw_of!r}")
+            w8b_opt_floats[opt_float_field] = float(raw_of) if raw_of is not None else None
         return cls(
             rvol_lookback_sessions=int(
                 data.get("rvol_lookback_sessions", base.rvol_lookback_sessions)
@@ -746,6 +896,35 @@ class Layer2Config:
             call_setup_b_buffered_stop=raw_call_b_buf,
             enable_put_setup_a=raw_enable_put_a,
             call_max_vix_vwap_ratio=float(raw_call_vix_ratio),
+            vpa_spread_lookback_bars=raw_vpa_lb,
+            vpa_spread_min_periods=raw_vpa_mp,
+            enable_put_setup_a_vpa_upthrust=w8b_bools["enable_put_setup_a_vpa_upthrust"],
+            put_setup_a_upthrust_min_upper_wick=w8b_floats[
+                "put_setup_a_upthrust_min_upper_wick"
+            ],
+            put_setup_a_upthrust_max_clv=w8b_floats["put_setup_a_upthrust_max_clv"],
+            put_setup_a_upthrust_min_rvol=w8b_floats["put_setup_a_upthrust_min_rvol"],
+            call_setup_b_orb_min_clv=w8b_opt_floats["call_setup_b_orb_min_clv"],
+            call_setup_b_orb_min_spread_ratio=w8b_opt_floats[
+                "call_setup_b_orb_min_spread_ratio"
+            ],
+            call_setup_b_orb_max_upper_wick=w8b_opt_floats["call_setup_b_orb_max_upper_wick"],
+            call_setup_b_pullback_require_volume_dryup=w8b_bools[
+                "call_setup_b_pullback_require_volume_dryup"
+            ],
+            vwap_pullback_cooldown_bars=raw_cd_bars,
+            put_setup_b_require_retest_volume_dryup=w8b_bools[
+                "put_setup_b_require_retest_volume_dryup"
+            ],
+            call_setup_a_sweep_min_rvol=w8b_floats["call_setup_a_sweep_min_rvol"],
+            enable_call_setup_a_stopping_hammer=w8b_bools[
+                "enable_call_setup_a_stopping_hammer"
+            ],
+            call_setup_a_hammer_min_lower_wick=w8b_floats[
+                "call_setup_a_hammer_min_lower_wick"
+            ],
+            call_setup_a_hammer_min_clv=w8b_floats["call_setup_a_hammer_min_clv"],
+            call_setup_a_hammer_min_rvol=w8b_floats["call_setup_a_hammer_min_rvol"],
         )
 
 
@@ -1393,6 +1572,15 @@ class RiskLimitsConfig:
     put_stop_risk_pct: float | None = None
     call_stop_risk_pct: float | None = None
     max_position_notional_pct: float | None = None
+    enable_vpa_climax_profit_lock: bool = False
+    vpa_climax_min_gain_pct: float = 0.28
+    vpa_climax_min_rvol: float = 1.60
+    vpa_climax_reversal_wick_min: float = 0.50
+    vpa_climax_stall_max_spread_ratio: float = 0.65
+    enable_vpa_anomaly_scratch: bool = False
+    vpa_scratch_max_elapsed_minutes: float = 20.0
+    vpa_scratch_min_loss_pct: float = -0.06
+    vpa_scratch_min_rvol: float = 1.50
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -1656,6 +1844,35 @@ class RiskLimitsConfig:
                         f"call_stop_risk_pct ({self.call_stop_risk_pct}) must be <= "
                         f"max_position_notional_pct ({self.max_position_notional_pct})"
                     )
+        for bool_field in (
+            "enable_vpa_climax_profit_lock",
+            "enable_vpa_anomaly_scratch",
+        ):
+            val = getattr(self, bool_field)
+            if not isinstance(val, bool):
+                raise ValueError(f"{bool_field} must be a bool, got {val!r}")
+        for field_name, lo, hi, lo_inc, hi_inc in (
+            ("vpa_climax_min_gain_pct", 0.0, 5.0, False, False),
+            ("vpa_climax_min_rvol", 0.0, None, False, False),
+            ("vpa_climax_reversal_wick_min", 0.0, 1.0, False, True),
+            ("vpa_climax_stall_max_spread_ratio", 0.0, None, False, False),
+            ("vpa_scratch_max_elapsed_minutes", 0.0, None, False, False),
+            ("vpa_scratch_min_loss_pct", -1.0, 0.0, False, True),
+            ("vpa_scratch_min_rvol", 0.0, None, False, False),
+        ):
+            raw_v = getattr(self, field_name)
+            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                raise ValueError(f"{field_name} must be a finite float, got {raw_v!r}")
+            fv = float(raw_v)
+            if not math.isfinite(fv):
+                raise ValueError(f"{field_name} must be finite, got {raw_v!r}")
+            if (fv < lo) if lo_inc else (fv <= lo):
+                op = ">=" if lo_inc else ">"
+                raise ValueError(f"{field_name} must be {op} {lo}, got {raw_v!r}")
+            if hi is not None and ((fv > hi) if hi_inc else (fv >= hi)):
+                op = "<=" if hi_inc else "<"
+                raise ValueError(f"{field_name} must be {op} {hi}, got {raw_v!r}")
+            object.__setattr__(self, field_name, fv)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
@@ -1680,6 +1897,20 @@ class RiskLimitsConfig:
                 "disable_5m_chart_stop_on_multiday_debit_spreads",
                 "disable_ratchet_on_multiday_spreads",
                 "exit_spreads_on_bull_trend_loss",
+                "enable_vpa_climax_profit_lock",
+                "enable_vpa_anomaly_scratch",
+            }
+        )
+        strict_float_fields = frozenset(
+            {
+                "credit_short_strike_stop_buffer_pct",
+                "vpa_climax_min_gain_pct",
+                "vpa_climax_min_rvol",
+                "vpa_climax_reversal_wick_min",
+                "vpa_climax_stall_max_spread_ratio",
+                "vpa_scratch_max_elapsed_minutes",
+                "vpa_scratch_min_loss_pct",
+                "vpa_scratch_min_rvol",
             }
         )
         kwargs: dict[str, Any] = {}
@@ -1716,7 +1947,7 @@ class RiskLimitsConfig:
                 if isinstance(val, bool) or not isinstance(val, int):
                     raise ValueError(f"{k} must be an int, got {val!r}")
                 kwargs[k] = val
-            elif k == "credit_short_strike_stop_buffer_pct":
+            elif k in strict_float_fields:
                 val = data[k]
                 if isinstance(val, bool) or not isinstance(val, (int, float)):
                     raise ValueError(f"{k} must be a float, got {val!r}")
