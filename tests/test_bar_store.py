@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import tomllib
 from datetime import UTC, datetime, time
 from pathlib import Path
@@ -298,3 +300,87 @@ def test_hygiene_pyproject_manifest_gitignore_and_push_script_contracts() -> Non
     assert r"handoff\.md" in push_script
     assert r"schwab_token\.json" in push_script
     assert r"\.(?:csv|png|html|sqlite|sqlite3|db)$" in push_script
+
+
+def test_hygiene_push_to_github_env_example_and_pre_add_unstage_guards(tmp_path: Path) -> None:
+    """Verify .env.example allowlist, pre-add IncludePaths rejection, and staged unstage cleanup."""
+    repo_root = Path(__file__).resolve().parent.parent
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def _git(*args: str, cwd: Path = work) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, check=False
+        )
+
+    assert _git("init", "--bare", str(bare), cwd=tmp_path).returncode == 0
+    assert _git("init").returncode == 0
+    assert _git("config", "user.email", "test@example.com").returncode == 0
+    assert _git("config", "user.name", "Test").returncode == 0
+    assert _git("config", "commit.gpgsign", "false").returncode == 0
+    assert _git("remote", "add", "origin", str(bare)).returncode == 0
+
+    shutil.copy2(repo_root / "push_to_github.ps1", work / "push_to_github.ps1")
+    env_example = work / ".env.example"
+    env_example.write_text("SAMPLE=1\n", encoding="utf-8")
+    assert _git("add", "push_to_github.ps1", ".env.example").returncode == 0
+    assert _git("commit", "-m", "init").returncode == 0
+    assert _git("push", "-u", "origin", "HEAD").returncode == 0
+
+    def _run_push(*extra_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(work / "push_to_github.ps1"),
+                *extra_args,
+            ],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # HYG-LOW-1: .env.example is allowed, while .env / .env.local / .env.example.bak are blocked.
+    env_example.write_text("SAMPLE=2\n", encoding="utf-8")
+    ok_res = _run_push("-Message", "update env example")
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+
+    for bad_name in (".env", ".env.local", ".env.example.bak"):
+        bad_file = work / bad_name
+        bad_file.write_text("SECRET=1\n", encoding="utf-8")
+        res = _run_push("-Message", f"block {bad_name}", "-IncludePaths", bad_name)
+        combined = res.stdout + res.stderr
+        assert res.returncode != 0, combined
+        assert "Refusing to stage blocked IncludePath" in combined
+        bad_file.unlink()
+
+    # HYG-LOW-2 (pre-add guard): blocked IncludePath fails before `git add -u` stages anything.
+    handoff = work / ".agents" / "brain" / "handoff.md"
+    handoff.parent.mkdir(parents=True)
+    handoff.write_text("private handoff\n", encoding="utf-8")
+    env_example.write_text("SAMPLE=3\n", encoding="utf-8")
+    pre_res = _run_push(
+        "-Message", "bad include", "-IncludePaths", r".\.agents\brain\handoff.md"
+    )
+    pre_out = pre_res.stdout + pre_res.stderr
+    assert pre_res.returncode != 0, pre_out
+    assert "Refusing to stage blocked IncludePath" in pre_out
+    assert _git("diff", "--cached", "--name-only").stdout.strip() == ""
+    handoff.unlink()
+
+    # HYG-LOW-2 (post-add unstage cleanup): force-staged blocked file is unstaged and rejected.
+    leak = work / "outputs" / "leak.txt"
+    leak.parent.mkdir(parents=True)
+    leak.write_text("do not commit\n", encoding="utf-8")
+    assert _git("add", "-f", "outputs/leak.txt").returncode == 0
+    post_res = _run_push("-Message", "bad staged")
+    post_out = post_res.stdout + post_res.stderr
+    assert post_res.returncode != 0, post_out
+    assert "Refusing to commit blocked staged path" in post_out
+    staged_after = _git("diff", "--cached", "--name-only").stdout.splitlines()
+    assert "outputs/leak.txt" not in staged_after

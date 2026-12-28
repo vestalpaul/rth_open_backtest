@@ -2743,6 +2743,10 @@ class InstitutionalShortDteRunner:
                         )
                         continue
 
+                pos_structure: Literal["long_option", "debit_spread", "credit_spread"] = cast(
+                    Literal["long_option", "debit_spread", "credit_spread"],
+                    plan.position_spec.structure,
+                )
                 sizing = compute_asymmetric_position_size(
                     account_equity=current_equity,
                     direction=sig.direction,
@@ -2752,6 +2756,7 @@ class InstitutionalShortDteRunner:
                     has_gex_wall_magnet=ladder.has_gex_wall_magnet,
                     effective_daily_bias=eff_daily_bias,
                     max_risk_per_contract_usd=plan.max_risk_per_contract_usd,
+                    entry_structure=pos_structure,
                 )
                 if not sizing.accepted:
                     rejected_trades.append(
@@ -2797,10 +2802,7 @@ class InstitutionalShortDteRunner:
                     t2_price=ladder.t2,
                     max_hold_minutes=plan.intended_max_hold_minutes,
                     dte_trading_at_entry=plan.dte_trading_sessions,
-                    entry_structure=cast(
-                        Literal["long_option", "debit_spread", "credit_spread"],
-                        plan.position_spec.structure,
-                    ),
+                    entry_structure=pos_structure,
                 )
                 legs_mult = 2 if plan.position_spec.short_strike is not None else 1
                 entry_comm = (

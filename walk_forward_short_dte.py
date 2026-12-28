@@ -24,6 +24,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave6a_hypothesis_grid,
     build_wave7a_hypothesis_grid,
     build_wave7b_hypothesis_grid,
+    build_wave8a_hypothesis_grid,
     evaluate_candidates_by_quarter,
     run_short_dte_walk_forward,
     select_modal_consensus_candidate,
@@ -45,7 +46,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
     parser.add_argument("--breadth-symbol", type=str, default=None)
     parser.add_argument(
-        "--grid", choices=("wave4", "wave5", "wave6a", "wave7a", "wave7b"), default="wave4"
+        "--grid",
+        choices=("wave4", "wave5", "wave6a", "wave7a", "wave7b", "wave8a"),
+        default="wave4",
     )
     parser.add_argument("--min-is-trades", type=int, default=15)
     parser.add_argument("--min-is-trades-per-quarter", type=int, default=None)
@@ -99,7 +102,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config_json is not None
         else InstitutionalOptionsConfig()
     )
-    if args.grid == "wave7b":
+    if args.grid == "wave8a":
+        candidates = build_wave8a_hypothesis_grid(base_cfg)
+    elif args.grid == "wave7b":
         candidates = build_wave7b_hypothesis_grid(base_cfg)
     elif args.grid == "wave7a":
         candidates = build_wave7a_hypothesis_grid(base_cfg)

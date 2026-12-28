@@ -63,6 +63,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave6a_hypothesis_grid,
     build_wave7a_hypothesis_grid,
     build_wave7b_hypothesis_grid,
+    build_wave8a_hypothesis_grid,
     check_anti_chase_cancel,
     check_overextension_guard,
     compute_anchored_vwap,
@@ -11555,6 +11556,775 @@ def test_hygiene_cli_vix_symbol_default_parity_and_override(
     assert rc == 0
     captured = capsys.readouterr().out
     assert "WARNING: VIX bars missing" not in captured
+
+
+def test_wave8a_m1_sizing_mode_config_validation(tmp_path: Path) -> None:
+    """M1: RiskLimitsConfig strictly validates sizing_mode, stop-risk pcts, caps, and round-trip."""
+    # Legacy defaults
+    assert RiskLimitsConfig().sizing_mode == "NOTIONAL_ALLOC"
+    assert RiskLimitsConfig.from_dict({}).sizing_mode == "NOTIONAL_ALLOC"
+
+    # Invalid sizing_mode string and non-str in __post_init__ and from_dict
+    for bad_mode in ("INVALID", 123, True):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(sizing_mode=cast(Any, bad_mode))
+        with pytest.raises(ValueError):
+            RiskLimitsConfig.from_dict({"sizing_mode": bad_mode})
+
+    # Invalid stop-risk / cap values in __post_init__
+    for field_name in ("put_stop_risk_pct", "call_stop_risk_pct", "max_position_notional_pct"):
+        for bad_val in (True, False, 0.0, -0.01, 1.0, 1.5, math.nan, math.inf):
+            with pytest.raises(ValueError):
+                RiskLimitsConfig(**cast(Any, {field_name: bad_val}))
+        for bad_dict_val in (True, False, "0.05"):
+            with pytest.raises(ValueError):
+                RiskLimitsConfig.from_dict({field_name: bad_dict_val})
+
+    # Non-negative hard premium stops rejected in STOP_RISK_PCT mode
+    for bad_stop in (0.0, 0.10):
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(
+                sizing_mode="STOP_RISK_PCT",
+                put_hard_premium_stop_pct=bad_stop,
+            )
+        with pytest.raises(ValueError):
+            RiskLimitsConfig(
+                sizing_mode="STOP_RISK_PCT",
+                call_hard_premium_stop_pct=bad_stop,
+            )
+
+    # Boundary equality accepted; exceeding cap rejected
+    eq_cfg = RiskLimitsConfig(
+        sizing_mode="STOP_RISK_PCT",
+        put_stop_risk_pct=0.05,
+        call_stop_risk_pct=0.05,
+        max_position_notional_pct=0.05,
+    )
+    assert eq_cfg.put_stop_risk_pct == pytest.approx(0.05)
+    assert eq_cfg.call_stop_risk_pct == pytest.approx(0.05)
+    with pytest.raises(ValueError):
+        RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0501,
+            max_position_notional_pct=0.05,
+        )
+    with pytest.raises(ValueError):
+        RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            call_stop_risk_pct=0.0501,
+            max_position_notional_pct=0.05,
+        )
+
+    # JSON round-trip preserves STOP_RISK_PCT fields
+    cfg_rt = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0125,
+            call_stop_risk_pct=0.0110,
+            max_position_notional_pct=0.070,
+            global_daily_drawdown_pct=0.030,
+        ),
+    )
+    rt_path = tmp_path / "wave8a_risk_rt.json"
+    cfg_rt.to_json_file(rt_path)
+    loaded = InstitutionalOptionsConfig.from_json_file(rt_path)
+    assert loaded.risk.sizing_mode == "STOP_RISK_PCT"
+    assert loaded.risk.put_stop_risk_pct == pytest.approx(0.0125)
+    assert loaded.risk.call_stop_risk_pct == pytest.approx(0.0110)
+    assert loaded.risk.max_position_notional_pct == pytest.approx(0.070)
+
+
+def test_wave8a_m2_stop_risk_sizing_math_and_mults() -> None:
+    """M2: STOP_RISK_PCT floor rounding, GEX/counter-trend mults, debit stop, and guardrails."""
+    # PUT fractional quotient: $125 risk / $80 stop = 1.5625 -> floor 1
+    cfg_put = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0125,
+            put_hard_premium_stop_pct=-0.25,
+        ),
+    )
+    d_put = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.20,
+        config=cfg_put,
+    )
+    assert d_put.accepted is True
+    assert d_put.contracts == 1
+    assert d_put.max_debit_usd == pytest.approx(500.0)
+    assert d_put.alloc_pct == pytest.approx(0.05)
+
+    # CALL fractional quotient: $110 risk / $60 stop = 1.8333... -> floor 1
+    cfg_call = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            call_stop_risk_pct=0.0110,
+            call_hard_premium_stop_pct=-0.20,
+        ),
+    )
+    d_call = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="CALL",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.00,
+        config=cfg_call,
+    )
+    assert d_call.accepted is True
+    assert d_call.contracts == 1
+    assert d_call.max_debit_usd == pytest.approx(550.0)
+    assert d_call.alloc_pct == pytest.approx(0.055)
+
+    # POSITIVE_GEX haircut (0.90 accepts $4.09 PUT on $9,463; 0.70 reduces to 0)
+    cfg_pos90 = InstitutionalOptionsConfig(
+        account_equity=9_463.0,
+        layer1=Layer1Config(positive_gex_sizing_mult=0.90),
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0125,
+            put_hard_premium_stop_pct=-0.25,
+            max_position_notional_pct=0.070,
+        ),
+    )
+    d_pos90 = compute_asymmetric_position_size(
+        account_equity=9_463.0,
+        direction="PUT",
+        gex_regime="POSITIVE_GEX",
+        entry_limit_price=4.09,
+        config=cfg_pos90,
+    )
+    assert d_pos90.accepted is True
+    assert d_pos90.contracts == 1
+
+    cfg_pos70 = replace(cfg_pos90, layer1=replace(cfg_pos90.layer1, positive_gex_sizing_mult=0.70))
+    d_pos70 = compute_asymmetric_position_size(
+        account_equity=9_463.0,
+        direction="PUT",
+        gex_regime="POSITIVE_GEX",
+        entry_limit_price=4.09,
+        config=cfg_pos70,
+    )
+    assert d_pos70.accepted is False
+    assert d_pos70.contracts == 0
+
+    # counter_trend_sizing_mult scales eff_stop_risk_pct
+    cfg_ct = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        layer1=Layer1Config(counter_trend_sizing_mult=0.50),
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.020,
+            put_hard_premium_stop_pct=-0.25,
+        ),
+    )
+    d_aligned = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.20,
+        config=cfg_ct,
+        effective_daily_bias="BEARISH",
+    )
+    d_counter = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.20,
+        config=cfg_ct,
+        effective_daily_bias="BULLISH",
+    )
+    assert d_aligned.contracts == 2
+    assert d_counter.contracts == 1
+
+    # debit_spread uses debit_spread_hard_stop_pct (-0.40 -> 1 ct) vs long_option (-0.25 -> 2 cts)
+    cfg_ds = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.016,
+            put_hard_premium_stop_pct=-0.25,
+            debit_spread_hard_stop_pct=-0.40,
+        ),
+    )
+    d_ds = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.00,
+        config=cfg_ds,
+        entry_structure="debit_spread",
+    )
+    d_long = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.00,
+        config=cfg_ds,
+        entry_structure="long_option",
+    )
+    assert d_ds.contracts == 1
+    assert d_long.contracts == 2
+
+    # None put_stop_risk_pct falls back to base_alloc * eff_stop_frac
+    cfg_fb = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_alloc_pct=0.05,
+            put_alloc_max_pct=0.06,
+            put_stop_risk_pct=None,
+            put_hard_premium_stop_pct=-0.25,
+        ),
+    )
+    d_fb = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.20,
+        config=cfg_fb,
+    )
+    assert d_fb.contracts == d_put.contracts
+    assert d_fb.max_debit_usd == pytest.approx(d_put.max_debit_usd)
+    assert d_fb.alloc_pct == pytest.approx(d_put.alloc_pct)
+
+    # Non-positive / non-finite equity and contract cost rejected
+    for bad_eq in (0.0, -100.0, math.nan):
+        d_bad_eq = compute_asymmetric_position_size(
+            account_equity=bad_eq,
+            direction="PUT",
+            gex_regime="NEGATIVE_GEX",
+            entry_limit_price=3.20,
+            config=cfg_put,
+        )
+        assert d_bad_eq.accepted is False
+        assert d_bad_eq.contracts == 0
+    for bad_px in (0.0, -1.0, math.nan):
+        d_bad_px = compute_asymmetric_position_size(
+            account_equity=10_000.0,
+            direction="PUT",
+            gex_regime="NEGATIVE_GEX",
+            entry_limit_price=bad_px,
+            config=cfg_put,
+        )
+        assert d_bad_px.accepted is False
+        assert d_bad_px.contracts == 0
+
+    # 0.9375 quotient -> contracts == 0 rejection with "stop_risk=" in reason
+    cfg_zero = replace(cfg_put, risk=replace(cfg_put.risk, put_stop_risk_pct=0.0075))
+    d_zero = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=3.20,
+        config=cfg_zero,
+    )
+    assert d_zero.accepted is False
+    assert d_zero.contracts == 0
+    assert "stop_risk=" in d_zero.reason
+
+
+def test_wave8a_m3_max_position_notional_cap_orthogonal() -> None:
+    """M3: max_position_notional_pct caps contracts orthogonally without mult scaling."""
+    cfg = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        layer1=Layer1Config(positive_gex_sizing_mult=0.80),
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.030,
+            put_hard_premium_stop_pct=-0.25,
+            max_position_notional_pct=0.070,
+        ),
+    )
+    # 3-way separator: risk budget -> 4 cts, un-multiplied $700 cap -> 3 cts, mult*$700 -> 2 cts
+    d_cap = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="POSITIVE_GEX",
+        entry_limit_price=2.30,
+        config=cfg,
+    )
+    assert d_cap.accepted is True
+    assert d_cap.contracts == 3
+    assert d_cap.max_debit_usd == pytest.approx(700.0)
+    assert d_cap.alloc_pct == pytest.approx(0.07)
+
+    # contracts_by_cap == 0 when $700 cap < $750 contract (even though risk allows >= 1 ct)
+    d_zero = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="PUT",
+        gex_regime="POSITIVE_GEX",
+        entry_limit_price=7.50,
+        config=cfg,
+    )
+    assert d_zero.accepted is False
+    assert d_zero.contracts == 0
+    assert "cap=" in d_zero.reason
+
+
+def test_wave8a_m4_credit_spread_stop_cap_and_runner_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4: Credit spread min(collateral, stop_mult*credit) & runner debit_spread passthrough."""
+    cfg_cs1 = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            call_stop_risk_pct=0.035,
+            credit_spread_stop_loss_mult=1.5,
+        ),
+    )
+    # Branch 1: $5 width @ $1.00 credit -> stop=$150 < $400 collateral -> floor(350/150)=2
+    d_cs1 = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="CALL",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=1.00,
+        config=cfg_cs1,
+        max_risk_per_contract_usd=400.0,
+        entry_structure="credit_spread",
+    )
+    assert d_cs1.accepted is True
+    assert d_cs1.contracts == 2
+
+    # Branch 2: $5 width @ $2.50 credit -> stop=$375 > $250 clamped to $250 -> floor(300/250)=1
+    cfg_cs2 = replace(cfg_cs1, risk=replace(cfg_cs1.risk, call_stop_risk_pct=0.030))
+    d_cs2 = compute_asymmetric_position_size(
+        account_equity=10_000.0,
+        direction="CALL",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=2.50,
+        config=cfg_cs2,
+        max_risk_per_contract_usd=250.0,
+        entry_structure="credit_spread",
+    )
+    assert d_cs2.accepted is True
+    assert d_cs2.contracts == 1
+
+    # M4c / W8A-LOW-01: Reject non-finite or non-positive credit spread stop risk
+    for bad_credit in (float("nan"), float("inf"), float("-inf"), 0.0, -0.50):
+        d_bad_cs = compute_asymmetric_position_size(
+            account_equity=50_000.0,
+            direction="CALL",
+            gex_regime="NEGATIVE_GEX",
+            entry_limit_price=bad_credit,
+            config=cfg_cs1,
+            max_risk_per_contract_usd=400.0,
+            entry_structure="credit_spread",
+        )
+        assert d_bad_cs.accepted is False
+        assert d_bad_cs.contracts == 0
+        assert d_bad_cs.alloc_pct == pytest.approx(0.0)
+        assert d_bad_cs.max_debit_usd == pytest.approx(0.0)
+        assert d_bad_cs.reason == "Invalid non-positive credit spread stop risk"
+
+    # Runner passthrough replay: debit_spread_hard_stop_pct=-0.50 -> 1 ct (vs -0.20 -> 2 cts)
+    r_day = date(2026, 6, 16)
+    exp_5_10 = date(2026, 6, 24)
+    spy_5m = _make_rth_bars([r_day], base_price=600.0, step_per_bar=0.05, volume=150_000.0)
+    qqq_5m = _make_rth_bars([r_day], base_price=500.0, step_per_bar=0.05, volume=150_000.0)
+    vix_5m = _make_rth_bars([r_day], base_price=14.0, step_per_bar=-0.01, volume=0.0)
+    idx_5m = pd.DatetimeIndex(spy_5m.index)
+    bar_sig = to_et_timestamp(datetime.combine(r_day, time(9, 45, 0)))
+    spy_5m.loc[idx_5m[0], ["open", "high", "low", "close"]] = [600.0, 600.8, 598.6, 600.0]
+    spy_5m.loc[idx_5m[1], ["open", "high", "low", "close"]] = [600.0, 600.7, 599.0, 600.0]
+    spy_5m.loc[idx_5m[2], ["open", "high", "low", "close"]] = [600.0, 600.6, 599.0, 600.1]
+    spy_5m.loc[bar_sig, ["open", "high", "low", "close", "volume"]] = [
+        600.2, 601.5, 600.2, 601.3, 250_000.0,
+    ]
+
+    class _DebitSizePort:
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts = to_et_timestamp(as_of_et)
+            return OptionChainSnapshot(
+                as_of_et=ts,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_5_10,
+                        right="C", strike=595.0, bid=9.98, ask=10.02, iv=0.14, delta=0.62, oi=5000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts, underlying=underlying, spot=spot_price, expiration=exp_5_10,
+                        right="C", strike=605.0, bid=4.98, ask=5.02, iv=0.14, delta=0.30, oi=5000,
+                    ),
+                ),
+            )
+
+    captured_entry_structures: list[str] = []
+    orig_fn = runner_mod.compute_asymmetric_position_size
+
+    def _spy_sizing(*args: Any, **kwargs: Any) -> Any:
+        captured_entry_structures.append(str(kwargs.get("entry_structure", "long_option")))
+        return orig_fn(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "compute_asymmetric_position_size", _spy_sizing)
+
+    cfg_replay = InstitutionalOptionsConfig(
+        account_equity=10_000.0,
+        daily_trend_bias="BULLISH",
+        primary_symbols=("SPY",),
+        macro_catalysts_et=(),
+        layer1=Layer1Config(
+            positive_gex_sizing_mult=1.0,
+            exempt_bull_trend_calls_from_positive_gex=True,
+        ),
+        layer2=Layer2Config(
+            enable_put_setup_a=False,
+            enable_put_setup_b=False,
+            call_breadth_mode="CROSS_INDEX_IMPULSE",
+            call_impulse_min_ret_pct=0.0001,
+            defer_vwap_pullback_latch_until_accepted=True,
+        ),
+        layer3=Layer3Config(
+            call_structure_mode="ALWAYS_DEBIT_SPREAD",
+            call_dte_tier_override="5_10_DTE",
+            debit_spread_fallback_to_long_option=False,
+        ),
+        risk=RiskLimitsConfig(
+            sizing_mode="STOP_RISK_PCT",
+            call_stop_risk_pct=0.030,
+            put_hard_premium_stop_pct=-0.20,
+            call_hard_premium_stop_pct=-0.20,
+            debit_spread_hard_stop_pct=-0.50,
+            max_position_notional_pct=0.20,
+            multiday_spread_min_trading_dte=3,
+            disable_5m_chart_stop_on_multiday_debit_spreads=True,
+        ),
+    )
+    res_replay = InstitutionalShortDteRunner(cfg_replay, chain_port=_DebitSizePort()).run(
+        {"SPY": spy_5m, "QQQ": qqq_5m}, vix_5m=vix_5m
+    )
+    assert "debit_spread" in captured_entry_structures
+    assert res_replay.portfolio.summary.trades >= 1
+    assert res_replay.portfolio.trades[0].contracts == 1
+
+
+def test_wave8a_m5_notional_alloc_backward_compat() -> None:
+    """M5: Canonical config defaults to NOTIONAL_ALLOC with oracle-verified SizingDecision."""
+    legacy_cfg = InstitutionalOptionsConfig.from_json_file(
+        Path("outputs/canonical_tier13_short_dte.json")
+    )
+    assert legacy_cfg.risk.sizing_mode == "NOTIONAL_ALLOC"
+    assert legacy_cfg.account_equity == pytest.approx(50_000.0)
+    assert legacy_cfg.daily_trend_bias == "BEARISH"
+    explicit_cfg = replace(
+        legacy_cfg,
+        risk=replace(legacy_cfg.risk, sizing_mode="NOTIONAL_ALLOC"),
+    )
+    oracle_cases: tuple[
+        tuple[str | None, str, str, float, float, int, bool, int, bool], ...
+    ] = (
+        (None, "NEGATIVE_GEX", "PUT", 0.013, 650.0, 2, True, 1, True),
+        (None, "POSITIVE_GEX", "PUT", 0.00845, 422.5, 1, True, 1, True),
+        (None, "NEGATIVE_GEX", "CALL", 0.008125, 406.25, 1, True, 1, True),
+        (None, "POSITIVE_GEX", "CALL", 0.00528125, 264.0625, 0, False, 0, False),
+        ("BULLISH", "NEGATIVE_GEX", "CALL", 0.0125, 625.0, 2, True, 1, True),
+        ("BULLISH", "POSITIVE_GEX", "CALL", 0.008125, 406.25, 1, True, 1, True),
+        ("BULLISH", "NEGATIVE_GEX", "PUT", 0.00845, 422.5, 1, True, 1, True),
+        ("BULLISH", "POSITIVE_GEX", "PUT", 0.0054925, 274.625, 0, False, 0, False),
+    )
+    for (
+        eff_bias,
+        gex,
+        direction,
+        exp_alloc,
+        exp_debit,
+        exp_ld_cts,
+        exp_ld_acc,
+        exp_cs_cts,
+        exp_cs_acc,
+    ) in oracle_cases:
+        for entry_struct in ("long_option", "debit_spread", "credit_spread"):
+            max_risk = 400.0 if entry_struct == "credit_spread" else None
+            d_legacy = compute_asymmetric_position_size(
+                account_equity=legacy_cfg.account_equity,
+                direction=cast(Any, direction),
+                gex_regime=cast(Any, gex),
+                entry_limit_price=2.75,
+                config=legacy_cfg,
+                effective_daily_bias=cast(Any, eff_bias),
+                max_risk_per_contract_usd=max_risk,
+                entry_structure=cast(Any, entry_struct),
+            )
+            d_explicit = compute_asymmetric_position_size(
+                account_equity=explicit_cfg.account_equity,
+                direction=cast(Any, direction),
+                gex_regime=cast(Any, gex),
+                entry_limit_price=2.75,
+                config=explicit_cfg,
+                effective_daily_bias=cast(Any, eff_bias),
+                max_risk_per_contract_usd=max_risk,
+                entry_structure=cast(Any, entry_struct),
+            )
+            exp_cts, exp_acc = (
+                (exp_cs_cts, exp_cs_acc)
+                if entry_struct == "credit_spread"
+                else (exp_ld_cts, exp_ld_acc)
+            )
+            assert d_legacy == d_explicit
+            assert d_legacy.accepted is exp_acc
+            assert d_legacy.contracts == exp_cts
+            assert d_legacy.alloc_pct == pytest.approx(exp_alloc)
+            assert d_legacy.max_debit_usd == pytest.approx(exp_debit)
+            if exp_acc:
+                assert d_legacy.reason == "SIZING_OK"
+            else:
+                assert "contracts == 0" in d_legacy.reason
+
+    d_invalid = compute_asymmetric_position_size(
+        account_equity=legacy_cfg.account_equity,
+        direction="PUT",
+        gex_regime="NEGATIVE_GEX",
+        entry_limit_price=0.0,
+        config=legacy_cfg,
+        max_risk_per_contract_usd=None,
+        entry_structure="long_option",
+    )
+    assert d_invalid.accepted is False
+    assert d_invalid.contracts == 0
+    assert d_invalid.reason == "Invalid non-positive contract risk cost"
+
+
+def test_wave8a_m6_wave8a_grid_and_cli_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M6: Wave 8A 12-candidate grid invariants, canonical parity, and --grid wave8a CLI smoke."""
+    import json
+
+    from walk_forward_short_dte import main as wfa_cli_main
+
+    w8a = build_wave8a_hypothesis_grid(InstitutionalOptionsConfig())
+    assert len(w8a) == 12
+    assert [c.complexity_rank for c in w8a] == list(range(12))
+    assert [c.candidate_id for c in w8a] == [
+        "W8A_C00_w6c02_10k_tier1_control",
+        "W8A_C01_w6c02_10k_tier2_parity",
+        "W8A_C02_tier1_no_call_b",
+        "W8A_C03_tier2_no_call_b",
+        "W8A_C04_tier1_eod_all",
+        "W8A_C05_tier2_eod_all",
+        "W8A_C06_tier1_no_put_ds",
+        "W8A_C07_tier2_no_put_ds",
+        "W8A_C08_tier2_long_only_all",
+        "W8A_C09_tier2_ivr85_ds",
+        "W8A_C10_stoprisk_125_cap70",
+        "W8A_C11_stoprisk_160_cap80",
+    ]
+    assert all(c.config.account_equity == pytest.approx(10_000.0) for c in w8a)
+    for idx, c in enumerate(w8a):
+        expected_eod = "ALL" if idx in (4, 5) else "SELECTIVE"
+        assert c.config.risk.eod_unlocked_flatten_mode == expected_eod
+    assert w8a[0].config.layer1.positive_gex_sizing_mult == pytest.approx(0.90)
+    assert w8a[10].config.layer1.positive_gex_sizing_mult == pytest.approx(0.90)
+    assert w8a[1].config.layer1.positive_gex_sizing_mult == pytest.approx(0.70)
+    assert w8a[11].config.layer1.positive_gex_sizing_mult == pytest.approx(0.70)
+
+    for idx in range(10):
+        assert w8a[idx].config.risk.sizing_mode == "NOTIONAL_ALLOC"
+    assert w8a[10].config.risk.sizing_mode == "STOP_RISK_PCT"
+    assert w8a[10].config.risk.put_stop_risk_pct == pytest.approx(0.0125)
+    assert w8a[10].config.risk.call_stop_risk_pct == pytest.approx(0.0110)
+    assert w8a[10].config.risk.max_position_notional_pct == pytest.approx(0.070)
+    assert w8a[10].config.risk.global_daily_drawdown_pct == pytest.approx(0.030)
+    assert w8a[11].config.risk.sizing_mode == "STOP_RISK_PCT"
+    assert w8a[11].config.risk.put_stop_risk_pct == pytest.approx(0.0160)
+    assert w8a[11].config.risk.call_stop_risk_pct == pytest.approx(0.0125)
+    assert w8a[11].config.risk.max_position_notional_pct == pytest.approx(0.080)
+    assert w8a[11].config.risk.global_daily_drawdown_pct == pytest.approx(0.035)
+
+    expected_grid: tuple[
+        tuple[float, float, float, float, float, float, bool, str, bool, bool, float, str],
+        ...,
+    ] = (
+        (
+            0.90, 0.050, 0.060, 0.0520, 0.060, 0.030,
+            True, "SELECTIVE", True, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.70, 0.065, 0.080, 0.0625, 0.075, 0.035,
+            True, "SELECTIVE", True, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.90, 0.050, 0.060, 0.0520, 0.060, 0.030,
+            False, "SELECTIVE", True, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.70, 0.065, 0.080, 0.0625, 0.075, 0.035,
+            False, "SELECTIVE", True, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.90, 0.050, 0.060, 0.0520, 0.060, 0.030,
+            False, "ALL", True, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.70, 0.065, 0.080, 0.0625, 0.075, 0.035,
+            False, "ALL", True, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.90, 0.050, 0.060, 0.0520, 0.060, 0.030,
+            False, "SELECTIVE", False, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.70, 0.065, 0.080, 0.0625, 0.075, 0.035,
+            False, "SELECTIVE", False, True, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.70, 0.065, 0.080, 0.0625, 0.075, 0.035,
+            False, "SELECTIVE", False, False, 60.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.70, 0.065, 0.080, 0.0625, 0.075, 0.035,
+            False, "SELECTIVE", True, True, 85.0, "NOTIONAL_ALLOC",
+        ),
+        (
+            0.90, 0.050, 0.060, 0.0520, 0.060, 0.030,
+            False, "SELECTIVE", False, True, 60.0, "STOP_RISK_PCT",
+        ),
+        (
+            0.70, 0.065, 0.080, 0.0625, 0.075, 0.035,
+            False, "SELECTIVE", False, True, 60.0, "STOP_RISK_PCT",
+        ),
+    )
+
+    # Parity check with canonical_tier13_short_dte.json on all Wave 8A overrides
+    canon_cfg = InstitutionalOptionsConfig.from_json_file(
+        Path("outputs/canonical_tier13_short_dte.json")
+    )
+    w8a_canon = build_wave8a_hypothesis_grid(canon_cfg)
+    assert len(w8a_canon) == 12
+    assert [c.candidate_id for c in w8a_canon] == [c.candidate_id for c in w8a]
+    assert [c.complexity_rank for c in w8a_canon] == [c.complexity_rank for c in w8a]
+
+    for grid in (w8a, w8a_canon):
+        for cand, (
+            pos_gex, put_pct, put_max, call_pct, call_max, dd_pct,
+            call_b, eod, put_ds, call_ds, ivr, mode,
+        ) in zip(grid, expected_grid, strict=True):
+            assert cand.config.layer1.positive_gex_sizing_mult == pytest.approx(pos_gex)
+            assert cand.config.risk.put_alloc_pct == pytest.approx(put_pct)
+            assert cand.config.risk.put_alloc_max_pct == pytest.approx(put_max)
+            assert cand.config.risk.call_alloc_pct == pytest.approx(call_pct)
+            assert cand.config.risk.call_alloc_max_pct == pytest.approx(call_max)
+            assert cand.config.risk.global_daily_drawdown_pct == pytest.approx(dd_pct)
+            assert cand.config.layer2.enable_call_setup_b is call_b
+            assert cand.config.risk.eod_unlocked_flatten_mode == eod
+            assert cand.config.layer3.allow_high_iv_put_debit_spread is put_ds
+            assert cand.config.layer3.allow_high_iv_call_debit_spread is call_ds
+            assert cand.config.layer3.high_iv_rank_threshold == pytest.approx(ivr)
+            assert cand.config.risk.sizing_mode == mode
+    for c_canon, c_def in zip(w8a_canon, w8a, strict=True):
+        assert c_canon.config.account_equity == pytest.approx(c_def.config.account_equity)
+        assert c_canon.config.layer1.positive_gex_sizing_mult == pytest.approx(
+            c_def.config.layer1.positive_gex_sizing_mult
+        )
+        assert c_canon.config.layer2.enable_put_setup_a == c_def.config.layer2.enable_put_setup_a
+        assert c_canon.config.layer2.enable_put_setup_b == c_def.config.layer2.enable_put_setup_b
+        assert c_canon.config.layer2.enable_call_setup_a == c_def.config.layer2.enable_call_setup_a
+        assert c_canon.config.layer2.enable_call_setup_b == c_def.config.layer2.enable_call_setup_b
+        assert (
+            c_canon.config.layer3.call_structure_mode == c_def.config.layer3.call_structure_mode
+        )
+        assert (
+            c_canon.config.layer3.call_dte_tier_override
+            == c_def.config.layer3.call_dte_tier_override
+        )
+        assert (
+            c_canon.config.layer3.credit_dte_tier_override
+            == c_def.config.layer3.credit_dte_tier_override
+        )
+        assert (
+            c_canon.config.layer3.allow_high_iv_put_debit_spread
+            == c_def.config.layer3.allow_high_iv_put_debit_spread
+        )
+        assert (
+            c_canon.config.layer3.allow_high_iv_call_debit_spread
+            == c_def.config.layer3.allow_high_iv_call_debit_spread
+        )
+        assert c_canon.config.layer3.high_iv_rank_threshold == pytest.approx(
+            c_def.config.layer3.high_iv_rank_threshold
+        )
+        assert c_canon.config.risk.sizing_mode == c_def.config.risk.sizing_mode
+        assert c_canon.config.risk.put_stop_risk_pct == c_def.config.risk.put_stop_risk_pct
+        assert c_canon.config.risk.call_stop_risk_pct == c_def.config.risk.call_stop_risk_pct
+        assert (
+            c_canon.config.risk.max_position_notional_pct
+            == c_def.config.risk.max_position_notional_pct
+        )
+        assert c_canon.config.risk.global_daily_drawdown_pct == pytest.approx(
+            c_def.config.risk.global_daily_drawdown_pct
+        )
+        assert (
+            c_canon.config.risk.eod_unlocked_flatten_mode
+            == c_def.config.risk.eod_unlocked_flatten_mode
+        )
+        assert (
+            c_canon.config.risk.allow_selective_trend_window
+            == c_def.config.risk.allow_selective_trend_window
+        )
+        assert c_canon.config.layer1.min_vix_entry == canon_cfg.layer1.min_vix_entry
+        assert c_canon.config.anchor_pivots == canon_cfg.anchor_pivots
+
+    # Compact 2x3 monkeypatched --grid wave8a CLI smoke test
+    q_syn = (
+        QuarterSlice("Q1", "2026-06-15", "2026-06-16"),
+        QuarterSlice("Q2", "2026-06-17", "2026-06-18"),
+        QuarterSlice("Q3", "2026-06-19", "2026-06-22"),
+    )
+    all_d = [
+        date(2026, 6, 15), date(2026, 6, 16),
+        date(2026, 6, 17), date(2026, 6, 18),
+        date(2026, 6, 19), date(2026, 6, 22),
+    ]
+    spy_5m = _make_rth_bars(all_d, base_price=600.0, step_per_bar=0.02, volume=150_000.0)
+    qqq_5m = _make_rth_bars(all_d, base_price=500.0, step_per_bar=0.02, volume=150_000.0)
+    vix_5m = _make_rth_bars(all_d, base_price=16.5, step_per_bar=-0.01, volume=0.0)
+    two_cands = (w8a[0], w8a[10])
+    monkeypatch.setattr(wfa_cli_mod, "DEFAULT_WAVE4_QUARTERS", q_syn)
+    monkeypatch.setattr(wfa_cli_mod, "build_wave8a_hypothesis_grid", lambda _cfg: two_cands)
+
+    d_5m = tmp_path / "ohlcv_5m"
+    store_5m = RthBarStore(d_5m, timeframe="5m", rth_only=False)
+    store_5m.save_symbol("SPY", spy_5m)
+    store_5m.save_symbol("QQQ", qqq_5m)
+    store_5m.save_symbol("$VIX", vix_5m)
+    out_wfa = tmp_path / "w8a_out"
+    rc = wfa_cli_main(
+        [
+            "--data-dir", str(d_5m),
+            "--out-dir", str(out_wfa),
+            "--vix-symbol", "$VIX",
+            "--grid", "wave8a",
+            "--train-quarters-rolling", "1",
+            "--min-is-trades", "15",
+            "--modified-sharpe",
+        ]
+    )
+    assert rc == 0
+    cfg_path = out_wfa / "selected_consensus_config.json"
+    meta_path = out_wfa / "selected_consensus_meta.json"
+    assert cfg_path.is_file()
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["candidate_id"] in {c.candidate_id for c in two_cands}
+    reloaded = InstitutionalOptionsConfig.from_json_file(cfg_path)
+    assert reloaded.account_equity == pytest.approx(10_000.0)
+
 
 
 

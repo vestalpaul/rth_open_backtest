@@ -1599,6 +1599,7 @@ def compute_asymmetric_position_size(
     has_gex_wall_magnet: bool = True,
     effective_daily_bias: DailyTrendBias | None = None,
     max_risk_per_contract_usd: float | None = None,
+    entry_structure: Literal["long_option", "debit_spread", "credit_spread"] = "long_option",
 ) -> SizingDecision:
     """Compute asymmetric Put/Call integer contract count with Positive-GEX haircut."""
     risk = config.risk
@@ -1637,6 +1638,119 @@ def compute_asymmetric_position_size(
         bias == "BULLISH" and direction == "PUT"
     ):
         mult *= config.layer1.counter_trend_sizing_mult
+
+    if risk.sizing_mode == "STOP_RISK_PCT":
+        contract_cost = (
+            float(max_risk_per_contract_usd)
+            if max_risk_per_contract_usd is not None
+            else (float(entry_limit_price) * float(risk.contract_multiplier))
+        )
+        if not math.isfinite(contract_cost) or contract_cost <= 0.0:
+            return SizingDecision(
+                accepted=False,
+                contracts=0,
+                alloc_pct=0.0,
+                max_debit_usd=0.0,
+                reason="Invalid non-positive contract risk cost",
+            )
+        if not math.isfinite(account_equity) or account_equity <= 0.0:
+            return SizingDecision(
+                accepted=False,
+                contracts=0,
+                alloc_pct=0.0,
+                max_debit_usd=0.0,
+                reason="Invalid non-positive account equity",
+            )
+        if entry_structure == "credit_spread":
+            credit_stop_usd = (
+                float(entry_limit_price)
+                * float(risk.contract_multiplier)
+                * abs(risk.credit_spread_stop_loss_mult)
+            )
+            if not math.isfinite(credit_stop_usd) or credit_stop_usd <= 0.0:
+                return SizingDecision(
+                    accepted=False,
+                    contracts=0,
+                    alloc_pct=0.0,
+                    max_debit_usd=0.0,
+                    reason="Invalid non-positive credit spread stop risk",
+                )
+            stop_loss_per_contract_usd = min(contract_cost, credit_stop_usd)
+            eff_stop_frac = stop_loss_per_contract_usd / contract_cost
+        else:
+            eff_stop_frac = (
+                abs(risk.debit_spread_hard_stop_pct)
+                if (
+                    entry_structure == "debit_spread"
+                    and risk.debit_spread_hard_stop_pct is not None
+                )
+                else abs(
+                    risk.put_hard_premium_stop_pct
+                    if direction == "PUT"
+                    else risk.call_hard_premium_stop_pct
+                )
+            )
+            stop_loss_per_contract_usd = contract_cost * eff_stop_frac
+        if (
+            not math.isfinite(stop_loss_per_contract_usd)
+            or stop_loss_per_contract_usd <= 0.0
+            or not math.isfinite(eff_stop_frac)
+            or eff_stop_frac <= 0.0
+        ):
+            return SizingDecision(
+                accepted=False,
+                contracts=0,
+                alloc_pct=0.0,
+                max_debit_usd=0.0,
+                reason="Invalid non-positive planned stop risk per contract",
+            )
+        raw_stop_pct = risk.put_stop_risk_pct if direction == "PUT" else risk.call_stop_risk_pct
+        base_stop_risk_pct = (
+            raw_stop_pct if raw_stop_pct is not None else (base_alloc * eff_stop_frac)
+        )
+        eff_stop_risk_pct = base_stop_risk_pct * mult
+        target_stop_risk_usd = float(account_equity) * eff_stop_risk_pct
+        contracts_by_risk = int(math.floor(target_stop_risk_usd / stop_loss_per_contract_usd))
+        risk_debit_budget_usd = target_stop_risk_usd / eff_stop_frac
+        if risk.max_position_notional_pct is not None:
+            hard_notional_cap_usd: float | None = (
+                float(account_equity) * risk.max_position_notional_pct
+            )
+            contracts_by_cap = int(math.floor(hard_notional_cap_usd / contract_cost))
+            contracts = min(contracts_by_risk, contracts_by_cap)
+            effective_debit_budget_usd = min(risk_debit_budget_usd, hard_notional_cap_usd)
+        else:
+            hard_notional_cap_usd = None
+            contracts = contracts_by_risk
+            effective_debit_budget_usd = risk_debit_budget_usd
+        eff_alloc_pct = effective_debit_budget_usd / float(account_equity)
+        if contracts < 1:
+            if hard_notional_cap_usd is None:
+                reason = (
+                    f"contracts == 0 (stop_risk=${target_stop_risk_usd:.2f} < "
+                    f"stop_cost=${stop_loss_per_contract_usd:.2f})"
+                )
+            else:
+                reason = (
+                    f"contracts == 0 (stop_risk=${target_stop_risk_usd:.2f} vs "
+                    f"stop_cost=${stop_loss_per_contract_usd:.2f}, "
+                    f"cap=${hard_notional_cap_usd:.2f} vs cost=${contract_cost:.2f})"
+                )
+            return SizingDecision(
+                accepted=False,
+                contracts=0,
+                alloc_pct=eff_alloc_pct,
+                max_debit_usd=effective_debit_budget_usd,
+                reason=reason,
+            )
+        return SizingDecision(
+            accepted=True,
+            contracts=contracts,
+            alloc_pct=eff_alloc_pct,
+            max_debit_usd=effective_debit_budget_usd,
+            reason="SIZING_OK",
+        )
+
     eff_alloc = base_alloc * mult
     max_debit_usd = float(account_equity) * eff_alloc
     contract_cost = (

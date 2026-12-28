@@ -46,6 +46,20 @@ try {
             }
         }
 
+        $blockedPathPattern = '^(?:(?:.*[\\/])?\.env(?:\.(?!example$).*)?$|schwab_token\.json$|.*[\\/]schwab_token\.json$|\.agents[\\/]brain[\\/]handoff\.md$|data(?:[\\/]|$)|outputs(?:[\\/]|$)|\.chain_mmap_cache(?:[\\/]|$))'
+        $blockedExtPattern = '\.(?:csv|png|html|sqlite|sqlite3|db)$'
+        function Test-BlockedGitPath {
+            param([Parameter(Mandatory)][string]$CandidatePath)
+            $norm = ($CandidatePath.Trim() -replace '^(?:\.[\\/])+', '')
+            return ($norm -match $blockedPathPattern -or $norm -match $blockedExtPattern)
+        }
+
+        foreach ($incPath in $IncludePaths) {
+            if (-not [string]::IsNullOrWhiteSpace($incPath) -and (Test-BlockedGitPath $incPath)) {
+                throw "Refusing to stage blocked IncludePath: $incPath"
+            }
+        }
+
         Invoke-Git @("add", "-u")
         if ($IncludePaths.Count -gt 0) {
             Invoke-Git (@("add", "--") + $IncludePaths)
@@ -54,12 +68,10 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "git diff --cached --name-only failed."
         }
-        $blockedPathPattern = '^(?:\.env|schwab_token\.json|\.agents[\\/]brain[\\/]handoff\.md|data[\\/]|outputs[\\/]|\.chain_mmap_cache[\\/])'
-        $blockedExtPattern = '\.(?:csv|png|html|sqlite|sqlite3|db)$'
-        foreach ($path in $staged) {
-            if ($path -match $blockedPathPattern -or $path -match $blockedExtPattern) {
-                throw "Refusing to commit blocked staged path: $path"
-            }
+        $blockedStaged = @($staged | Where-Object { Test-BlockedGitPath $_ })
+        if ($blockedStaged.Count -gt 0) {
+            & git reset HEAD -- @blockedStaged *> $null
+            throw "Refusing to commit blocked staged path: $($blockedStaged -join ', ')"
         }
         if ($staged.Count -eq 0) {
             Write-Host "No tracked staged changes to commit." -ForegroundColor Yellow

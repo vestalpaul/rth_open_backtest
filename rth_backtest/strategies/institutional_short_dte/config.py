@@ -30,6 +30,7 @@ CallStructureMode = Literal[
 ]
 CreditChartStopMode = Literal["INTRADAY_5M", "SHORT_STRIKE_TOUCH", "NONE"]
 EodUnlockedFlattenMode = Literal["OFF", "SELECTIVE", "ALL"]
+SizingMode = Literal["NOTIONAL_ALLOC", "STOP_RISK_PCT"]
 
 
 @dataclass(frozen=True)
@@ -1388,6 +1389,10 @@ class RiskLimitsConfig:
     disable_5m_chart_stop_on_multiday_debit_spreads: bool = False
     disable_ratchet_on_multiday_spreads: bool = False
     exit_spreads_on_bull_trend_loss: bool = False
+    sizing_mode: SizingMode = "NOTIONAL_ALLOC"
+    put_stop_risk_pct: float | None = None
+    call_stop_risk_pct: float | None = None
+    max_position_notional_pct: float | None = None
 
     def __post_init__(self) -> None:
         if not (self.put_alloc_min_pct <= self.put_alloc_pct <= self.put_alloc_max_pct):
@@ -1591,6 +1596,66 @@ class RiskLimitsConfig:
             val = getattr(self, bool_field)
             if not isinstance(val, bool):
                 raise ValueError(f"{bool_field} must be a bool, got {val!r}")
+        if not isinstance(self.sizing_mode, str) or self.sizing_mode not in (
+            "NOTIONAL_ALLOC",
+            "STOP_RISK_PCT",
+        ):
+            raise ValueError(f"Invalid sizing_mode: {self.sizing_mode!r}")
+        for field_name in (
+            "put_stop_risk_pct",
+            "call_stop_risk_pct",
+            "max_position_notional_pct",
+        ):
+            val = getattr(self, field_name)
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(
+                        f"{field_name} must be a finite float in (0, 1) or None, got {val!r}"
+                    )
+                fval = float(val)
+                if not math.isfinite(fval) or not (0.0 < fval < 1.0):
+                    raise ValueError(
+                        f"{field_name} must be finite and in (0, 1), got {val!r}"
+                    )
+                object.__setattr__(self, field_name, fval)
+        if self.sizing_mode == "STOP_RISK_PCT":
+            if (
+                isinstance(self.put_hard_premium_stop_pct, bool)
+                or not isinstance(self.put_hard_premium_stop_pct, (int, float))
+                or not math.isfinite(self.put_hard_premium_stop_pct)
+                or self.put_hard_premium_stop_pct >= 0.0
+            ):
+                raise ValueError(
+                    "put_hard_premium_stop_pct must be finite and < 0 in STOP_RISK_PCT mode, "
+                    f"got {self.put_hard_premium_stop_pct!r}"
+                )
+            if (
+                isinstance(self.call_hard_premium_stop_pct, bool)
+                or not isinstance(self.call_hard_premium_stop_pct, (int, float))
+                or not math.isfinite(self.call_hard_premium_stop_pct)
+                or self.call_hard_premium_stop_pct >= 0.0
+            ):
+                raise ValueError(
+                    "call_hard_premium_stop_pct must be finite and < 0 in STOP_RISK_PCT mode, "
+                    f"got {self.call_hard_premium_stop_pct!r}"
+                )
+            if self.max_position_notional_pct is not None:
+                if (
+                    self.put_stop_risk_pct is not None
+                    and self.put_stop_risk_pct > self.max_position_notional_pct
+                ):
+                    raise ValueError(
+                        f"put_stop_risk_pct ({self.put_stop_risk_pct}) must be <= "
+                        f"max_position_notional_pct ({self.max_position_notional_pct})"
+                    )
+                if (
+                    self.call_stop_risk_pct is not None
+                    and self.call_stop_risk_pct > self.max_position_notional_pct
+                ):
+                    raise ValueError(
+                        f"call_stop_risk_pct ({self.call_stop_risk_pct}) must be <= "
+                        f"max_position_notional_pct ({self.max_position_notional_pct})"
+                    )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskLimitsConfig:
@@ -1602,6 +1667,9 @@ class RiskLimitsConfig:
                 "single_contract_ratchet_arm_pct",
                 "call_single_contract_ratchet_arm_pct",
                 "call_single_contract_ratchet_floor_pct",
+                "put_stop_risk_pct",
+                "call_stop_risk_pct",
+                "max_position_notional_pct",
             }
         )
         optional_int_fields = frozenset({"max_concurrent_same_direction"})
@@ -1620,9 +1688,14 @@ class RiskLimitsConfig:
                 kwargs[k] = default_val
             elif k in optional_float_fields:
                 val = data[k]
-                if val is not None and isinstance(val, bool):
-                    raise ValueError(f"{k} must be a float or None, got bool {val}")
+                if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float))):
+                    raise ValueError(f"{k} must be a float or None, got {val!r}")
                 kwargs[k] = float(val) if val is not None else None
+            elif k == "sizing_mode":
+                val = data[k]
+                if not isinstance(val, str):
+                    raise ValueError(f"{k} must be a string, got {val!r}")
+                kwargs[k] = cast(SizingMode, val)
             elif k in optional_int_fields:
                 val = data[k]
                 if val is not None and isinstance(val, bool):

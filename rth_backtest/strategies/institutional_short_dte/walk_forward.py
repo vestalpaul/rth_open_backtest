@@ -1093,6 +1093,198 @@ def build_wave7b_hypothesis_grid(
     return validate_unique_candidates(candidates)
 
 
+def build_wave8a_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12 pre-registered Wave 8A small-account sizing & structure candidates."""
+    w6_c02 = build_wave6a_hypothesis_grid(base_cfg)[2].config
+    w8a_base = replace(
+        w6_c02,
+        account_equity=10_000.0,
+        layer2=replace(
+            w6_c02.layer2,
+            enable_put_setup_a=True,
+            enable_put_setup_b=True,
+            enable_call_setup_a=True,
+            enable_call_setup_b=True,
+        ),
+        layer3=replace(
+            w6_c02.layer3,
+            call_structure_mode="DEFAULT",
+            call_dte_tier_override=None,
+            credit_dte_tier_override=None,
+            allow_high_iv_put_debit_spread=True,
+            allow_high_iv_call_debit_spread=True,
+            high_iv_rank_threshold=60.0,
+        ),
+        risk=replace(
+            w6_c02.risk,
+            sizing_mode="NOTIONAL_ALLOC",
+            put_stop_risk_pct=None,
+            call_stop_risk_pct=None,
+            max_position_notional_pct=None,
+            eod_unlocked_flatten_mode="SELECTIVE",
+            allow_selective_trend_window=False,
+        ),
+    )
+    w8a_c00_cfg = replace(
+        w8a_base,
+        layer1=replace(w8a_base.layer1, positive_gex_sizing_mult=0.90),
+        risk=replace(
+            w8a_base.risk,
+            put_alloc_pct=0.050,
+            put_alloc_max_pct=0.060,
+            call_alloc_pct=0.052,
+            call_alloc_max_pct=0.060,
+            global_daily_drawdown_pct=0.030,
+        ),
+    )
+    w8a_c01_cfg = replace(
+        w8a_base,
+        layer1=replace(w8a_base.layer1, positive_gex_sizing_mult=0.70),
+        risk=replace(
+            w8a_base.risk,
+            put_alloc_pct=0.065,
+            put_alloc_max_pct=0.080,
+            call_alloc_pct=0.0625,
+            call_alloc_max_pct=0.075,
+            global_daily_drawdown_pct=0.035,
+        ),
+    )
+    w8a_c02_cfg = replace(
+        w8a_c00_cfg,
+        layer2=replace(w8a_c00_cfg.layer2, enable_call_setup_b=False),
+    )
+    w8a_c03_cfg = replace(
+        w8a_c01_cfg,
+        layer2=replace(w8a_c01_cfg.layer2, enable_call_setup_b=False),
+    )
+    w8a_c04_cfg = replace(
+        w8a_c02_cfg,
+        risk=replace(w8a_c02_cfg.risk, eod_unlocked_flatten_mode="ALL"),
+    )
+    w8a_c05_cfg = replace(
+        w8a_c03_cfg,
+        risk=replace(w8a_c03_cfg.risk, eod_unlocked_flatten_mode="ALL"),
+    )
+    w8a_c06_cfg = replace(
+        w8a_c02_cfg,
+        layer3=replace(w8a_c02_cfg.layer3, allow_high_iv_put_debit_spread=False),
+    )
+    w8a_c07_cfg = replace(
+        w8a_c03_cfg,
+        layer3=replace(w8a_c03_cfg.layer3, allow_high_iv_put_debit_spread=False),
+    )
+    w8a_c08_cfg = replace(
+        w8a_c07_cfg,
+        layer3=replace(w8a_c07_cfg.layer3, allow_high_iv_call_debit_spread=False),
+    )
+    w8a_c09_cfg = replace(
+        w8a_c03_cfg,
+        layer3=replace(w8a_c03_cfg.layer3, high_iv_rank_threshold=85.0),
+    )
+    w8a_c10_cfg = replace(
+        w8a_c06_cfg,
+        layer1=replace(w8a_c06_cfg.layer1, positive_gex_sizing_mult=0.90),
+        risk=replace(
+            w8a_c06_cfg.risk,
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0125,
+            call_stop_risk_pct=0.0110,
+            max_position_notional_pct=0.070,
+            global_daily_drawdown_pct=0.030,
+        ),
+    )
+    w8a_c11_cfg = replace(
+        w8a_c07_cfg,
+        layer1=replace(w8a_c07_cfg.layer1, positive_gex_sizing_mult=0.70),
+        risk=replace(
+            w8a_c07_cfg.risk,
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0160,
+            call_stop_risk_pct=0.0125,
+            max_position_notional_pct=0.080,
+            global_daily_drawdown_pct=0.035,
+        ),
+    )
+
+    candidates = (
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C00_w6c02_10k_tier1_control",
+            complexity_rank=0,
+            description="W6_C02 $10k Tier 1 control (pos_gex 0.90, put 5.0%/call 5.2%, DD 3.0%)",
+            config=w8a_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C01_w6c02_10k_tier2_parity",
+            complexity_rank=1,
+            description="W6_C02 $10k Tier 2 parity (pos_gex 0.70, put 6.5%/call 6.25%, DD 3.5%)",
+            config=w8a_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C02_tier1_no_call_b",
+            complexity_rank=2,
+            description="W8A_C00 + enable_call_setup_b=False",
+            config=w8a_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C03_tier2_no_call_b",
+            complexity_rank=3,
+            description="W8A_C01 + enable_call_setup_b=False",
+            config=w8a_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C04_tier1_eod_all",
+            complexity_rank=4,
+            description="W8A_C02 + eod_unlocked_flatten_mode=ALL",
+            config=w8a_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C05_tier2_eod_all",
+            complexity_rank=5,
+            description="W8A_C03 + eod_unlocked_flatten_mode=ALL",
+            config=w8a_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C06_tier1_no_put_ds",
+            complexity_rank=6,
+            description="W8A_C02 + allow_high_iv_put_debit_spread=False",
+            config=w8a_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C07_tier2_no_put_ds",
+            complexity_rank=7,
+            description="W8A_C03 + allow_high_iv_put_debit_spread=False",
+            config=w8a_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C08_tier2_long_only_all",
+            complexity_rank=8,
+            description="W8A_C07 + allow_high_iv_call_debit_spread=False",
+            config=w8a_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C09_tier2_ivr85_ds",
+            complexity_rank=9,
+            description="W8A_C03 + high_iv_rank_threshold=85.0",
+            config=w8a_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C10_stoprisk_125_cap70",
+            complexity_rank=10,
+            description="W8A_C06 + STOP_RISK_PCT (put 1.25%/call 1.10%, cap 7.0%, pos_gex 0.90)",
+            config=w8a_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W8A_C11_stoprisk_160_cap80",
+            complexity_rank=11,
+            description="W8A_C07 + STOP_RISK_PCT (put 1.60%/call 1.25%, cap 8.0%, pos_gex 0.70)",
+            config=w8a_c11_cfg,
+        ),
+    )
+    return validate_unique_candidates(candidates)
+
+
 def select_modal_consensus_candidate(
     folds_df: pd.DataFrame,
     candidates: Sequence[ShortDteCandidateSpec],
