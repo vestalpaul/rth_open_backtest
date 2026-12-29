@@ -45,7 +45,9 @@ _TIMEFRAME_RANK_MINUTES: dict[str, int] = {
 
 OHLCV_COLUMNS: tuple[str, ...] = ("open", "high", "low", "close", "volume")
 CSV_COLUMNS: list[str] = ["timestamp", "open", "high", "low", "close", "volume"]
-SIGNED_INTERNAL_SYMBOLS: frozenset[str] = frozenset({"$TICK", "$ADD", "$VOLD", "NYSE_TICK"})
+SIGNED_INTERNAL_SYMBOLS: frozenset[str] = frozenset(
+    {"$TICK", "$TICK_BC", "$ADD", "$VOLD", "NYSE_TICK"}
+)
 
 
 def is_signed_internal_symbol(symbol: str) -> bool:

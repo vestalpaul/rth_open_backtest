@@ -43,7 +43,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--chain-dir", type=Path, default=None)
     parser.add_argument("--config-json", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("./outputs/w4_walk_forward"))
-    parser.add_argument("--vix-symbol", type=str, default="$VIX")
+    parser.add_argument("--vix-symbol", type=str, default="$VIX_BC")
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
     parser.add_argument("--breadth-symbol", type=str, default=None)
     parser.add_argument(

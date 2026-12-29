@@ -1204,7 +1204,7 @@ def test_runner_cli_and_tearsheet_smoke(tmp_path: Path) -> None:
     store = RthBarStore(data_dir, timeframe="5m", rth_only=False)
     store.save_symbol("SPY", spy_5m)
     store.save_symbol("QQQ", qqq_5m)
-    store.save_symbol("$VIX", vix_5m)
+    store.save_symbol("$VIX_BC", vix_5m)
 
     cfg = InstitutionalOptionsConfig()
     cfg_path = cfg.to_json_file(tmp_path / "inst_cfg.json")
@@ -2074,7 +2074,8 @@ def test_cli_missing_vix_warning_and_5m_tick_fallback(
     )
     assert rc == 0
     captured = capsys.readouterr().out
-    assert "WARNING: VIX bars missing for --vix-symbol '$VIX'" in captured
+    assert "WARNING: VIX bars missing for --vix-symbol '$VIX_BC'" in captured
+    assert "--vix-symbol '$VIX'" in captured
     assert "--vix-symbol '$VIX.X'" in captured
     assert "--vix-symbol VIXY" in captured
     assert "using 5m TICK fallback" in captured
@@ -2551,7 +2552,7 @@ def test_causal_start_end_date_windowing_hide_the_future_and_warmup(
     store = RthBarStore(data_dir, timeframe="5m", rth_only=False)
     store.save_symbol("SPY", spy)
     store.save_symbol("QQQ", qqq)
-    store.save_symbol("$VIX", vix)
+    store.save_symbol("$VIX_BC", vix)
     rc = cli_main(
         [
             "--data-dir",
@@ -5506,7 +5507,7 @@ def test_wave1_splice_tick_bars_and_cli_1m_session_gap_warning(
     vix_5m = _make_rth_bars([d_oct30, d_nov02], base_price=20.0, step_per_bar=0.0, volume=0.0)
     store_5m.save_symbol("SPY", spy_5m)
     store_5m.save_symbol("QQQ", qqq_5m)
-    store_5m.save_symbol("$VIX", vix_5m)
+    store_5m.save_symbol("$VIX_BC", vix_5m)
     RthBarStore(dir_5m, timeframe="5m", rth_only=True).save_symbol("$TICK", tick_5m)
 
     # Only provide Nov 02 in 1m store (missing Oct 30)
@@ -11533,11 +11534,11 @@ def test_hygiene_cli_vix_symbol_default_parity_and_override(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Both short-DTE CLIs default --vix-symbol to $VIX and honor explicit overrides."""
+    """Both short-DTE CLIs default --vix-symbol to $VIX_BC and honor explicit overrides."""
     import backtest_short_dte_options as bt_cli_mod
 
-    assert bt_cli_mod.parse_args([]).vix_symbol == "$VIX"
-    assert wfa_cli_mod.parse_args([]).vix_symbol == "$VIX"
+    assert bt_cli_mod.parse_args([]).vix_symbol == "$VIX_BC"
+    assert wfa_cli_mod.parse_args([]).vix_symbol == "$VIX_BC"
 
     dates = [date(2026, 12, 14)]
     data_dir = tmp_path / "data_5m"

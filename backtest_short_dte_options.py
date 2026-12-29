@@ -135,7 +135,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=["BEARISH", "BULLISH", "NEUTRAL"],
         default=None,
     )
-    parser.add_argument("--vix-symbol", type=str, default="$VIX")
+    parser.add_argument("--vix-symbol", type=str, default="$VIX_BC")
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
     parser.add_argument("--breadth-symbol", type=str, default=None)
     parser.add_argument("--start-date", type=str, default=None)
@@ -190,7 +190,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"WARNING: VIX bars missing for --vix-symbol '{args.vix_symbol}' in "
             f"{args.data_dir}; Put/Call VIX alignment gates will reject entries. "
-            "Check --vix-symbol '$VIX', --vix-symbol '$VIX.X', or --vix-symbol VIXY."
+            "Check --vix-symbol '$VIX_BC', --vix-symbol '$VIX', "
+            "--vix-symbol '$VIX.X', or --vix-symbol VIXY."
         )
 
     tick_1m: pd.DataFrame | None = None

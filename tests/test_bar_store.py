@@ -199,11 +199,14 @@ def test_extended_hours_cross_midnight_1h_resampling_preserves_volume_and_dates(
 def test_signed_internal_symbols_preserve_negative_and_zero_bars(tmp_path: Path) -> None:
     """$TICK/$ADD/$VOLD/NYSE_TICK preserve <= 0 OHLC bars while equities still reject <= 0."""
     assert is_signed_internal_symbol("$TICK") is True
+    assert is_signed_internal_symbol("$TICK_BC") is True
+    assert is_signed_internal_symbol(" $tick_bc ") is True
     assert is_signed_internal_symbol(" $add ") is True
     assert is_signed_internal_symbol("$VOLD") is True
     assert is_signed_internal_symbol("nyse_tick") is True
     assert is_signed_internal_symbol("SPY") is False
     assert is_signed_internal_symbol("$VIX.X") is False
+    assert is_signed_internal_symbol("$VIX_BC") is False
 
     ts0 = datetime(2025, 6, 2, 9, 30, tzinfo=ET_TZ).astimezone(UTC)
     ts1 = datetime(2025, 6, 2, 9, 35, tzinfo=ET_TZ).astimezone(UTC)
@@ -236,6 +239,11 @@ def test_signed_internal_symbols_preserve_negative_and_zero_bars(tmp_path: Path)
     reloaded = store.load_symbol("$TICK")
     assert len(reloaded) == 3
     assert float(reloaded["low"].iloc[0]) == -1250.0
+
+    store.save_symbol("$TICK_BC", raw)
+    reloaded_bc = store.load_symbol("$TICK_BC")
+    assert len(reloaded_bc) == 3
+    assert float(reloaded_bc["low"].iloc[0]) == -1250.0
 
     store.save_symbol("SPY", raw)
     assert store.load_symbol("SPY").empty
