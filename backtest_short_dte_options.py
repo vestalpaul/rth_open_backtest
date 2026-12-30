@@ -138,6 +138,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vix-symbol", type=str, default="$VIX_BC")
     parser.add_argument("--tick-symbol", type=str, default="$TICK")
     parser.add_argument("--breadth-symbol", type=str, default=None)
+    parser.add_argument("--primary-symbols", nargs="+", default=None)
     parser.add_argument("--start-date", type=str, default=None)
     parser.add_argument("--end-date", type=str, default=None)
     parser.add_argument("--sqlite-path", type=Path, default=None)
@@ -167,6 +168,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             cast(DailyTrendBias, args.bias) if args.bias is not None else cfg.daily_trend_bias
         ),
     )
+    if args.primary_symbols is not None:
+        normalized_symbols = [
+            s.strip().upper() for s in args.primary_symbols if s and s.strip()
+        ]
+        if not normalized_symbols:
+            raise ValueError("--primary-symbols must contain at least one non-empty symbol")
+        cfg = replace(cfg, primary_symbols=tuple(dict.fromkeys(normalized_symbols)))
 
     store_5m = RthBarStore(args.data_dir, timeframe="5m", rth_only=False)
     bars_5m = store_5m.load_universe(cfg.primary_symbols)

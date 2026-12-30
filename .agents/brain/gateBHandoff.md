@@ -1,16 +1,17 @@
-# Gate B Handoff — Wave 8B Test-Only Zero-Backlog Remediation
+# Gate B Handoff — Wave 9 Remediation Round 2
 
-- **Active Gate B Mode:** `Mode B: Fast Micro-Audit` (test-only remediation; `0` production `.py` files modified since `Mode A` `D42768F29BD26E4B853939F23BE51A541C5A005FDC5B9C66291C5A5ED19001EE`)
-- **Closed IDs:** `W8B-LOW-01`, `W8B-LOW-02`, `W8B-LOW-03`
-- **GATE_A_HASH:** `B63AFB8677DA0D6438761B3AC190C6C949EE5EE9F2B8AA365C34C49AE9DC5A3C`
-- **FILES:** `42` (`41` `.py` + `pyproject.toml`)
-- **Inline Suppressions:** `0` (`# noqa` / `# type: ignore` / `# pyright: ignore`)
-- **ruff check --no-cache .:** `All checks passed!` (`0` errors)
-- **basedpyright:** `0 errors, 0 warnings, 0 notes`
-- **pytest -v:** `155/155 PASS` (`3` upstream deprecation warnings, `646.22s` / `0:10:46`)
-- **Production Freeze Proof:** `PROD_SHA256=3124FCE94C309713F73AB1B6F19BD2F59B71607B3A0D8BB29D4B555C313E9B36` (`FILES=34`: `rth_backtest/**/*.py`, root `*.py`, `pyproject.toml`, `outputs/canonical_tier13_short_dte.json` bit-identical pre/post edit)
-- **Modified Lines (`tests/test_institutional_short_dte.py`):**
-  - `L13052-13053` (`W8B-LOW-02`)
-  - `L13251-13310`, `L13527-13586`, `L13862-14079` (`W8B-LOW-01`)
-  - `L14124-14167` (`W8B-LOW-03`)
-- **Targeted Sub-Mutants (`10`):** `M4_06`, `M5_16b`, `M5_17b`, `M5_18`, `M5_19`, `M5_20`, `M5_21`, `RUN_05`, `RUN_06`, `M6_01`
+- **Active Gate B Mode:** Mode B: Fast Micro-Audit
+- **Closed Finding IDs:** `W9-B-01`, `W9-B-02`, `W9-LOW-01`, `W9-LOW-02`, `W9-LOW-03` (`5/5` closed -> `0` open backlog)
+- **Gate A Verification:** `GATE_A_HASH=40FAC99C76CC0FA05BE0288FA5125B536002A3B1935005330B9F87BA62C4DA60` `FILES=43` (`42` `.py` + `pyproject.toml`, `0` suppressions, `ruff 0`, `basedpyright 0/0/0`, `pytest 161/161 PASS`)
+- **Protected Critical-Path Freeze:** `PROTECTED_SHA256=283B525FD0B414662B39462A343144715577E23A815CF0BD8FBE925A37C319E9` (`COUNT=33`, `0` Protected Critical-Path mutations; `outputs/canonical_tier13_short_dte.json` untouched)
+
+## Modified Ranges (`path:line`)
+- `pyproject.toml:28-30` — `[project.optional-dependencies].barchart = ["playwright"]`
+- `download_barchart_1m.py:19,203-312,408-415,566-573` — `_redact_debug_input_value`, `_find_date_inputs` CWE-532 redaction, `[WARN]` dropdown logging, finite `_clean_float`
+- `tests/test_bar_store.py:8-15,397-532` — `test_barchart_downloader_redaction_warn_clean_float_and_optional_dep`
+- `tests/test_institutional_short_dte.py:14675-14691,15400-15505` — `test_wave9_m1` (`M1f`/`M1g`), `test_wave9_m4` (`M4b`/`M4c`/`M4d`/`M4i`)
+
+## Targeted Gate B Mode B Re-Audit Mutants
+- `M4b`, `M4c`, `M4d`, `M4i`, `M1f`, `M1g`
+- Barchart redaction / `[WARN]` / `_clean_float` (`W9-B-02`, `W9-LOW-02`)
+- Optional dependency contract (`W9-LOW-01`)

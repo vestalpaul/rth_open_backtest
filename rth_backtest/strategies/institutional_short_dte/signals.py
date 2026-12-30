@@ -1023,6 +1023,7 @@ class _PendingBreakdown:
     level_price: float
     bars_elapsed: int = 0
     break_rvol: float = float("nan")
+    min_approach_rvol: float = float("inf")
 
 
 @dataclass
@@ -1236,14 +1237,10 @@ class SetupStateMachine:
                     or (
                         math.isfinite(pending.break_rvol)
                         and (
-                            (
-                                ctx.prev_rvol_5m is not None
-                                and math.isfinite(ctx.prev_rvol_5m)
-                                and ctx.prev_rvol_5m < pending.break_rvol
-                            )
+                            pending.bars_elapsed == 1
                             or (
-                                math.isfinite(ctx.rvol_5m)
-                                and ctx.rvol_5m < pending.break_rvol
+                                math.isfinite(pending.min_approach_rvol)
+                                and pending.min_approach_rvol < pending.break_rvol
                             )
                         )
                     )
@@ -1279,6 +1276,9 @@ class SetupStateMachine:
                     )
                     del self._pending_breakdowns[key]
                     put_b_emitted = True
+
+                if key in self._pending_breakdowns and math.isfinite(ctx.rvol_5m):
+                    pending.min_approach_rvol = min(pending.min_approach_rvol, ctx.rvol_5m)
 
             # Phase 1 breakdown detection (never fires PUT_SETUP_B on the break bar itself).
             if rvol_ok:

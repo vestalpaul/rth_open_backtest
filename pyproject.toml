@@ -25,6 +25,9 @@ dev = [
     "ruff",
     "basedpyright",
 ]
+barchart = [
+    "playwright",
+]
 
 [tool.setuptools]
 py-modules = [
@@ -36,6 +39,7 @@ py-modules = [
     "walk_forward_short_dte",
     "download_thetadata_chains",
     "download_thetadata_ohlcv",
+    "download_barchart_1m",
     "thetadata_cli",
     "combine_portfolio_sleeves",
 ]
@@ -69,6 +73,7 @@ include = [
     "walk_forward_short_dte.py",
     "download_thetadata_chains.py",
     "download_thetadata_ohlcv.py",
+    "download_barchart_1m.py",
     "thetadata_cli.py",
     "combine_portfolio_sleeves.py",
     "tests",

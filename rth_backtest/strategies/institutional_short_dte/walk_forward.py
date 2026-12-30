@@ -20,7 +20,11 @@ from rth_backtest.analytics import (
     compute_portfolio_analytics,
 )
 from rth_backtest.options.chain_store import OptionChainPort
-from rth_backtest.strategies.institutional_short_dte.config import InstitutionalOptionsConfig
+from rth_backtest.options.pricing import to_et_timestamp
+from rth_backtest.strategies.institutional_short_dte.config import (
+    InstitutionalOptionsConfig,
+    MacroCatalyst,
+)
 from rth_backtest.strategies.institutional_short_dte.runner import (
     InstitutionalBacktestResult,
     InstitutionalShortDteRunner,
@@ -57,6 +61,269 @@ DEFAULT_WAVE4_QUARTERS: tuple[QuarterSlice, ...] = (
     QuarterSlice(name="Q4", start_date="2026-04-01", end_date="2026-06-12"),
     QuarterSlice(name="Q5", start_date="2026-06-15", end_date="2026-09-30"),
     QuarterSlice(name="Q6", start_date="2026-10-01", end_date="2026-12-16"),
+)
+
+DEFAULT_WAVE9_MULTIYEAR_QUARTERS: tuple[QuarterSlice, ...] = (
+    QuarterSlice(name="Q01", start_date="2024-01-02", end_date="2024-03-31"),
+    QuarterSlice(name="Q02", start_date="2024-04-01", end_date="2024-06-30"),
+    QuarterSlice(name="Q03", start_date="2024-07-01", end_date="2024-09-30"),
+    QuarterSlice(name="Q04", start_date="2024-10-01", end_date="2024-12-31"),
+    QuarterSlice(name="Q05", start_date="2025-01-02", end_date="2025-03-31"),
+    QuarterSlice(name="Q06", start_date="2025-04-01", end_date="2025-05-30"),
+    QuarterSlice(name="Q07", start_date="2025-06-02", end_date="2025-09-30"),
+    QuarterSlice(name="Q08", start_date="2025-10-01", end_date="2025-12-31"),
+    QuarterSlice(name="Q09", start_date="2026-01-02", end_date="2026-03-31"),
+    QuarterSlice(name="Q10", start_date="2026-04-01", end_date="2026-06-12"),
+    QuarterSlice(name="Q11", start_date="2026-06-15", end_date="2026-09-30"),
+    QuarterSlice(name="Q12", start_date="2026-10-01", end_date="2026-12-16"),
+)
+
+WAVE9_PRE2025_06_OPEX_DATES: tuple[str, ...] = (
+    "2024-01-19",
+    "2024-02-16",
+    "2024-03-15",
+    "2024-04-19",
+    "2024-05-17",
+    "2024-06-21",
+    "2024-07-19",
+    "2024-08-16",
+    "2024-09-20",
+    "2024-10-18",
+    "2024-11-15",
+    "2024-12-20",
+    "2025-01-17",
+    "2025-02-21",
+    "2025-03-21",
+    "2025-04-17",
+    "2025-05-16",
+)
+
+WAVE9_PRE2025_06_MACRO_CATALYSTS_ET: tuple[MacroCatalyst, ...] = (
+    MacroCatalyst(
+        timestamp_et="2024-01-05T08:30:00-05:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-01-11T08:30:00-05:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-01-31T14:00:00-05:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-02-02T08:30:00-05:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-02-13T08:30:00-05:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-03-08T08:30:00-05:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-03-12T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-03-20T14:00:00-04:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-04-05T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-04-10T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-05-01T14:00:00-04:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-05-03T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-05-15T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-06-07T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-06-12T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-06-12T14:00:00-04:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-07-05T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-07-11T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-07-31T14:00:00-04:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-08-02T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-08-14T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-09-06T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-09-11T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-09-18T14:00:00-04:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-10-04T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-10-10T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-11-01T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-11-07T14:00:00-05:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-11-13T08:30:00-05:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-12-06T08:30:00-05:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-12-11T08:30:00-05:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2024-12-18T14:00:00-05:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-01-10T08:30:00-05:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-01-15T08:30:00-05:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-01-29T14:00:00-05:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-02-07T08:30:00-05:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-02-12T08:30:00-05:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-03-07T08:30:00-05:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-03-12T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-03-19T14:00:00-04:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-04-04T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-04-10T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-05-02T08:30:00-04:00",
+        name="BLS Employment Situation (NFP)",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-05-07T14:00:00-04:00",
+        name="FOMC Rate Decision",
+        block_overnight_holds=True,
+    ),
+    MacroCatalyst(
+        timestamp_et="2025-05-13T08:30:00-04:00",
+        name="BLS CPI",
+        block_overnight_holds=True,
+    ),
 )
 
 
@@ -1518,6 +1785,244 @@ def build_wave8b_hypothesis_grid(
             complexity_rank=11,
             description="W8B_C10 + EOD ALL flatten + STOP_RISK_PCT (1.25%/1.10%, cap 7.0%)",
             config=w8b_c11_cfg,
+        ),
+    )
+    return validate_unique_candidates(candidates)
+
+
+def build_wave9_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12 pre-registered Wave 9 SPY/QQQ/IWM multi-year hypothesis candidates."""
+    w8b_grid = build_wave8b_hypothesis_grid(base_cfg)
+    merged_opex = tuple(
+        sorted(
+            {
+                d.strip()
+                for d in (*WAVE9_PRE2025_06_OPEX_DATES, *base_cfg.opex_dates)
+                if d.strip()
+            }
+        )
+    )
+    seen_catalysts: dict[tuple[pd.Timestamp, str], MacroCatalyst] = {}
+    for catalyst in (*WAVE9_PRE2025_06_MACRO_CATALYSTS_ET, *base_cfg.macro_catalysts_et):
+        key = (to_et_timestamp(catalyst.timestamp_et), catalyst.name)
+        if key not in seen_catalysts:
+            seen_catalysts[key] = catalyst
+    merged_catalysts = tuple(
+        seen_catalysts[k] for k in sorted(seen_catalysts, key=lambda item: (item[0], item[1]))
+    )
+
+    def _pin_wave9_base(cfg: InstitutionalOptionsConfig) -> InstitutionalOptionsConfig:
+        return replace(
+            cfg,
+            account_equity=10_000.0,
+            primary_symbols=("SPY", "QQQ", "IWM"),
+            opex_dates=merged_opex,
+            macro_catalysts_et=merged_catalysts,
+            layer2=replace(
+                cfg.layer2,
+                rvol_epoch_reset_dates=(),
+                macro_pivot_stop_buffer_dollars=1.0,
+                enable_put_setup_a_vpa_upthrust=False,
+            ),
+            layer3=replace(
+                cfg.layer3,
+                max_option_spread_pct_of_mid=0.02,
+                spread_width_min_dollars=5.0,
+                spread_width_max_dollars=10.0,
+                allow_high_iv_put_debit_spread=True,
+            ),
+            risk=replace(
+                cfg.risk,
+                runner_lock_min_width=3.0,
+                runner_lock_max_width=5.0,
+                enable_vpa_climax_profit_lock=False,
+                eod_unlocked_flatten_mode="SELECTIVE",
+                max_concurrent_same_direction=1,
+                same_bar_symbol_priority="PRIMARY_ORDER",
+            ),
+        )
+
+    w9_c00_cfg = _pin_wave9_base(w8b_grid[0].config)
+    w9_c01_cfg = _pin_wave9_base(w8b_grid[1].config)
+
+    w9_c02_cfg = replace(
+        w9_c00_cfg,
+        layer2=replace(
+            w9_c00_cfg.layer2,
+            call_setup_b_orb_min_clv=0.65,
+            call_setup_b_orb_min_spread_ratio=0.90,
+            call_setup_b_orb_max_upper_wick=0.35,
+            call_setup_b_pullback_require_volume_dryup=True,
+        ),
+    )
+    w9_c03_cfg = replace(
+        w9_c01_cfg,
+        layer2=replace(
+            w9_c01_cfg.layer2,
+            put_setup_b_require_retest_volume_dryup=True,
+        ),
+    )
+    w9_c04_cfg = replace(
+        w9_c03_cfg,
+        layer2=replace(
+            w9_c03_cfg.layer2,
+            call_setup_a_sweep_min_rvol=1.30,
+            enable_call_setup_a_stopping_hammer=True,
+            call_setup_a_hammer_min_lower_wick=0.55,
+            call_setup_a_hammer_min_clv=0.65,
+            call_setup_a_hammer_min_rvol=1.50,
+        ),
+    )
+    w9_c05_cfg = replace(
+        w9_c01_cfg,
+        risk=replace(
+            w9_c01_cfg.risk,
+            enable_vpa_anomaly_scratch=True,
+            vpa_scratch_max_elapsed_minutes=20.0,
+            vpa_scratch_min_loss_pct=-0.06,
+            vpa_scratch_min_rvol=1.50,
+        ),
+    )
+    w9_c06_cfg = replace(
+        w9_c01_cfg,
+        layer3=replace(
+            w9_c01_cfg.layer3,
+            max_option_spread_pct_of_mid=0.03,
+        ),
+    )
+    w9_c07_cfg = replace(
+        w9_c06_cfg,
+        layer2=replace(
+            w9_c06_cfg.layer2,
+            macro_pivot_stop_buffer_dollars=0.50,
+        ),
+        layer3=replace(
+            w9_c06_cfg.layer3,
+            spread_width_min_dollars=2.0,
+        ),
+    )
+    w9_c08_cfg = replace(
+        w9_c02_cfg,
+        layer2=replace(
+            w9_c02_cfg.layer2,
+            put_setup_b_require_retest_volume_dryup=True,
+        ),
+        risk=w9_c05_cfg.risk,
+    )
+    w9_c09_cfg = replace(
+        w9_c07_cfg,
+        layer2=replace(
+            w9_c07_cfg.layer2,
+            put_setup_b_require_retest_volume_dryup=True,
+        ),
+        risk=w9_c05_cfg.risk,
+    )
+    w9_c10_cfg = replace(
+        w9_c09_cfg,
+        risk=replace(
+            w9_c09_cfg.risk,
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0125,
+            call_stop_risk_pct=0.0110,
+            max_position_notional_pct=0.070,
+        ),
+    )
+    w9_c11_cfg = replace(
+        w9_c08_cfg,
+        layer2=replace(
+            w9_c08_cfg.layer2,
+            macro_pivot_stop_buffer_dollars=0.50,
+            vwap_pullback_cooldown_bars=6,
+        ),
+        layer3=replace(
+            w9_c08_cfg.layer3,
+            max_option_spread_pct_of_mid=0.03,
+            spread_width_min_dollars=2.0,
+        ),
+        risk=replace(
+            w9_c08_cfg.risk,
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0125,
+            call_stop_risk_pct=0.0110,
+            max_position_notional_pct=0.060,
+            max_concurrent_same_direction=2,
+        ),
+    )
+
+    candidates = (
+        ShortDteCandidateSpec(
+            candidate_id="W9_C00_trio_10k_tier1_control",
+            complexity_rank=0,
+            description="W8B_C00 SPY/QQQ/IWM $10k Tier 1 control with Wave 9 base pinned",
+            config=w9_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C01_trio_10k_no_call_b_control",
+            complexity_rank=1,
+            description="W8B_C01 SPY/QQQ/IWM $10k Tier 1 no-CALL-B control with Wave 9 base pinned",
+            config=w9_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C02_trio_call_b_vpa_effort",
+            complexity_rank=2,
+            description="W9_C00 + CALL_SETUP_B ORB effort & pullback dry-up VPA filters",
+            config=w9_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C03_trio_put_b_fixed_retest_dryup",
+            complexity_rank=3,
+            description="W9_C01 + fixed PUT_SETUP_B retest volume dry-up check",
+            config=w9_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C04_trio_retest_dryup_plus_call_a_vpa",
+            complexity_rank=4,
+            description="W9_C03 + CALL_SETUP_A sweep RVOL & stopping hammer VPA filters",
+            config=w9_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C05_trio_vpa_anomaly_scratch",
+            complexity_rank=5,
+            description="W9_C01 + VPA anomaly scratch exit on early opposing absorption",
+            config=w9_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C06_trio_iwm_spread_pct_03",
+            complexity_rank=6,
+            description="W9_C01 + max_option_spread_pct_of_mid=0.03",
+            config=w9_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C07_trio_iwm_microstructure_full",
+            complexity_rank=7,
+            description="W9_C06 + spread_width_min_dollars=2.0 + macro_pivot_stop_buffer=$0.50",
+            config=w9_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C08_trio_vpa_clean_suite",
+            complexity_rank=8,
+            description="W9_C02 + PUT_SETUP_B retest dry-up + VPA anomaly scratch exit",
+            config=w9_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C09_trio_iwm_micro_plus_vpa_clean",
+            complexity_rank=9,
+            description="W9_C07 + PUT_SETUP_B retest dry-up + VPA anomaly scratch exit",
+            config=w9_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C10_trio_stoprisk_125_cap70",
+            complexity_rank=10,
+            description="W9_C09 + STOP_RISK_PCT (put 1.25%/call 1.10%, cap 7.0%)",
+            config=w9_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W9_C11_trio_stoprisk_2slot_conc",
+            complexity_rank=11,
+            description="W9_C08 + IWM micro + cooldown 6 + STOP_RISK_PCT (cap 6.0%, 2 slots)",
+            config=w9_c11_cfg,
         ),
     )
     return validate_unique_candidates(candidates)

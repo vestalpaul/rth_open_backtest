@@ -5,13 +5,14 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tomllib
-from datetime import UTC, datetime, time
+from datetime import UTC, date, datetime, time
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pandas as pd
 import pytest
 
+import download_barchart_1m
 from rth_backtest.bar_store import (
     ET_TZ,
     SUPPORTED_TIMEFRAMES,
@@ -392,3 +393,140 @@ def test_hygiene_push_to_github_env_example_and_pre_add_unstage_guards(tmp_path:
     assert "Refusing to commit blocked staged path" in post_out
     staged_after = _git("diff", "--cached", "--name-only").stdout.splitlines()
     assert "outputs/leak.txt" not in staged_after
+
+
+def test_barchart_downloader_redaction_warn_clean_float_and_optional_dep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify W9-LOW-01 optional dep, W9-B-02 input redaction, and W9-LOW-02 warn/_clean_float."""
+    repo_root = Path(__file__).resolve().parent.parent
+    with (repo_root / "pyproject.toml").open("rb") as fh:
+        pyproject = tomllib.load(fh)
+    assert pyproject["project"]["optional-dependencies"]["barchart"] == ["playwright"]
+
+    # W9-B-02: direct disjunct isolation on _redact_debug_input_value (L13)
+    redact = download_barchart_1m._redact_debug_input_value
+    assert redact("password", "pw", "pw", None, "2026-01-01") == "<REDACTED>"
+    assert redact("hidden", "field", "f1", "date", "2026-01-01") == "<REDACTED>"
+    assert redact("text", "user_passwd", None, None, "2026-01-02") == "<REDACTED>"
+    assert redact("text", "plain", "login_email", None, "2026-01-03") == "<REDACTED>"
+    assert redact("text", "plain", "plain_id", "secret code", "2026-01-04") == "<REDACTED>"
+    assert redact("text", "custom_field", None, None, "MyPlaintextSecret123!") == "<REDACTED>"
+    assert redact("text", "empty_box", None, None, "   ") == ""
+    assert redact("text", "start", None, None, " 01/02/2024 ") == "01/02/2024"
+    assert redact("date", "from", None, None, "2024-01-02") == "2024-01-02"
+
+    # W9-B-02: end-to-end _find_date_inputs debug dump redacts passwords/secrets in stdout
+    class _FakeInputLocator:
+        def __init__(
+            self,
+            *,
+            input_type: str | None = "text",
+            name: str | None = None,
+            elem_id: str | None = None,
+            placeholder: str | None = None,
+            value: str = "",
+        ) -> None:
+            self._attrs: dict[str, str | None] = {
+                "type": input_type,
+                "name": name,
+                "id": elem_id,
+                "placeholder": placeholder,
+            }
+            self._value = value
+
+        def get_attribute(self, attr: str) -> str | None:
+            return self._attrs.get(attr)
+
+        def input_value(self) -> str:
+            return self._value
+
+        def is_visible(self) -> bool:
+            return True
+
+    class _FakeCollection:
+        def __init__(self, items: list[_FakeInputLocator]) -> None:
+            self._items = items
+
+        def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _FakeInputLocator:
+            return self._items[idx]
+
+        @property
+        def first(self) -> _FakeInputLocator:
+            return self._items[0]
+
+        def filter(self, **_kwargs: Any) -> _FakeCollection:
+            return self
+
+    class _FakePage:
+        def __init__(self, visible_inputs: list[_FakeInputLocator]) -> None:
+            self._visible_inputs = visible_inputs
+
+        def locator(self, selector: str) -> _FakeCollection:
+            if selector == "input:visible":
+                return _FakeCollection(self._visible_inputs)
+            return _FakeCollection([])
+
+        def goto(self, _url: str, **_kwargs: Any) -> None:
+            return None
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+    fake_inputs = [
+        _FakeInputLocator(input_type="password", name="pw", value="2026-01-01"),
+        _FakeInputLocator(input_type="text", name="user_passwd", value="2026-01-02"),
+        _FakeInputLocator(input_type="text", elem_id="login_email", value="2026-01-03"),
+        _FakeInputLocator(input_type="text", name="custom_field", value="MyPlaintextSecret123!"),
+        _FakeInputLocator(input_type="text", name="empty_box", value="   "),
+        _FakeInputLocator(input_type="text", name="start", value="01/02/2024"),
+    ]
+    fake_page = _FakePage(fake_inputs)
+    with pytest.raises(RuntimeError, match="Unable to locate Start Date and End Date inputs"):
+        download_barchart_1m._find_date_inputs(fake_page)
+
+    debug_out = capsys.readouterr().out
+    assert "2026-01-01" not in debug_out
+    assert "2026-01-02" not in debug_out
+    assert "2026-01-03" not in debug_out
+    assert "MyPlaintextSecret123!" not in debug_out
+    assert "value='<REDACTED>'" in debug_out
+    assert "value=''" in debug_out
+    assert "value='01/02/2024'" in debug_out
+
+    # W9-LOW-02: _clean_float rejects non-finite strings and accepts formatted numbers
+    for bad_num in ("nan", "NaN", "inf", "-inf", "Infinity"):
+        with pytest.raises(ValueError, match="Non-finite numeric value"):
+            download_barchart_1m._clean_float(bad_num)
+    assert download_barchart_1m._clean_float("1,234.50") == "1234.5"
+
+    # W9-LOW-02: _try_select_1m_intraday failure logs [WARN] exception type without raw message
+    def _boom_select(_page: Any) -> None:
+        raise RuntimeError("boom_secret_dom")
+
+    def _stop_after_select(_page: Any) -> tuple[Any, Any]:
+        raise RuntimeError("stop_after_select")
+
+    monkeypatch.setattr(download_barchart_1m, "_try_select_1m_intraday", _boom_select)
+    monkeypatch.setattr(download_barchart_1m, "_find_date_inputs", _stop_after_select)
+    with pytest.raises(RuntimeError, match="stop_after_select"):
+        download_barchart_1m._download_symbol_on_page(
+            fake_page,
+            "IWM",
+            "https://example.invalid/iwm",
+            date(2026, 6, 15),
+            date(2026, 6, 19),
+            45,
+            tmp_path / "iwm_chunks",
+            0.0,
+            False,
+            False,
+        )
+    warn_out = capsys.readouterr().out
+    assert "[WARN] Auto-select 1m intraday dropdown failed for IWM: RuntimeError" in warn_out
+    assert "boom_secret_dom" not in warn_out

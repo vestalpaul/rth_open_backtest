@@ -15,6 +15,7 @@ from rth_backtest.bar_store import RthBarStore
 from rth_backtest.options.chain_store import HistoricalChainFileAdapter
 from rth_backtest.strategies.institutional_short_dte import (
     DEFAULT_WAVE4_QUARTERS,
+    DEFAULT_WAVE9_MULTIYEAR_QUARTERS,
     InstitutionalOptionsConfig,
     ShortDteWalkForwardConfig,
     ShortDteWalkForwardResult,
@@ -26,6 +27,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave7b_hypothesis_grid,
     build_wave8a_hypothesis_grid,
     build_wave8b_hypothesis_grid,
+    build_wave9_hypothesis_grid,
     evaluate_candidates_by_quarter,
     run_short_dte_walk_forward,
     select_modal_consensus_candidate,
@@ -48,8 +50,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--breadth-symbol", type=str, default=None)
     parser.add_argument(
         "--grid",
-        choices=("wave4", "wave5", "wave6a", "wave7a", "wave7b", "wave8a", "wave8b"),
+        choices=("wave4", "wave5", "wave6a", "wave7a", "wave7b", "wave8a", "wave8b", "wave9"),
         default="wave4",
+    )
+    parser.add_argument(
+        "--quarters",
+        choices=("wave4_6q", "multiyear_12q"),
+        default="wave4_6q",
     )
     parser.add_argument("--min-is-trades", type=int, default=15)
     parser.add_argument("--min-is-trades-per-quarter", type=int, default=None)
@@ -103,7 +110,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config_json is not None
         else InstitutionalOptionsConfig()
     )
-    if args.grid == "wave8b":
+    if args.grid == "wave9":
+        candidates = build_wave9_hypothesis_grid(base_cfg)
+    elif args.grid == "wave8b":
         candidates = build_wave8b_hypothesis_grid(base_cfg)
     elif args.grid == "wave8a":
         candidates = build_wave8a_hypothesis_grid(base_cfg)
@@ -117,20 +126,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         candidates = build_wave5_hypothesis_grid(base_cfg)
     else:
         candidates = build_wave4_hypothesis_grid(base_cfg)
-    quarters = DEFAULT_WAVE4_QUARTERS
+    quarters = (
+        DEFAULT_WAVE9_MULTIYEAR_QUARTERS
+        if args.quarters == "multiyear_12q"
+        else DEFAULT_WAVE4_QUARTERS
+    )
+
+    raw_symbols = (
+        *(sym for c in candidates for sym in c.config.primary_symbols),
+        *base_cfg.primary_symbols,
+    )
+    universe_symbols = tuple(
+        dict.fromkeys(sym.strip().upper() for sym in raw_symbols if sym and sym.strip())
+    )
 
     store_5m = RthBarStore(args.data_dir, timeframe="5m", rth_only=False)
-    bars_5m = store_5m.load_universe(base_cfg.primary_symbols)
+    bars_5m = store_5m.load_universe(universe_symbols)
 
     bars_1m: dict[str, pd.DataFrame] | None = None
     if args.data_1m_dir is not None:
         if args.data_1m_dir.exists():
             store_1m = RthBarStore(args.data_1m_dir, timeframe="1m", rth_only=False)
-            bars_1m = store_1m.load_universe(base_cfg.primary_symbols)
+            bars_1m = store_1m.load_universe(universe_symbols)
         for warn_msg in check_1m_session_coverage(
             bars_5m,
             bars_1m,
-            symbols=base_cfg.primary_symbols,
+            symbols=universe_symbols,
             start_date=quarters[0].start_date,
             end_date=quarters[-1].end_date,
         ):
@@ -216,18 +237,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     anchored_res.candidate_quarter_matrix.to_csv(
         out_dir / "candidate_quarter_matrix.csv", index=False
     )
+    if args.quarters == "multiyear_12q":
+        anchored_label = f"anchored_{len(anchored_res.folds_df)}fold"
+        rolling_label = f"rolling_{len(rolling_res.folds_df)}fold"
+        anchored_folds_filename = f"wfa_{anchored_label}.csv"
+        rolling_folds_filename = f"wfa_{rolling_label}.csv"
+    else:
+        anchored_label = "anchored_5fold"
+        rolling_label = "rolling_4fold"
+        anchored_folds_filename = "wfa_anchored_5fold.csv"
+        rolling_folds_filename = "wfa_rolling_4fold.csv"
+
     _save_oos_bundle(
         anchored_res,
         out_dir,
         "oos_anchored",
-        "wfa_anchored_5fold.csv",
+        anchored_folds_filename,
         render_tearsheet=args.render_tearsheet,
     )
     _save_oos_bundle(
         rolling_res,
         out_dir,
         "oos_rolling",
-        "wfa_rolling_4fold.csv",
+        rolling_folds_filename,
         render_tearsheet=args.render_tearsheet,
     )
 
@@ -253,9 +285,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     a_1l = anchored_res.oos_1lot_metrics["one_lot_net_pnl"]
     r_1l = rolling_res.oos_1lot_metrics["one_lot_net_pnl"]
     print(
-        f"WFA Complete | anchored_5fold: trades={a_s.trades} pf={a_s.profit_factor:.2f} "
+        f"WFA Complete | {anchored_label}: trades={a_s.trades} pf={a_s.profit_factor:.2f} "
         f"net_pnl=${a_s.net_pnl:,.2f} 1lot_pnl=${a_1l:,.2f} "
-        f"| rolling_4fold: trades={r_s.trades} pf={r_s.profit_factor:.2f} "
+        f"| {rolling_label}: trades={r_s.trades} pf={r_s.profit_factor:.2f} "
         f"net_pnl=${r_s.net_pnl:,.2f} 1lot_pnl=${r_1l:,.2f}"
     )
     return 0
