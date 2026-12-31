@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -19,7 +22,7 @@ from rth_backtest.analytics import (
     TradeRecord,
     compute_portfolio_analytics,
 )
-from rth_backtest.options.chain_store import OptionChainPort
+from rth_backtest.options.chain_store import HistoricalChainFileAdapter, OptionChainPort
 from rth_backtest.options.pricing import to_et_timestamp
 from rth_backtest.strategies.institutional_short_dte.config import (
     InstitutionalOptionsConfig,
@@ -28,6 +31,7 @@ from rth_backtest.strategies.institutional_short_dte.config import (
 from rth_backtest.strategies.institutional_short_dte.runner import (
     InstitutionalBacktestResult,
     InstitutionalShortDteRunner,
+    _truncate_df_end_date,
 )
 from rth_backtest.strategies.institutional_short_dte.telemetry import TradeTelemetryRecord
 
@@ -2028,6 +2032,170 @@ def build_wave9_hypothesis_grid(
     return validate_unique_candidates(candidates)
 
 
+def resolve_required_bar_symbols(primary_symbols: Sequence[str]) -> tuple[str, ...]:
+    """Return normalized symbols plus cross-symbol SMT confirmation dependencies."""
+    ordered = list(
+        dict.fromkeys(s.strip().upper() for s in primary_symbols if s and s.strip())
+    )
+    if "SPY" in ordered and "QQQ" not in ordered:
+        ordered.append("QQQ")
+    if any(sym != "SPY" for sym in ordered) and "SPY" not in ordered:
+        ordered.append("SPY")
+    return tuple(ordered)
+
+
+def build_wave10_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12-candidate Wave 10 grid across (SPY, QQQ) and (SPY,) legs."""
+    w9_grid = build_wave9_hypothesis_grid(base_cfg)
+    w9_c01 = w9_grid[1].config
+
+    w10_c00_cfg = replace(
+        w9_c01,
+        primary_symbols=("SPY", "QQQ"),
+        layer1=replace(
+            w9_c01.layer1,
+            min_vix_entry=16.0,
+            max_vix_entry=25.0,
+            min_vix_entry_call=13.5,
+            exempt_bull_trend_calls_from_positive_gex=False,
+        ),
+        layer2=replace(
+            w9_c01.layer2,
+            enable_call_setup_a=True,
+            enable_call_setup_b=False,
+            call_max_vix_vwap_ratio=1.0,
+            call_setup_a_sweep_min_rvol=0.0,
+            enable_call_setup_a_stopping_hammer=False,
+            put_setup_b_require_retest_volume_dryup=False,
+        ),
+        risk=replace(
+            w9_c01.risk,
+            call_single_contract_ratchet_arm_pct=None,
+            call_single_contract_ratchet_floor_pct=None,
+            sizing_mode="NOTIONAL_ALLOC",
+            put_stop_risk_pct=None,
+            call_stop_risk_pct=None,
+            max_position_notional_pct=None,
+        ),
+    )
+    w10_c01_cfg = replace(
+        w10_c00_cfg,
+        layer1=replace(w10_c00_cfg.layer1, min_vix_entry_call=11.5),
+    )
+    w10_c02_cfg = replace(
+        w10_c01_cfg,
+        layer1=replace(w10_c01_cfg.layer1, exempt_bull_trend_calls_from_positive_gex=True),
+    )
+    w10_c03_cfg = replace(
+        w10_c02_cfg,
+        risk=replace(
+            w10_c02_cfg.risk,
+            call_single_contract_ratchet_arm_pct=0.25,
+            call_single_contract_ratchet_floor_pct=0.12,
+        ),
+    )
+    w10_c04_cfg = replace(
+        w10_c03_cfg,
+        layer2=replace(
+            w10_c03_cfg.layer2,
+            call_setup_a_sweep_min_rvol=0.0,
+            enable_call_setup_a_stopping_hammer=True,
+            call_setup_a_hammer_min_lower_wick=0.55,
+            call_setup_a_hammer_min_clv=0.65,
+            call_setup_a_hammer_min_rvol=1.50,
+            put_setup_b_require_retest_volume_dryup=True,
+        ),
+    )
+    w10_c05_cfg = replace(
+        w10_c03_cfg,
+        risk=replace(
+            w10_c03_cfg.risk,
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0150,
+            call_stop_risk_pct=0.0120,
+            max_position_notional_pct=0.065,
+        ),
+    )
+
+    candidates = (
+        ShortDteCandidateSpec(
+            candidate_id="W10_C00_2sym_no_call_b_control",
+            complexity_rank=0,
+            description="W9_C01 anchored on SPY+QQQ with pinned guardrails",
+            config=w10_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C01_2sym_call_a_vix115",
+            complexity_rank=1,
+            description="W10_C00 + min_vix_entry_call=11.5",
+            config=w10_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C02_2sym_call_a_vix115_posgex",
+            complexity_rank=2,
+            description="W10_C01 + exempt_bull_trend_calls_from_positive_gex=True",
+            config=w10_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C03_2sym_call_a_unlock_ratchet25",
+            complexity_rank=3,
+            description="W10_C02 + call single-contract ratchet arm=0.25/floor=0.12",
+            config=w10_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C04_2sym_call_a_hammer_put_b_dryup",
+            complexity_rank=4,
+            description="W10_C03 + CALL_SETUP_A stopping hammer + PUT_SETUP_B retest dry-up",
+            config=w10_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C05_2sym_call_a_unlock_stoprisk150",
+            complexity_rank=5,
+            description="W10_C03 + STOP_RISK_PCT (put 1.50%/call 1.20%, cap 6.5%)",
+            config=w10_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C06_spy_no_call_b_control",
+            complexity_rank=6,
+            description="SPY-only leg of W10_C00",
+            config=replace(w10_c00_cfg, primary_symbols=("SPY",)),
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C07_spy_call_a_vix115",
+            complexity_rank=7,
+            description="SPY-only leg of W10_C01",
+            config=replace(w10_c01_cfg, primary_symbols=("SPY",)),
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C08_spy_call_a_vix115_posgex",
+            complexity_rank=8,
+            description="SPY-only leg of W10_C02",
+            config=replace(w10_c02_cfg, primary_symbols=("SPY",)),
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C09_spy_call_a_unlock_ratchet25",
+            complexity_rank=9,
+            description="SPY-only leg of W10_C03",
+            config=replace(w10_c03_cfg, primary_symbols=("SPY",)),
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C10_spy_call_a_hammer_put_b_dryup",
+            complexity_rank=10,
+            description="SPY-only leg of W10_C04",
+            config=replace(w10_c04_cfg, primary_symbols=("SPY",)),
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W10_C11_spy_call_a_unlock_stoprisk150",
+            complexity_rank=11,
+            description="SPY-only leg of W10_C05",
+            config=replace(w10_c05_cfg, primary_symbols=("SPY",)),
+        ),
+    )
+    return validate_unique_candidates(candidates)
+
+
 def select_modal_consensus_candidate(
     folds_df: pd.DataFrame,
     candidates: Sequence[ShortDteCandidateSpec],
@@ -2232,6 +2400,139 @@ class QuarterCandidateEval:
     one_lot_metrics: dict[str, float]
 
 
+def _validate_workers(workers: int) -> int:
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"workers must be an int >= 1, got {workers!r}")
+    return workers
+
+
+def _evaluate_quarter_worker(
+    quarter: QuarterSlice,
+    candidates: tuple[ShortDteCandidateSpec, ...],
+    bars_5m_slice: dict[str, pd.DataFrame],
+    bars_1m_slice: dict[str, pd.DataFrame] | None,
+    vix_5m_slice: pd.DataFrame | None,
+    tick_1m_slice: pd.DataFrame | None,
+    breadth_5m_slice: pd.DataFrame | None,
+    chain_spec: tuple[Path, float | None, float, bool, bool] | None,
+    show_progress: bool,
+) -> list[QuarterCandidateEval]:
+    """Windows-spawn-picklable worker evaluating all candidates for one ``QuarterSlice``."""
+    worker_chain_port: OptionChainPort | None = None
+    if chain_spec is not None:
+        data_dir, max_staleness, min_valid_ratio, same_session_only, enable_mmap = chain_spec
+        worker_chain_port = HistoricalChainFileAdapter(
+            data_dir,
+            max_staleness_minutes=max_staleness,
+            min_valid_quote_ratio=min_valid_ratio,
+            same_session_only=same_session_only,
+            enable_mmap_cache=enable_mmap,
+        )
+
+    out: list[QuarterCandidateEval] = []
+    n_cands = len(candidates)
+    for idx, cand in enumerate(candidates, start=1):
+        if show_progress:
+            print(
+                f"[wfa-short-dte] [{quarter.name}] ({idx}/{n_cands}) "
+                f"{cand.candidate_id} ({quarter.start_date}..{quarter.end_date})"
+            )
+        runner = InstitutionalShortDteRunner(cand.config, chain_port=worker_chain_port)
+        res = runner.run(
+            bars_5m_slice,
+            bars_1m_by_symbol=bars_1m_slice,
+            vix_5m=vix_5m_slice,
+            tick_1m=tick_1m_slice,
+            breadth_5m=breadth_5m_slice,
+            start_date=quarter.start_date,
+            end_date=quarter.end_date,
+            show_progress=False,
+        )
+        sess_dates = (
+            [str(d) for d in res.portfolio.equity_curve["session_date"].tolist()]
+            if not res.portfolio.equity_curve.empty
+            else []
+        )
+        one_lot = compute_one_lot_metrics(
+            res.portfolio.trades,
+            sess_dates,
+            cand.config.account_equity,
+        )
+        out.append(
+            QuarterCandidateEval(
+                candidate_id=cand.candidate_id,
+                complexity_rank=cand.complexity_rank,
+                quarter=quarter,
+                result=res,
+                one_lot_metrics=one_lot,
+            )
+        )
+
+    if isinstance(worker_chain_port, HistoricalChainFileAdapter):
+        worker_chain_port.clear_materialized_cache()
+    gc.collect()
+    return out
+
+
+def _evaluate_quarter_sequential(
+    q: QuarterSlice,
+    cand_tuple: tuple[ShortDteCandidateSpec, ...],
+    bars_5m_by_symbol: Mapping[str, pd.DataFrame],
+    *,
+    bars_1m_by_symbol: Mapping[str, pd.DataFrame] | None,
+    vix_5m: pd.DataFrame | None,
+    tick_1m: pd.DataFrame | None,
+    breadth_5m: pd.DataFrame | None,
+    chain_port: OptionChainPort | None,
+    show_progress: bool,
+    done_start: int,
+    total: int,
+) -> list[QuarterCandidateEval]:
+    out: list[QuarterCandidateEval] = []
+    done = done_start
+    for cand in cand_tuple:
+        done += 1
+        if show_progress:
+            print(
+                f"[wfa-short-dte] ({done}/{total}) {cand.candidate_id} | "
+                f"{q.name} ({q.start_date}..{q.end_date})"
+            )
+        runner = InstitutionalShortDteRunner(cand.config, chain_port=chain_port)
+        res = runner.run(
+            bars_5m_by_symbol,
+            bars_1m_by_symbol=bars_1m_by_symbol,
+            vix_5m=vix_5m,
+            tick_1m=tick_1m,
+            breadth_5m=breadth_5m,
+            start_date=q.start_date,
+            end_date=q.end_date,
+            show_progress=False,
+        )
+        sess_dates = (
+            [str(d) for d in res.portfolio.equity_curve["session_date"].tolist()]
+            if not res.portfolio.equity_curve.empty
+            else []
+        )
+        one_lot = compute_one_lot_metrics(
+            res.portfolio.trades,
+            sess_dates,
+            cand.config.account_equity,
+        )
+        out.append(
+            QuarterCandidateEval(
+                candidate_id=cand.candidate_id,
+                complexity_rank=cand.complexity_rank,
+                quarter=q,
+                result=res,
+                one_lot_metrics=one_lot,
+            )
+        )
+    if isinstance(chain_port, HistoricalChainFileAdapter):
+        chain_port.clear_materialized_cache()
+    gc.collect()
+    return out
+
+
 def evaluate_candidates_by_quarter(
     candidates: Sequence[ShortDteCandidateSpec],
     quarters: Sequence[QuarterSlice],
@@ -2242,50 +2543,132 @@ def evaluate_candidates_by_quarter(
     tick_1m: pd.DataFrame | None = None,
     breadth_5m: pd.DataFrame | None = None,
     chain_port: OptionChainPort | None = None,
+    chain_dir: Path | str | None = None,
+    workers: int = 1,
     show_progress: bool = False,
 ) -> dict[tuple[str, str], QuarterCandidateEval]:
     """Evaluate every ``(candidate, quarter)`` pair once with hard ``end_date`` truncation."""
+    validated_workers = _validate_workers(workers)
     cand_tuple = validate_unique_candidates(candidates)
     q_tuple = validate_disjoint_quarters(quarters)
-    cache: dict[tuple[str, str], QuarterCandidateEval] = {}
-    total = len(cand_tuple) * len(q_tuple)
-    done = 0
-    for cand in cand_tuple:
-        for q in q_tuple:
-            done += 1
-            if show_progress:
-                print(
-                    f"[wfa-short-dte] ({done}/{total}) {cand.candidate_id} | "
-                    f"{q.name} ({q.start_date}..{q.end_date})"
+
+    use_parallel = validated_workers > 1 and len(q_tuple) > 1
+    chain_spec: tuple[Path, float | None, float, bool, bool] | None = None
+    if use_parallel:
+        all_syms = tuple(
+            dict.fromkeys(
+                sym.strip().upper()
+                for cand in cand_tuple
+                for sym in cand.config.primary_symbols
+                if sym and sym.strip()
+            )
+        )
+        if isinstance(chain_port, HistoricalChainFileAdapter):
+            for sym in all_syms:
+                chain_port._get_store(sym)
+            chain_port.clear_materialized_cache()
+            chain_spec = (
+                chain_port.data_dir,
+                chain_port.max_staleness_minutes,
+                chain_port.min_valid_quote_ratio,
+                chain_port.same_session_only,
+                chain_port.enable_mmap_cache,
+            )
+        elif chain_port is None and chain_dir is not None:
+            warmup_port = HistoricalChainFileAdapter(Path(chain_dir))
+            for sym in all_syms:
+                warmup_port._get_store(sym)
+            warmup_port.clear_materialized_cache()
+            chain_spec = (
+                warmup_port.data_dir,
+                warmup_port.max_staleness_minutes,
+                warmup_port.min_valid_quote_ratio,
+                warmup_port.same_session_only,
+                warmup_port.enable_mmap_cache,
+            )
+            del warmup_port
+            gc.collect()
+        elif chain_port is None and chain_dir is None:
+            chain_spec = None
+        else:
+            # Custom non-file chain_port cannot be pickled across spawned workers.
+            use_parallel = False
+
+    by_key: dict[tuple[str, str], QuarterCandidateEval] = {}
+    if use_parallel:
+        max_w = min(validated_workers, len(q_tuple))
+        futures = []
+        with ProcessPoolExecutor(max_workers=max_w) as executor:
+            for q in q_tuple:
+                end_dt = date.fromisoformat(q.end_date)
+                b5_slice = {
+                    sym: _truncate_df_end_date(df, end_dt)
+                    for sym, df in bars_5m_by_symbol.items()
+                }
+                b1_slice = (
+                    {
+                        sym: _truncate_df_end_date(df, end_dt)
+                        for sym, df in bars_1m_by_symbol.items()
+                    }
+                    if bars_1m_by_symbol is not None
+                    else None
                 )
-            runner = InstitutionalShortDteRunner(cand.config, chain_port=chain_port)
-            res = runner.run(
+                v_slice = _truncate_df_end_date(vix_5m, end_dt) if vix_5m is not None else None
+                t_slice = _truncate_df_end_date(tick_1m, end_dt) if tick_1m is not None else None
+                br_slice = (
+                    _truncate_df_end_date(breadth_5m, end_dt)
+                    if breadth_5m is not None
+                    else None
+                )
+                futures.append(
+                    executor.submit(
+                        _evaluate_quarter_worker,
+                        q,
+                        cand_tuple,
+                        b5_slice,
+                        b1_slice,
+                        v_slice,
+                        t_slice,
+                        br_slice,
+                        chain_spec,
+                        show_progress,
+                    )
+                )
+            for fut in futures:
+                for ev in fut.result():
+                    by_key[(ev.candidate_id, ev.quarter.name)] = ev
+    else:
+        effective_chain_port: OptionChainPort | None = (
+            HistoricalChainFileAdapter(Path(chain_dir))
+            if chain_port is None and chain_dir is not None
+            else chain_port
+        )
+        total = len(cand_tuple) * len(q_tuple)
+        done = 0
+        for q in q_tuple:
+            q_evals = _evaluate_quarter_sequential(
+                q,
+                cand_tuple,
                 bars_5m_by_symbol,
                 bars_1m_by_symbol=bars_1m_by_symbol,
                 vix_5m=vix_5m,
                 tick_1m=tick_1m,
                 breadth_5m=breadth_5m,
-                start_date=q.start_date,
-                end_date=q.end_date,
-                show_progress=False,
+                chain_port=effective_chain_port,
+                show_progress=show_progress,
+                done_start=done,
+                total=total,
             )
-            sess_dates = (
-                [str(d) for d in res.portfolio.equity_curve["session_date"].tolist()]
-                if not res.portfolio.equity_curve.empty
-                else []
-            )
-            one_lot = compute_one_lot_metrics(
-                res.portfolio.trades,
-                sess_dates,
-                cand.config.account_equity,
-            )
-            cache[(cand.candidate_id, q.name)] = QuarterCandidateEval(
-                candidate_id=cand.candidate_id,
-                complexity_rank=cand.complexity_rank,
-                quarter=q,
-                result=res,
-                one_lot_metrics=one_lot,
-            )
+            done += len(cand_tuple)
+            for ev in q_evals:
+                by_key[(ev.candidate_id, ev.quarter.name)] = ev
+
+    # Reassemble deterministically in canonical (candidate, quarter) order.
+    cache: dict[tuple[str, str], QuarterCandidateEval] = {
+        (cand.candidate_id, q.name): by_key[(cand.candidate_id, q.name)]
+        for cand in cand_tuple
+        for q in q_tuple
+    }
     return cache
 
 
@@ -2387,10 +2770,13 @@ def run_short_dte_walk_forward(
     tick_1m: pd.DataFrame | None = None,
     breadth_5m: pd.DataFrame | None = None,
     chain_port: OptionChainPort | None = None,
+    chain_dir: Path | str | None = None,
+    workers: int = 1,
     quarter_cache: Mapping[tuple[str, str], QuarterCandidateEval] | None = None,
     show_progress: bool = False,
 ) -> ShortDteWalkForwardResult:
     """Run disjoint quarterly walk-forward selection and stitch strictly OOS folds."""
+    validated_workers = _validate_workers(workers)
     cand_tuple = validate_unique_candidates(candidates)
     q_tuple = validate_disjoint_quarters(quarters)
     folds = build_quarterly_wfa_folds(q_tuple, wf_cfg)
@@ -2407,6 +2793,8 @@ def run_short_dte_walk_forward(
             tick_1m=tick_1m,
             breadth_5m=breadth_5m,
             chain_port=chain_port,
+            chain_dir=chain_dir,
+            workers=validated_workers,
             show_progress=show_progress,
         )
     else:

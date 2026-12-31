@@ -3378,6 +3378,423 @@ def test_parquet_low_ram_cold_build_parity_canonical_custom_and_unsorted(
     )
 
 
+def test_wave10_m1_parquet_streaming_cold_build_and_cache_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 10 M1: streaming Parquet cold build, DTE/spot edge cases, OSError & cache release."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rth_backtest.options import chain_store as cs_mod
+
+    orig_read_parquet = pd.read_parquet
+    orig_np_save = np.save
+
+    def _forbid_read_parquet(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError("pd.read_parquet must not be called on monotonic Parquet")
+
+    def _row(
+        ts_str: str,
+        exp_str: str,
+        right: str,
+        strike: float,
+        bid: float,
+        ask: float,
+        opt_sym: str | None,
+        spot_price: float = 550.0,
+        dte_calendar: int | None = None,
+        dte_trading: float | None = None,
+    ) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "as_of_et": ts_str,
+            "underlying": "SPY",
+            "spot_price": spot_price,
+            "option_symbol": opt_sym,
+            "expiration": exp_str,
+            "right": right,
+            "strike": strike,
+            "bid": bid,
+            "ask": ask,
+            "mid": 0.5 * (bid + ask),
+            "iv": 0.20,
+            "delta": 0.50 if right == "C" else -0.50,
+            "gamma": 0.05,
+            "theta": -0.10,
+            "vega": 0.12,
+            "open_interest": 1000,
+            "volume": 250,
+        }
+        if dte_calendar is not None:
+            rec["dte_calendar"] = dte_calendar
+        if dte_trading is not None:
+            rec["dte_trading"] = dte_trading
+        return rec
+
+    def _assert_stores_equal(
+        pq_store: Any,
+        csv_store: Any,
+        *,
+        expect_custom_sym: bool,
+        expect_custom_cal: bool,
+        expect_custom_trad: bool,
+    ) -> None:
+        assert np.array_equal(pq_store.ts_ns, csv_store.ts_ns)
+        assert np.array_equal(pq_store.indptr, csv_store.indptr)
+        assert np.array_equal(pq_store.snap_spot, csv_store.snap_spot)
+        assert np.array_equal(pq_store.exp_ord, csv_store.exp_ord)
+        assert np.array_equal(pq_store.is_call, csv_store.is_call)
+        assert np.array_equal(pq_store.strike, csv_store.strike)
+        assert np.array_equal(pq_store.bid, csv_store.bid)
+        assert np.array_equal(pq_store.ask, csv_store.ask)
+        assert np.array_equal(pq_store.mid, csv_store.mid)
+        assert np.array_equal(pq_store.iv, csv_store.iv)
+        assert np.array_equal(pq_store.delta, csv_store.delta)
+        assert np.array_equal(pq_store.gamma, csv_store.gamma)
+        assert np.array_equal(pq_store.theta, csv_store.theta)
+        assert np.array_equal(pq_store.vega, csv_store.vega)
+        assert np.array_equal(pq_store.open_interest, csv_store.open_interest)
+        assert np.array_equal(pq_store.volume, csv_store.volume)
+        if expect_custom_sym:
+            assert pq_store.option_symbol_table == csv_store.option_symbol_table
+            assert pq_store.option_symbol_codes is not None
+            assert csv_store.option_symbol_codes is not None
+            assert np.array_equal(pq_store.option_symbol_codes, csv_store.option_symbol_codes)
+        else:
+            assert pq_store.option_symbol_codes is None
+            assert pq_store.option_symbol_table is None
+        if expect_custom_cal:
+            assert pq_store.custom_dte_calendar is not None
+            assert csv_store.custom_dte_calendar is not None
+            assert np.array_equal(pq_store.custom_dte_calendar, csv_store.custom_dte_calendar)
+        else:
+            assert pq_store.custom_dte_calendar is None
+        if expect_custom_trad:
+            assert pq_store.custom_dte_trading is not None
+            assert csv_store.custom_dte_trading is not None
+            assert np.array_equal(pq_store.custom_dte_trading, csv_store.custom_dte_trading)
+        else:
+            assert pq_store.custom_dte_trading is None
+
+    ts1_str = "2026-06-15T09:35:00-04:00"
+    ts2_str = "2026-06-15T09:40:00-04:00"
+    ts3_str = "2026-06-15T09:45:00-04:00"
+    ts4_str = "2026-06-15T09:50:00-04:00"
+    ts1 = to_et_timestamp(ts1_str)
+    ts3 = to_et_timestamp(ts3_str)
+    ts4 = to_et_timestamp(ts4_str)
+    exp_d = date(2026, 6, 19)
+    def_cal_1 = (exp_d - ts1.date()).days
+    def_trad_1 = float(trading_days_to_expiry(ts1, exp_d))
+    def_cal_3 = (exp_d - ts3.date()).days
+    def_trad_3 = float(trading_days_to_expiry(ts3, exp_d))
+    def_cal_4 = (exp_d - ts4.date()).days
+    def_trad_4 = float(trading_days_to_expiry(ts4, exp_d))
+
+    # Rich monotonic fixture:
+    # - Batch 1 (rows 0..1): ts1 leading rows with spot_price <= 0 (0.0, -1.0) & default DTE
+    # - Batch 2 (rows 2..3): ts1 rows with spot_price=551.25 then 552.0 & custom DTE
+    # - Batch 3 (rows 4..5): dropped invalid-quote snapshot at ts2 (valid_ratio = 0 < 0.5)
+    # - Batch 4 (rows 6..7): ts3 with custom non-canonical option_symbol & custom DTE
+    df_rich = pd.DataFrame(
+        [
+            _row(
+                ts1_str, "2026-06-19", "C", 550.0, 2.0, 2.2,
+                "SPY   260619C00550000", spot_price=0.0,
+                dte_calendar=def_cal_1, dte_trading=def_trad_1,
+            ),
+            _row(
+                ts1_str, "2026-06-19", "P", 550.0, 1.8, 2.0,
+                "SPY   260619P00550000", spot_price=-1.0,
+                dte_calendar=def_cal_1, dte_trading=def_trad_1,
+            ),
+            _row(
+                ts1_str, "2026-06-19", "C", 555.0, 1.0, 1.2,
+                "SPY   260619C00555000", spot_price=551.25,
+                dte_calendar=9, dte_trading=6.25,
+            ),
+            _row(
+                ts1_str, "2026-06-19", "P", 555.0, 3.0, 3.2,
+                "SPY   260619P00555000", spot_price=552.0,
+                dte_calendar=def_cal_1, dte_trading=def_trad_1,
+            ),
+            _row(
+                ts2_str, "2026-06-19", "C", 550.0, -1.0, 0.0,
+                "DROPPED_1", spot_price=550.0,
+                dte_calendar=def_cal_1, dte_trading=def_trad_1,
+            ),
+            _row(
+                ts2_str, "2026-06-19", "P", 550.0, -1.0, 0.0,
+                "DROPPED_2", spot_price=550.0,
+                dte_calendar=def_cal_1, dte_trading=def_trad_1,
+            ),
+            _row(
+                ts3_str, "2026-06-19", "C", 560.0, 0.5, 0.7,
+                "SPY_CUSTOM_260619C560", spot_price=553.0,
+                dte_calendar=11, dte_trading=7.5,
+            ),
+            _row(
+                ts3_str, "2026-06-19", "P", 560.0, 4.0, 4.2,
+                "", spot_price=553.5,
+                dte_calendar=def_cal_3, dte_trading=def_trad_3,
+            ),
+        ]
+    )
+
+    rich_csv_dir = tmp_path / "m1_rich_csv"
+    rich_pq_dir = tmp_path / "m1_rich_pq"
+    rich_csv_dir.mkdir()
+    rich_pq_dir.mkdir()
+    df_rich.to_csv(rich_csv_dir / "SPY_chains.csv", index=False)
+    pq.write_table(
+        pa.Table.from_pandas(df_rich, preserve_index=False),
+        rich_pq_dir / "SPY_chains.parquet",
+        row_group_size=2,
+    )
+
+    csv_rich_adapter = HistoricalChainFileAdapter(rich_csv_dir, min_valid_quote_ratio=0.5)
+    csv_rich_store = csv_rich_adapter._get_store("SPY")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pd, "read_parquet", _forbid_read_parquet)
+        mp.setattr(cs_mod, "_PARQUET_STREAM_BATCH_SIZE", 2)
+        mp.setattr(cs_mod, "_PARQUET_OPTION_SYMBOL_BATCH_SIZE", 2)
+
+        # (1) Cold streaming build -> rebound to memmap with exact parity
+        pq_rich_adapter = HistoricalChainFileAdapter(
+            rich_pq_dir, min_valid_quote_ratio=0.5, enable_mmap_cache=True
+        )
+        pq_rich_store = pq_rich_adapter._get_store("SPY")
+        assert isinstance(pq_rich_store.strike, np.memmap)
+        meta_rich = json.loads(
+            (rich_pq_dir / ".chain_mmap_cache" / "SPY" / "meta.json").read_text(encoding="utf-8")
+        )
+        assert meta_rich["has_custom_symbols"] is True
+        assert meta_rich["has_custom_dte_calendar"] is True
+        assert meta_rich["has_custom_dte_trading"] is True
+        assert pq_rich_store.snap_spot[0] == pytest.approx(551.25)
+        _assert_stores_equal(
+            pq_rich_store,
+            csv_rich_store,
+            expect_custom_sym=True,
+            expect_custom_cal=True,
+            expect_custom_trad=True,
+        )
+        for ts in (ts1, ts3):
+            assert pq_rich_adapter.get_chain("SPY", ts, 550.0) == csv_rich_adapter.get_chain(
+                "SPY", ts, 550.0
+            )
+
+        # (2) clear_materialized_cache releases Python dicts while keeping memmap backing
+        assert len(pq_rich_store.materialized) > 0
+        assert len(pq_rich_store.ts_et_cache) > 0
+        snap_before_clear = pq_rich_adapter.get_chain("SPY", ts3, 550.0)
+        pq_rich_adapter.clear_materialized_cache()
+        assert len(pq_rich_store.materialized) == 0
+        assert len(pq_rich_store.ts_et_cache) == 0
+        assert isinstance(pq_rich_store.strike, np.memmap)
+        assert pq_rich_adapter.get_chain("SPY", ts3, 550.0) == snap_before_clear
+
+        # (3) Default DTE columns -> meta False and temporary custom_dte_*.npy removed
+        df_def_dte = pd.DataFrame(
+            [
+                _row(
+                    ts1_str, "2026-06-19", "C", 550.0, 2.0, 2.2,
+                    "SPY   260619C00550000", spot_price=550.0,
+                    dte_calendar=def_cal_1, dte_trading=def_trad_1,
+                ),
+                _row(
+                    ts1_str, "2026-06-19", "P", 550.0, 1.8, 2.0,
+                    "SPY   260619P00550000", spot_price=550.0,
+                    dte_calendar=def_cal_1, dte_trading=def_trad_1,
+                ),
+                _row(
+                    ts4_str, "2026-06-19", "C", 555.0, 1.0, 1.2,
+                    "SPY   260619C00555000", spot_price=551.0,
+                    dte_calendar=def_cal_4, dte_trading=def_trad_4,
+                ),
+            ]
+        )
+        def_csv_dir = tmp_path / "m1_def_csv"
+        def_pq_dir = tmp_path / "m1_def_pq"
+        def_csv_dir.mkdir()
+        def_pq_dir.mkdir()
+        df_def_dte.to_csv(def_csv_dir / "SPY_chains.csv", index=False)
+        pq.write_table(
+            pa.Table.from_pandas(df_def_dte, preserve_index=False),
+            def_pq_dir / "SPY_chains.parquet",
+            row_group_size=2,
+        )
+        def_pq_adapter = HistoricalChainFileAdapter(
+            def_pq_dir, min_valid_quote_ratio=0.5, enable_mmap_cache=True
+        )
+        def_pq_store = def_pq_adapter._get_store("SPY")
+        def_csv_adapter = HistoricalChainFileAdapter(def_csv_dir, min_valid_quote_ratio=0.5)
+        def_csv_store = def_csv_adapter._get_store("SPY")
+        def_cache_dir = def_pq_dir / ".chain_mmap_cache" / "SPY"
+        meta_def = json.loads((def_cache_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta_def["has_custom_dte_calendar"] is False
+        assert meta_def["has_custom_dte_trading"] is False
+        assert not (def_cache_dir / "custom_dte_calendar.npy").exists()
+        assert not (def_cache_dir / "custom_dte_trading.npy").exists()
+        _assert_stores_equal(
+            def_pq_store,
+            def_csv_store,
+            expect_custom_sym=False,
+            expect_custom_cal=False,
+            expect_custom_trad=False,
+        )
+
+        # (4) enable_mmap_cache=False: streaming in-memory path creates no cache dir
+        nommap_dir = tmp_path / "m1_nommap_pq"
+        nommap_dir.mkdir()
+        pq.write_table(
+            pa.Table.from_pandas(df_rich, preserve_index=False),
+            nommap_dir / "SPY_chains.parquet",
+            row_group_size=2,
+        )
+        nommap_adapter = HistoricalChainFileAdapter(
+            nommap_dir, min_valid_quote_ratio=0.5, enable_mmap_cache=False
+        )
+        nommap_store = nommap_adapter._get_store("SPY")
+        assert not isinstance(nommap_store.strike, np.memmap)
+        assert not (nommap_dir / ".chain_mmap_cache").exists()
+        _assert_stores_equal(
+            nommap_store,
+            csv_rich_store,
+            expect_custom_sym=True,
+            expect_custom_cal=True,
+            expect_custom_trad=True,
+        )
+        for ts in (ts1, ts3):
+            assert nommap_adapter.get_chain("SPY", ts, 550.0) == csv_rich_adapter.get_chain(
+                "SPY", ts, 550.0
+            )
+
+        # (5a) Root cache_dir OSError -> rev_... retry subdir written with exact parity
+        rev_dir = tmp_path / "m1_rev_pq"
+        rev_dir.mkdir()
+        pq.write_table(
+            pa.Table.from_pandas(df_rich, preserve_index=False),
+            rev_dir / "SPY_chains.parquet",
+            row_group_size=2,
+        )
+        rev_cache_root = rev_dir / ".chain_mmap_cache" / "SPY"
+
+        def _fail_root_save(file: Any, arr: Any, allow_pickle: bool = True) -> None:
+            target = Path(str(file))
+            if target.parent == rev_cache_root:
+                raise OSError("Simulated Windows root lock")
+            orig_np_save(file, arr, allow_pickle=allow_pickle)
+
+        with mp.context() as mp_rev:
+            mp_rev.setattr(np, "save", _fail_root_save)
+            rev_adapter = HistoricalChainFileAdapter(
+                rev_dir, min_valid_quote_ratio=0.5, enable_mmap_cache=True
+            )
+            rev_store = rev_adapter._get_store("SPY")
+            assert isinstance(rev_store.strike, np.memmap)
+            meta_rev = json.loads((rev_cache_root / "meta.json").read_text(encoding="utf-8"))
+            assert str(meta_rev["arrays_subdir"]).startswith("rev_")
+            assert (rev_cache_root / str(meta_rev["arrays_subdir"])).is_dir()
+            for ts in (ts1, ts3):
+                assert rev_adapter.get_chain("SPY", ts, 550.0) == csv_rich_adapter.get_chain(
+                    "SPY", ts, 550.0
+                )
+
+        # (5b) Double OSError -> in-memory fallback without calling _save_mmap_cache again
+        ro_dir = tmp_path / "m1_ro_pq"
+        ro_dir.mkdir()
+        pq.write_table(
+            pa.Table.from_pandas(df_rich, preserve_index=False),
+            ro_dir / "SPY_chains.parquet",
+            row_group_size=2,
+        )
+        save_calls = 0
+
+        def _always_fail_save(file: Any, arr: Any, allow_pickle: bool = True) -> None:
+            del file, arr, allow_pickle
+            raise OSError("Simulated read-only filesystem")
+
+        def _spy_save_mmap(
+            self: HistoricalChainFileAdapter, sym: str, path: Path, store: Any
+        ) -> None:
+            nonlocal save_calls
+            save_calls += 1
+            del self, sym, path, store
+
+        with mp.context() as mp_ro:
+            mp_ro.setattr(np, "save", _always_fail_save)
+            mp_ro.setattr(HistoricalChainFileAdapter, "_save_mmap_cache", _spy_save_mmap)
+            ro_adapter = HistoricalChainFileAdapter(
+                ro_dir, min_valid_quote_ratio=0.5, enable_mmap_cache=True
+            )
+            ro_store = ro_adapter._get_store("SPY")
+            assert not isinstance(ro_store.strike, np.memmap)
+            assert save_calls == 0
+            for ts in (ts1, ts3):
+                assert ro_adapter.get_chain("SPY", ts, 550.0) == csv_rich_adapter.get_chain(
+                    "SPY", ts, 550.0
+                )
+
+    # (6) Unsorted timestamps fallback calls pd.read_parquet exactly once with mergesort parity
+    df_unsorted = df_rich.iloc[[7, 3, 5, 1, 6, 2, 4, 0]].copy()
+    df_unsorted = pd.concat(
+        [
+            df_unsorted,
+            pd.DataFrame(
+                [_row("NOT_A_TIMESTAMP", "2026-06-19", "C", 550.0, 1.0, 1.1, "BAD_TS_SYM")]
+            ),
+        ],
+        ignore_index=True,
+    )
+    uns_csv_dir = tmp_path / "m1_uns_csv"
+    uns_pq_dir = tmp_path / "m1_uns_pq"
+    uns_csv_dir.mkdir()
+    uns_pq_dir.mkdir()
+    df_unsorted.to_csv(uns_csv_dir / "SPY_chains.csv", index=False)
+    pq.write_table(
+        pa.Table.from_pandas(df_unsorted, preserve_index=False),
+        uns_pq_dir / "SPY_chains.parquet",
+        row_group_size=2,
+    )
+
+    read_pq_calls = 0
+
+    def _counting_read_parquet(*args: Any, **kwargs: Any) -> Any:
+        nonlocal read_pq_calls
+        read_pq_calls += 1
+        return orig_read_parquet(*args, **kwargs)
+
+    with monkeypatch.context() as mp_uns:
+        mp_uns.setattr(pd, "read_parquet", _counting_read_parquet)
+        mp_uns.setattr(cs_mod, "_PARQUET_STREAM_BATCH_SIZE", 2)
+        mp_uns.setattr(cs_mod, "_PARQUET_OPTION_SYMBOL_BATCH_SIZE", 2)
+        uns_pq_adapter = HistoricalChainFileAdapter(
+            uns_pq_dir, min_valid_quote_ratio=0.5, enable_mmap_cache=True
+        )
+        uns_pq_store = uns_pq_adapter._get_store("SPY")
+
+    assert read_pq_calls == 1
+    assert isinstance(uns_pq_store.strike, np.memmap)
+    uns_csv_adapter = HistoricalChainFileAdapter(uns_csv_dir, min_valid_quote_ratio=0.5)
+    uns_csv_store = uns_csv_adapter._get_store("SPY")
+    _assert_stores_equal(
+        uns_pq_store,
+        uns_csv_store,
+        expect_custom_sym=True,
+        expect_custom_cal=True,
+        expect_custom_trad=True,
+    )
+    for ts in (ts1, ts3):
+        assert uns_pq_adapter.get_chain("SPY", ts, 550.0) == uns_csv_adapter.get_chain(
+            "SPY", ts, 550.0
+        )
+
+
+
 
 
 

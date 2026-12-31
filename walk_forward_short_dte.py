@@ -28,7 +28,9 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave8a_hypothesis_grid,
     build_wave8b_hypothesis_grid,
     build_wave9_hypothesis_grid,
+    build_wave10_hypothesis_grid,
     evaluate_candidates_by_quarter,
+    resolve_required_bar_symbols,
     run_short_dte_walk_forward,
     select_modal_consensus_candidate,
 )
@@ -50,7 +52,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--breadth-symbol", type=str, default=None)
     parser.add_argument(
         "--grid",
-        choices=("wave4", "wave5", "wave6a", "wave7a", "wave7b", "wave8a", "wave8b", "wave9"),
+        choices=(
+            "wave4",
+            "wave5",
+            "wave6a",
+            "wave7a",
+            "wave7b",
+            "wave8a",
+            "wave8b",
+            "wave9",
+            "wave10",
+        ),
         default="wave4",
     )
     parser.add_argument(
@@ -58,6 +70,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("wave4_6q", "multiyear_12q"),
         default="wave4_6q",
     )
+    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--min-is-trades", type=int, default=15)
     parser.add_argument("--min-is-trades-per-quarter", type=int, default=None)
     parser.add_argument("--modified-sharpe", action="store_true")
@@ -105,12 +118,16 @@ def _save_oos_bundle(
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the single 12x6 quarter cache once and emit anchored 5-fold and rolling 4-fold WFA."""
     args = parse_args(argv)
+    if isinstance(args.workers, bool) or args.workers < 1:
+        raise ValueError(f"--workers must be an int >= 1, got {args.workers!r}")
     base_cfg = (
         InstitutionalOptionsConfig.from_json_file(args.config_json)
         if args.config_json is not None
         else InstitutionalOptionsConfig()
     )
-    if args.grid == "wave9":
+    if args.grid == "wave10":
+        candidates = build_wave10_hypothesis_grid(base_cfg)
+    elif args.grid == "wave9":
         candidates = build_wave9_hypothesis_grid(base_cfg)
     elif args.grid == "wave8b":
         candidates = build_wave8b_hypothesis_grid(base_cfg)
@@ -141,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     store_5m = RthBarStore(args.data_dir, timeframe="5m", rth_only=False)
-    bars_5m = store_5m.load_universe(universe_symbols)
+    bars_5m = store_5m.load_universe(resolve_required_bar_symbols(universe_symbols))
 
     bars_1m: dict[str, pd.DataFrame] | None = None
     if args.data_1m_dir is not None:
@@ -202,6 +219,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tick_1m=tick_1m if tick_1m is not None and not tick_1m.empty else None,
         breadth_5m=breadth_5m,
         chain_port=chain_port,
+        chain_dir=args.chain_dir,
+        workers=args.workers,
         show_progress=True,
     )
 

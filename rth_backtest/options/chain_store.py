@@ -6,7 +6,7 @@ import gc
 import json
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -14,6 +14,7 @@ from typing import Any, Literal, Protocol, cast
 
 import numpy as np
 import pandas as pd
+from numpy.lib.format import open_memmap
 
 from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.pricing import (
@@ -671,6 +672,11 @@ class _ColumnarChainStore:
             self.ts_et_cache[snap_idx] = ts
         return ts
 
+    def clear_materialized_cache(self) -> None:
+        """Release cached Python snapshot objects while preserving underlying arrays/memmaps."""
+        self.materialized.clear()
+        self.ts_et_cache.clear()
+
     def materialize_snapshot(
         self, snap_idx: int
     ) -> tuple[pd.Timestamp, float, tuple[OptionContract, ...]]:
@@ -771,6 +777,32 @@ class _ColumnarChainStore:
 
 
 _PARQUET_OPTION_SYMBOL_BATCH_SIZE = 262_144
+_PARQUET_STREAM_BATCH_SIZE: int = 262_144
+_PARQUET_ROW_ARRAY_DTYPES: tuple[tuple[str, Any], ...] = (
+    ("exp_ord", np.int32),
+    ("is_call", np.uint8),
+    ("strike", np.float64),
+    ("bid", np.float64),
+    ("ask", np.float64),
+    ("mid", np.float64),
+    ("iv", np.float64),
+    ("delta", np.float64),
+    ("gamma", np.float64),
+    ("theta", np.float64),
+    ("vega", np.float64),
+    ("open_interest", np.int32),
+    ("volume", np.int32),
+)
+
+
+def _close_memmap_dict(arrays: Mapping[str, np.ndarray]) -> None:
+    """Flush and deterministically close OS mmap handles on Windows."""
+    for arr in arrays.values():
+        if isinstance(arr, np.memmap):
+            arr.flush()
+            mm_obj = getattr(arr, "_mmap", None)
+            if mm_obj is not None:
+                mm_obj.close()
 _PARQUET_CORE_COLUMNS: tuple[str, ...] = (
     "as_of_et",
     "spot_price",
@@ -1011,6 +1043,12 @@ class HistoricalChainFileAdapter:
         self.same_session_only = bool(same_session_only)
         self.enable_mmap_cache = bool(enable_mmap_cache)
         self._store_cache: dict[str, _ColumnarChainStore] = {}
+        self._last_cold_build_non_monotonic: bool = False
+
+    def clear_materialized_cache(self) -> None:
+        """Release cached Python snapshot objects across all loaded symbol stores."""
+        for store in self._store_cache.values():
+            store.clear_materialized_cache()
 
     def _find_symbol_file(self, symbol: str) -> Path | None:
         if not self.data_dir.exists():
@@ -1227,6 +1265,7 @@ class HistoricalChainFileAdapter:
             return
 
     def _cold_build_parquet_store(self, sym: str, path: Path) -> _ColumnarChainStore:
+        self._last_cold_build_non_monotonic = False
         if path.stat().st_size == 0:
             return _ColumnarChainStore.empty(sym)
         try:
@@ -1239,15 +1278,474 @@ class HistoricalChainFileAdapter:
 
         pf = pq.ParquetFile(path)
         schema_names = set(pf.schema_arrow.names)
-        if "as_of_et" not in schema_names:
+        if pf.metadata is None or pf.metadata.num_rows == 0 or "as_of_et" not in schema_names:
             return _ColumnarChainStore.empty(sym)
 
+        total_rows = int(pf.metadata.num_rows)
         read_cols = [c for c in _PARQUET_CORE_COLUMNS if c in schema_names]
         opt_sym_path = path if "option_symbol" in schema_names else None
-        return self._build_columnar_store(
-            sym,
-            pd.read_parquet(path, columns=read_cols),
-            parquet_option_symbol_path=opt_sym_path,
+
+        # Pass 1: validate timestamps, monotonicity, and row quote validity.
+        pass1_cols = [
+            c
+            for c in ("as_of_et", "expiration", "right", "strike", "bid", "ask")
+            if c in schema_names
+        ]
+        ts_ns_all = np.empty(total_rows, dtype=np.int64)
+        ts_valid_all = np.zeros(total_rows, dtype=bool)
+        row_valid_all = np.zeros(total_rows, dtype=bool)
+        offset = 0
+        for batch in pf.iter_batches(batch_size=_PARQUET_STREAM_BATCH_SIZE, columns=pass1_cols):
+            b_df = batch.to_pandas()
+            b_len = len(b_df)
+            if b_len == 0:
+                continue
+            if offset + b_len > total_rows:
+                raise ValueError(
+                    f"Parquet pass 1 overflow for '{path}': "
+                    f"offset={offset} + batch={b_len} > total_rows={total_rows}."
+                )
+            b_ts, b_ts_valid = _parse_ts_column_to_utc_ns(cast(pd.Series, b_df["as_of_et"]))
+            b_exp_ord = (
+                _parse_expiration_column_to_ord(cast(pd.Series, b_df["expiration"]))
+                if "expiration" in b_df.columns
+                else np.full(b_len, -1, dtype=np.int32)
+            )
+            _, b_right_valid = (
+                _parse_right_column(cast(pd.Series, b_df["right"]))
+                if "right" in b_df.columns
+                else (np.zeros(b_len, dtype=np.uint8), np.zeros(b_len, dtype=bool))
+            )
+            b_strike = _to_float64_column(b_df, "strike")
+            b_bid = _to_float64_column(b_df, "bid")
+            b_ask = _to_float64_column(b_df, "ask")
+            b_row_valid = (
+                (b_exp_ord > 0)
+                & b_right_valid
+                & np.isfinite(b_strike)
+                & (b_strike > 0.0)
+                & np.isfinite(b_bid)
+                & np.isfinite(b_ask)
+                & (b_bid >= 0.0)
+                & (b_ask > 0.0)
+            )
+            ts_ns_all[offset : offset + b_len] = b_ts
+            ts_valid_all[offset : offset + b_len] = b_ts_valid
+            row_valid_all[offset : offset + b_len] = b_row_valid
+            offset += b_len
+
+        if offset != total_rows:
+            raise ValueError(
+                f"Parquet pass 1 row count mismatch for '{path}': "
+                f"read={offset}, expected={total_rows}."
+            )
+        if not np.any(ts_valid_all):
+            return _ColumnarChainStore.empty(sym)
+
+        is_monotonic_identity = bool(np.all(ts_valid_all)) and (
+            total_rows <= 1 or bool(np.all(np.diff(ts_ns_all) >= 0))
+        )
+        if not is_monotonic_identity:
+            del ts_ns_all, ts_valid_all, row_valid_all
+            self._last_cold_build_non_monotonic = True
+            return self._build_columnar_store(
+                sym,
+                pd.read_parquet(path, columns=read_cols),
+                parquet_option_symbol_path=opt_sym_path,
+            )
+
+        change = np.flatnonzero(np.diff(ts_ns_all) != 0) + 1
+        raw_starts = np.concatenate((np.array([0], dtype=np.int64), change.astype(np.int64)))
+        raw_ends = np.concatenate(
+            (change.astype(np.int64), np.array([total_rows], dtype=np.int64))
+        )
+        raw_counts = raw_ends - raw_starts
+        valid_counts = np.add.reduceat(row_valid_all.astype(np.int64), raw_starts)
+        valid_ratio = valid_counts.astype(np.float64) / raw_counts.astype(np.float64)
+        keep_group = (
+            (raw_counts > 0)
+            & (valid_counts > 0)
+            & (valid_ratio >= self.min_valid_quote_ratio)
+        )
+        if not np.any(keep_group):
+            return _ColumnarChainStore.empty(sym)
+
+        final_mask = row_valid_all & np.repeat(keep_group, raw_counts)
+        kept_ts_ns = ts_ns_all[raw_starts[keep_group]].astype(np.int64, copy=True)
+        kept_counts = valid_counts[keep_group].astype(np.int64, copy=False)
+        indptr = np.empty(len(kept_counts) + 1, dtype=np.int64)
+        indptr[0] = 0
+        np.cumsum(kept_counts, out=indptr[1:])
+        total_kept = int(indptr[-1])
+        n_snaps = len(kept_ts_ns)
+        del (
+            ts_ns_all,
+            ts_valid_all,
+            row_valid_all,
+            change,
+            raw_starts,
+            raw_ends,
+            raw_counts,
+            valid_counts,
+            valid_ratio,
+            keep_group,
+            kept_counts,
+        )
+
+        # Pass 2 destination allocation (direct CSR mmap files when cache is enabled).
+        has_dte_cal_col = "dte_calendar" in schema_names
+        has_dte_trad_col = "dte_trading" in schema_names
+        stat = path.stat()
+        cache_dir = self._mmap_cache_dir(sym)
+        arrays_subdir = ""
+        target_dir = cache_dir
+        use_disk_dest = False
+        dest: dict[str, np.ndarray] = {}
+
+        def _init_disk_dest(t_dir: Path) -> dict[str, np.ndarray]:
+            out: dict[str, np.ndarray] = {}
+            try:
+                t_dir.mkdir(parents=True, exist_ok=True)
+                # MUST write ts_ns.npy first to preserve np.save lock-test parity.
+                np.save(t_dir / "ts_ns.npy", kept_ts_ns, allow_pickle=False)
+                np.save(t_dir / "indptr.npy", indptr, allow_pickle=False)
+                snap_sp = cast(
+                    np.ndarray,
+                    open_memmap(
+                        t_dir / "snap_spot.npy",
+                        mode="w+",
+                        dtype=np.float64,
+                        shape=(n_snaps,),
+                    ),
+                )
+                snap_sp[:] = 0.0
+                out["snap_spot"] = snap_sp
+                for col_name, col_dtype in _PARQUET_ROW_ARRAY_DTYPES:
+                    out[col_name] = cast(
+                        np.ndarray,
+                        open_memmap(
+                            t_dir / f"{col_name}.npy",
+                            mode="w+",
+                            dtype=col_dtype,
+                            shape=(total_kept,),
+                        ),
+                    )
+                if has_dte_cal_col:
+                    out["custom_dte_calendar"] = cast(
+                        np.ndarray,
+                        open_memmap(
+                            t_dir / "custom_dte_calendar.npy",
+                            mode="w+",
+                            dtype=np.int32,
+                            shape=(total_kept,),
+                        ),
+                    )
+                if has_dte_trad_col:
+                    out["custom_dte_trading"] = cast(
+                        np.ndarray,
+                        open_memmap(
+                            t_dir / "custom_dte_trading.npy",
+                            mode="w+",
+                            dtype=np.float64,
+                            shape=(total_kept,),
+                        ),
+                    )
+                return out
+            except OSError:
+                _close_memmap_dict(out)
+                raise
+
+        if self.enable_mmap_cache:
+            try:
+                dest = _init_disk_dest(cache_dir)
+                use_disk_dest = True
+            except OSError:
+                ratio_tag = f"{self.min_valid_quote_ratio:.6f}".replace(".", "p").replace(
+                    "-", "m"
+                )
+                nonce = uuid.uuid4().hex[:8]
+                arrays_subdir = (
+                    f"rev_{int(stat.st_mtime_ns)}_{int(stat.st_size)}_{ratio_tag}_{nonce}"
+                )
+                target_dir = cache_dir / arrays_subdir
+                try:
+                    dest = _init_disk_dest(target_dir)
+                    use_disk_dest = True
+                except OSError:
+                    use_disk_dest = False
+                    arrays_subdir = ""
+
+        if not use_disk_dest:
+            dest["snap_spot"] = np.zeros(n_snaps, dtype=np.float64)
+            for col_name, col_dtype in _PARQUET_ROW_ARRAY_DTYPES:
+                dest[col_name] = np.empty(total_kept, dtype=col_dtype)
+            if has_dte_cal_col:
+                dest["custom_dte_calendar"] = np.empty(total_kept, dtype=np.int32)
+            if has_dte_trad_col:
+                dest["custom_dte_trading"] = np.empty(total_kept, dtype=np.float64)
+
+        # Pass 2: stream all remaining core columns directly into destination arrays.
+        pass2_cols = [c for c in read_cols if c != "as_of_et"]
+        snap_spot_set = np.zeros(n_snaps, dtype=bool)
+        has_custom_cal = False
+        has_custom_trad = False
+        raw_offset = 0
+        kept_offset = 0
+        indptr_ends = indptr[1:]
+
+        for batch in pf.iter_batches(batch_size=_PARQUET_STREAM_BATCH_SIZE, columns=pass2_cols):
+            b_len = batch.num_rows
+            b_mask = final_mask[raw_offset : raw_offset + b_len]
+            if len(b_mask) != b_len:
+                if use_disk_dest:
+                    _close_memmap_dict(dest)
+                raise ValueError(
+                    f"Parquet pass 2 alignment mismatch for '{path}': "
+                    f"expected {b_len} mask rows at offset {raw_offset}, got {len(b_mask)}."
+                )
+            raw_offset += b_len
+            b_kept = int(np.count_nonzero(b_mask))
+            if b_kept == 0:
+                continue
+            b_df = batch.to_pandas()
+            if b_kept < b_len:
+                b_df = b_df.iloc[np.flatnonzero(b_mask)]
+
+            k_lo = kept_offset
+            k_hi = kept_offset + b_kept
+            b_exp = (
+                _parse_expiration_column_to_ord(cast(pd.Series, b_df["expiration"]))
+                if "expiration" in b_df.columns
+                else np.full(b_kept, -1, dtype=np.int32)
+            )
+            b_is_call, _ = (
+                _parse_right_column(cast(pd.Series, b_df["right"]))
+                if "right" in b_df.columns
+                else (np.zeros(b_kept, dtype=np.uint8), np.zeros(b_kept, dtype=bool))
+            )
+            b_strike = _to_float64_column(b_df, "strike")
+            b_bid = _to_float64_column(b_df, "bid")
+            b_ask = np.maximum(b_bid, _to_float64_column(b_df, "ask"))
+            b_raw_mid = _to_float64_column(b_df, "mid")
+            b_mid = np.where(
+                np.isfinite(b_raw_mid) & (b_raw_mid > 0.0),
+                b_raw_mid,
+                0.5 * (b_bid + b_ask),
+            )
+
+            dest["exp_ord"][k_lo:k_hi] = b_exp
+            dest["is_call"][k_lo:k_hi] = b_is_call
+            dest["strike"][k_lo:k_hi] = b_strike
+            dest["bid"][k_lo:k_hi] = b_bid
+            dest["ask"][k_lo:k_hi] = b_ask
+            dest["mid"][k_lo:k_hi] = b_mid
+            dest["iv"][k_lo:k_hi] = _finite_float64_or_zero(
+                _to_float64_column(b_df, "iv", default=0.0)
+            )
+            dest["delta"][k_lo:k_hi] = _finite_float64_or_zero(
+                _to_float64_column(b_df, "delta", default=0.0)
+            )
+            dest["gamma"][k_lo:k_hi] = _finite_float64_or_zero(
+                _to_float64_column(b_df, "gamma", default=0.0)
+            )
+            dest["theta"][k_lo:k_hi] = _finite_float64_or_zero(
+                _to_float64_column(b_df, "theta", default=0.0)
+            )
+            dest["vega"][k_lo:k_hi] = _finite_float64_or_zero(
+                _to_float64_column(b_df, "vega", default=0.0)
+            )
+            dest["open_interest"][k_lo:k_hi] = _finite_int32_or_zero(
+                _to_float64_column(b_df, "open_interest", default=0.0)
+            )
+            dest["volume"][k_lo:k_hi] = _finite_int32_or_zero(
+                _to_float64_column(b_df, "volume", default=0.0)
+            )
+
+            g_ids = np.searchsorted(
+                indptr_ends, np.arange(k_lo, k_hi, dtype=np.int64), side="right"
+            )
+            b_spot = _finite_float64_or_zero(
+                _to_float64_column(b_df, "spot_price", default=0.0)
+            )
+            pos_idx = np.flatnonzero(b_spot > 0.0)
+            if len(pos_idx) > 0:
+                pos_g = g_ids[pos_idx]
+                _, first_rel = np.unique(pos_g, return_index=True)
+                for rel_i in first_rel:
+                    g_i = int(pos_g[int(rel_i)])
+                    if not snap_spot_set[g_i]:
+                        dest["snap_spot"][g_i] = float(b_spot[int(pos_idx[int(rel_i)])])
+                        snap_spot_set[g_i] = True
+
+            if has_dte_cal_col or has_dte_trad_col:
+                batch_ts_ns = kept_ts_ns[g_ids]
+                if has_dte_cal_col:
+                    raw_cal = _to_float64_column(b_df, "dte_calendar")
+                    dt_et_dates = (
+                        pd.to_datetime(batch_ts_ns, unit="ns", utc=True)
+                        .tz_convert(ET_TZ)
+                        .tz_localize(None)
+                        .values.astype("datetime64[D]")
+                        .astype(np.int64)
+                        + _ORDINAL_EPOCH_OFFSET
+                    )
+                    default_cal = (b_exp.astype(np.int64) - dt_et_dates).astype(np.int32)
+                    resolved_cal = np.where(
+                        np.isfinite(raw_cal), raw_cal, default_cal
+                    ).astype(np.int32)
+                    dest["custom_dte_calendar"][k_lo:k_hi] = resolved_cal
+                    if not has_custom_cal and not np.array_equal(resolved_cal, default_cal):
+                        has_custom_cal = True
+                if has_dte_trad_col:
+                    raw_trad = _to_float64_column(b_df, "dte_trading")
+                    default_trad = _vectorized_trading_days_to_expiry(batch_ts_ns, b_exp)
+                    resolved_trad = np.where(
+                        np.isfinite(raw_trad), raw_trad, default_trad
+                    ).astype(np.float64)
+                    dest["custom_dte_trading"][k_lo:k_hi] = resolved_trad
+                    if not has_custom_trad and not np.allclose(
+                        resolved_trad, default_trad, rtol=1e-12, atol=1e-12
+                    ):
+                        has_custom_trad = True
+
+            kept_offset = k_hi
+
+        if raw_offset != total_rows or kept_offset != total_kept:
+            if use_disk_dest:
+                _close_memmap_dict(dest)
+            raise ValueError(
+                f"Parquet pass 2 row mismatch for '{path}': "
+                f"raw={raw_offset}/{total_rows}, kept={kept_offset}/{total_kept}."
+            )
+
+        # Safe post-Pass-2 finalization order:
+        # 1) flush memmaps; 2) resolve option symbols while arrays are live; 3) drop mask.
+        if use_disk_dest:
+            for arr in dest.values():
+                if isinstance(arr, np.memmap):
+                    arr.flush()
+
+        if opt_sym_path is not None:
+            opt_sym_codes, opt_sym_table = _resolve_parquet_option_symbols(
+                opt_sym_path,
+                sym=sym,
+                final_mask=final_mask,
+                is_monotonic_identity=True,
+                row_idx=None,
+                exp_ord=dest["exp_ord"],
+                is_call=dest["is_call"],
+                strike=dest["strike"],
+            )
+        else:
+            opt_sym_codes, opt_sym_table = None, None
+
+        del final_mask
+
+        if not use_disk_dest:
+            return _ColumnarChainStore(
+                symbol=sym,
+                ts_ns=kept_ts_ns,
+                indptr=indptr,
+                snap_spot=dest["snap_spot"],
+                exp_ord=dest["exp_ord"],
+                is_call=dest["is_call"],
+                strike=dest["strike"],
+                bid=dest["bid"],
+                ask=dest["ask"],
+                mid=dest["mid"],
+                iv=dest["iv"],
+                delta=dest["delta"],
+                gamma=dest["gamma"],
+                theta=dest["theta"],
+                vega=dest["vega"],
+                open_interest=dest["open_interest"],
+                volume=dest["volume"],
+                option_symbol_codes=opt_sym_codes,
+                option_symbol_table=opt_sym_table,
+                custom_dte_calendar=dest["custom_dte_calendar"] if has_custom_cal else None,
+                custom_dte_trading=dest["custom_dte_trading"] if has_custom_trad else None,
+            )
+
+        _close_memmap_dict(dest)
+        dest.clear()
+        gc.collect()
+
+        if has_dte_cal_col and not has_custom_cal:
+            (target_dir / "custom_dte_calendar.npy").unlink(missing_ok=True)
+        if has_dte_trad_col and not has_custom_trad:
+            (target_dir / "custom_dte_trading.npy").unlink(missing_ok=True)
+
+        has_custom = opt_sym_codes is not None and opt_sym_table is not None
+        try:
+            if has_custom and opt_sym_codes is not None and opt_sym_table is not None:
+                np.save(
+                    target_dir / "option_symbol_codes.npy",
+                    opt_sym_codes,
+                    allow_pickle=False,
+                )
+                (target_dir / "option_symbol_table.json").write_text(
+                    json.dumps(list(opt_sym_table)),
+                    encoding="utf-8",
+                )
+            meta = {
+                "schema_version": _MMAP_CACHE_SCHEMA_VERSION,
+                "source_name": path.name,
+                "st_size": int(stat.st_size),
+                "st_mtime_ns": int(stat.st_mtime_ns),
+                "min_valid_quote_ratio": self.min_valid_quote_ratio,
+                "has_custom_symbols": has_custom,
+                "has_custom_dte_calendar": has_custom_cal,
+                "has_custom_dte_trading": has_custom_trad,
+                "arrays_subdir": arrays_subdir,
+            }
+            (cache_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+        rebound = self._try_load_mmap_cache(sym, path)
+        if rebound is not None:
+            return rebound
+
+        # Fallback if meta.json or option symbol sidecar write raised OSError.
+        ro_loaded: dict[str, np.ndarray] = {}
+        for name in _CORE_ARRAY_NAMES:
+            ro_loaded[name] = cast(np.ndarray, np.load(target_dir / f"{name}.npy", mmap_mode="r"))
+        ro_cal: np.ndarray | None = None
+        if has_custom_cal and (target_dir / "custom_dte_calendar.npy").is_file():
+            ro_cal = cast(
+                np.ndarray,
+                np.load(target_dir / "custom_dte_calendar.npy", mmap_mode="r"),
+            )
+        ro_trad: np.ndarray | None = None
+        if has_custom_trad and (target_dir / "custom_dte_trading.npy").is_file():
+            ro_trad = cast(
+                np.ndarray,
+                np.load(target_dir / "custom_dte_trading.npy", mmap_mode="r"),
+            )
+        ro_opt_codes = opt_sym_codes if has_custom else None
+        ro_opt_table = opt_sym_table if has_custom else None
+        return _ColumnarChainStore(
+            symbol=sym,
+            ts_ns=ro_loaded["ts_ns"],
+            indptr=ro_loaded["indptr"],
+            snap_spot=ro_loaded["snap_spot"],
+            exp_ord=ro_loaded["exp_ord"],
+            is_call=ro_loaded["is_call"],
+            strike=ro_loaded["strike"],
+            bid=ro_loaded["bid"],
+            ask=ro_loaded["ask"],
+            mid=ro_loaded["mid"],
+            iv=ro_loaded["iv"],
+            delta=ro_loaded["delta"],
+            gamma=ro_loaded["gamma"],
+            theta=ro_loaded["theta"],
+            vega=ro_loaded["vega"],
+            open_interest=ro_loaded["open_interest"],
+            volume=ro_loaded["volume"],
+            option_symbol_codes=ro_opt_codes,
+            option_symbol_table=ro_opt_table,
+            custom_dte_calendar=ro_cal,
+            custom_dte_trading=ro_trad,
         )
 
     def _build_columnar_store(
@@ -1524,7 +2022,12 @@ class HistoricalChainFileAdapter:
 
         if is_parquet:
             store = self._cold_build_parquet_store(sym, path)
-            if self.enable_mmap_cache:
+            if (
+                self.enable_mmap_cache
+                and store.ts_ns.size > 0
+                and not isinstance(store.strike, np.memmap)
+                and self._last_cold_build_non_monotonic
+            ):
                 self._save_mmap_cache(sym, path, store)
                 rebound = self._try_load_mmap_cache(sym, path)
                 if rebound is not None:
