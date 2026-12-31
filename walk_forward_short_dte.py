@@ -29,6 +29,7 @@ from rth_backtest.strategies.institutional_short_dte import (
     build_wave8b_hypothesis_grid,
     build_wave9_hypothesis_grid,
     build_wave10_hypothesis_grid,
+    build_wave11_hypothesis_grid,
     evaluate_candidates_by_quarter,
     resolve_required_bar_symbols,
     run_short_dte_walk_forward,
@@ -62,6 +63,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "wave8b",
             "wave9",
             "wave10",
+            "wave11",
         ),
         default="wave4",
     )
@@ -125,7 +127,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config_json is not None
         else InstitutionalOptionsConfig()
     )
-    if args.grid == "wave10":
+    if args.grid == "wave11":
+        candidates = build_wave11_hypothesis_grid(base_cfg)
+    elif args.grid == "wave10":
         candidates = build_wave10_hypothesis_grid(base_cfg)
     elif args.grid == "wave9":
         candidates = build_wave9_hypothesis_grid(base_cfg)
@@ -158,7 +162,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     store_5m = RthBarStore(args.data_dir, timeframe="5m", rth_only=False)
-    bars_5m = store_5m.load_universe(resolve_required_bar_symbols(universe_symbols))
+    bars_5m = store_5m.load_universe(
+        resolve_required_bar_symbols(
+            universe_symbols,
+            confirmation_symbols=tuple(
+                c.config.layer2.confirmation_symbol for c in candidates
+            ),
+        )
+    )
 
     bars_1m: dict[str, pd.DataFrame] | None = None
     if args.data_1m_dir is not None:

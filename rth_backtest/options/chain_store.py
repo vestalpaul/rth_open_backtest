@@ -10,12 +10,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import numpy as np
 import pandas as pd
 from numpy.lib.format import open_memmap
 
+from rth_backtest._rust_bridge import (
+    ExtractEmInputsTuple,
+    MarkPositionTuple,
+    RustCsrChainStoreProtocol,
+    get_rust_core,
+    is_rust_enabled,
+)
 from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.pricing import (
     TRADING_DAYS_PER_YEAR,
@@ -23,11 +30,18 @@ from rth_backtest.options.pricing import (
     add_trading_days,
     bs_greeks,
     bs_price,
+    calendar_years_to_expiry,
     round_strike,
     strike_increment,
     to_et_timestamp,
     trading_days_to_expiry,
+    trading_session_dte,
+    years_to_expiry,
 )
+
+if TYPE_CHECKING:
+    from rth_backtest.strategies.institutional_short_dte.config import Layer1Config
+    from rth_backtest.strategies.institutional_short_dte.regime import GexRegimeState
 
 
 def _format_occ_symbol(underlying: str, expiration: date, right: OptionRight, strike: float) -> str:
@@ -638,6 +652,10 @@ class _ColumnarChainStore:
     option_symbol_table: tuple[str, ...] | None = None
     custom_dte_calendar: np.ndarray | None = None
     custom_dte_trading: np.ndarray | None = None
+    _mmap_cache_dir: Path | None = None
+    _rust_store: RustCsrChainStoreProtocol | None = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
     materialized: dict[int, tuple[pd.Timestamp, float, tuple[OptionContract, ...]]] = field(
         default_factory=dict
     )
@@ -671,6 +689,56 @@ class _ColumnarChainStore:
             ts = _utc_ns_to_et_timestamp(int(self.ts_ns[snap_idx]))
             self.ts_et_cache[snap_idx] = ts
         return ts
+
+    def close_rust_store(self) -> None:
+        """Drop any active Rust mmap/buffer store handle (releases Windows file locks)."""
+        self._rust_store = None
+
+    def _get_rust_store(self) -> RustCsrChainStoreProtocol | None:
+        if not is_rust_enabled():
+            return None
+        if self._rust_store is not None:
+            return self._rust_store
+        core = get_rust_core()
+        if core is None:
+            return None
+        if self._mmap_cache_dir is not None and (self._mmap_cache_dir / "meta.json").is_file():
+            try:
+                store = core.RustCsrChainStore.from_mmap_dir(str(self._mmap_cache_dir))
+                self._rust_store = store
+                return store
+            except (OSError, ValueError):
+                pass
+        if len(self.ts_ns) == 0:
+            return None
+        cust_cal = (
+            np.ascontiguousarray(self.custom_dte_calendar, dtype=np.int32)
+            if self.custom_dte_calendar is not None
+            else None
+        )
+        cust_trad = (
+            np.ascontiguousarray(self.custom_dte_trading, dtype=np.float64)
+            if self.custom_dte_trading is not None
+            else None
+        )
+        store = core.RustCsrChainStore.from_buffers(
+            np.ascontiguousarray(self.ts_ns, dtype=np.int64),
+            np.ascontiguousarray(self.indptr, dtype=np.int64),
+            np.ascontiguousarray(self.snap_spot, dtype=np.float64),
+            np.ascontiguousarray(self.exp_ord, dtype=np.int32),
+            np.ascontiguousarray(self.is_call, dtype=np.uint8),
+            np.ascontiguousarray(self.strike, dtype=np.float64),
+            np.ascontiguousarray(self.bid, dtype=np.float64),
+            np.ascontiguousarray(self.ask, dtype=np.float64),
+            np.ascontiguousarray(self.mid, dtype=np.float64),
+            np.ascontiguousarray(self.iv, dtype=np.float64),
+            np.ascontiguousarray(self.gamma, dtype=np.float64),
+            np.ascontiguousarray(self.open_interest, dtype=np.int32),
+            cust_cal,
+            cust_trad,
+        )
+        self._rust_store = store
+        return store
 
     def clear_materialized_cache(self) -> None:
         """Release cached Python snapshot objects while preserving underlying arrays/memmaps."""
@@ -1174,11 +1242,19 @@ class HistoricalChainFileAdapter:
             option_symbol_table=opt_table,
             custom_dte_calendar=cust_cal,
             custom_dte_trading=cust_trad,
+            _mmap_cache_dir=cache_dir,
         )
+
+    def _release_rust_store_for_cache(self, sym: str, cache_dir: Path) -> None:
+        old = self._store_cache.get(sym)
+        if old is not None and old._mmap_cache_dir == cache_dir:
+            old.close_rust_store()
+            gc.collect()
 
     def _save_mmap_cache(self, sym: str, path: Path, store: _ColumnarChainStore) -> None:
         cache_dir = self._mmap_cache_dir(sym)
         cache_dir.mkdir(parents=True, exist_ok=True)
+        self._release_rust_store_for_cache(sym, cache_dir)
         stat = path.stat()
         arrays_map: dict[str, np.ndarray] = {
             "ts_ns": store.ts_ns,
@@ -1456,6 +1532,7 @@ class HistoricalChainFileAdapter:
                 raise
 
         if self.enable_mmap_cache:
+            self._release_rust_store_for_cache(sym, cache_dir)
             try:
                 dest = _init_disk_dest(cache_dir)
                 use_disk_dest = True
@@ -2090,3 +2167,366 @@ class HistoricalChainFileAdapter:
             spot_price=resolved_spot,
             contracts=filtered,
         )
+
+    def mark_position_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        *,
+        right: OptionRight,
+        expiration: date,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        spot_price: float,
+        entry_iv: float,
+        short_entry_iv: float | None = None,
+        risk_free_rate: float = 0.045,
+        dividend_yield: float = 0.0,
+        min_half_spread: float = 0.01,
+        spread_pct_of_mid: float = 0.002,
+        use_calendar_time: bool = False,
+        min_dte: int = 0,
+        max_dte: int = 14,
+        require_exact_snapshot_ts: bool = False,
+    ) -> MarkPositionTuple | None:
+        """Mark an option leg/spread via Rust CSR store with Python fallback."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        store = self._get_store(sym)
+        rust_store = store._get_rust_store()
+        if rust_store is not None:
+            return rust_store.mark_position_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                self.same_session_only,
+                self.max_staleness_minutes,
+                int(min_dte),
+                int(max_dte),
+                right == "C",
+                expiration.toordinal(),
+                float(long_strike),
+                float(short_strike) if short_strike is not None else None,
+                bool(is_credit_spread),
+                float(spot_price),
+                float(entry_iv),
+                float(short_entry_iv) if short_entry_iv is not None else None,
+                float(risk_free_rate),
+                float(dividend_yield),
+                float(min_half_spread),
+                float(spread_pct_of_mid),
+                bool(use_calendar_time),
+                bool(require_exact_snapshot_ts),
+            )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, min_dte=min_dte, max_dte=max_dte
+        )
+        if require_exact_snapshot_ts and not (snap.contracts and snap.as_of_et == ts_et):
+            return None
+
+        t_rem = (
+            calendar_years_to_expiry(ts_et, expiration)
+            if use_calendar_time
+            else years_to_expiry(ts_et, expiration)
+        )
+
+        def _valid_q(c: OptionContract | None) -> bool:
+            return (
+                c is not None
+                and math.isfinite(c.bid)
+                and math.isfinite(c.ask)
+                and math.isfinite(c.mid)
+                and c.bid >= 0.0
+                and c.ask > 0.0
+                and c.mid > 0.0
+                and c.ask >= c.bid
+            )
+
+        def _reprice(strike_px: float, iv_fb: float) -> tuple[float, float, float, float]:
+            iv_use = iv_fb if (math.isfinite(iv_fb) and iv_fb > 0.0) else 0.25
+            m = bs_price(
+                spot_price,
+                strike_px,
+                t_rem,
+                risk_free_rate,
+                iv_use,
+                right,
+                dividend_yield=dividend_yield,
+            )
+            hs = max(min_half_spread, spread_pct_of_mid * m) if (t_rem > 0.0 and m > 0.0) else 0.0
+            return m, max(0.0, m - hs), m + hs, iv_use
+
+        long_c = snap.find_contract(right, long_strike, expiration)
+        if long_c is not None and _valid_q(long_c):
+            long_mid, long_bid = long_c.mid, long_c.bid
+            long_iv = long_c.iv if (math.isfinite(long_c.iv) and long_c.iv > 0.0) else entry_iv
+            long_valid, long_raw_iv, long_hs = True, long_c.iv, long_c.half_spread
+        else:
+            long_mid, long_bid, _, long_iv = _reprice(long_strike, entry_iv)
+            long_valid, long_raw_iv, long_hs = False, 0.0, 0.0
+
+        if short_strike is None:
+            return (long_mid, long_bid, long_iv, long_valid, long_raw_iv, long_hs, False, 0.0, 0.0)
+
+        short_iv_fb = (
+            short_entry_iv
+            if (
+                short_entry_iv is not None
+                and math.isfinite(short_entry_iv)
+                and short_entry_iv > 0.0
+            )
+            else long_iv
+        )
+        short_c = snap.find_contract(right, short_strike, expiration)
+        if short_c is not None and _valid_q(short_c):
+            short_mid, short_ask = short_c.mid, short_c.ask
+            short_iv_cur = (
+                short_c.iv
+                if (math.isfinite(short_c.iv) and short_c.iv > 0.0)
+                else short_iv_fb
+            )
+            short_valid, short_raw_iv, short_hs = True, short_c.iv, short_c.half_spread
+        else:
+            short_mid, _, short_ask, short_iv_cur = _reprice(short_strike, short_iv_fb)
+            short_valid, short_raw_iv, short_hs = False, 0.0, 0.0
+
+        if is_credit_spread:
+            width = abs(short_strike - long_strike)
+            close_mid = min(width, max(0.0, short_mid - long_mid))
+            close_ask = min(width, max(close_mid, short_ask - long_bid))
+            return (
+                close_mid,
+                close_ask,
+                short_iv_cur,
+                long_valid,
+                long_raw_iv,
+                long_hs,
+                short_valid,
+                short_raw_iv,
+                short_hs,
+            )
+        return (
+            max(0.0, long_mid - short_mid),
+            max(0.0, long_bid - short_ask),
+            long_iv,
+            long_valid,
+            long_raw_iv,
+            long_hs,
+            short_valid,
+            short_raw_iv,
+            short_hs,
+        )
+
+    def extract_em_inputs_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        fallback_iv: float,
+        *,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> ExtractEmInputsTuple:
+        """Extract ``(has_contracts, atm_iv, straddle_1d_mid)`` via Rust CSR store."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        store = self._get_store(sym)
+        rust_store = store._get_rust_store()
+        if rust_store is not None:
+            return rust_store.extract_em_inputs_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                self.same_session_only,
+                self.max_staleness_minutes,
+                int(min_dte),
+                int(max_dte),
+                float(spot_price),
+                float(fallback_iv),
+            )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, causal_iv=fallback_iv, min_dte=min_dte, max_dte=max_dte
+        )
+        if not snap.contracts or spot_price <= 0.0:
+            return (bool(snap.contracts), fallback_iv, None)
+        as_of_d = to_et_timestamp(snap.as_of_et).date()
+        valid = [
+            c
+            for c in snap.contracts
+            if (
+                math.isfinite(c.bid)
+                and math.isfinite(c.ask)
+                and math.isfinite(c.mid)
+                and c.bid >= 0.0
+                and c.ask > 0.0
+                and c.mid > 0.0
+                and c.ask >= c.bid
+            )
+        ]
+        if not valid:
+            return (True, fallback_iv, None)
+        dte_cache: dict[date, int] = {}
+
+        def _td(exp: date) -> int:
+            cached = dte_cache.get(exp)
+            if cached is None:
+                cached = 0 if exp <= as_of_d else max(0, trading_session_dte(as_of_d, exp))
+                dte_cache[exp] = cached
+            return cached
+
+        one_dte = [c for c in valid if _td(c.expiration) == 1]
+        straddle_mid: float | None = None
+        if one_dte:
+            t_exp = min(c.expiration for c in one_dte)
+            calls_k: dict[float, OptionContract] = {}
+            puts_k: dict[float, OptionContract] = {}
+            for c in one_dte:
+                if c.expiration != t_exp:
+                    continue
+                k = round(c.strike, 4)
+                if c.right == "C" and k not in calls_k:
+                    calls_k[k] = c
+                elif c.right == "P" and k not in puts_k:
+                    puts_k[k] = c
+            common = [k for k in calls_k if k in puts_k]
+            if common:
+                atm_k = min(common, key=lambda k: (abs(k - spot_price), k))
+                s_mid = calls_k[atm_k].mid + puts_k[atm_k].mid
+                if math.isfinite(s_mid) and s_mid > 0.0:
+                    straddle_mid = float(s_mid)
+
+        iv_pool = [c for c in one_dte if math.isfinite(c.iv) and c.iv > 0.0]
+        if not iv_pool:
+            iv_pool = [
+                c for c in valid if _td(c.expiration) >= 1 and math.isfinite(c.iv) and c.iv > 0.0
+            ]
+        if not iv_pool:
+            iv_pool = [c for c in valid if math.isfinite(c.iv) and c.iv > 0.0]
+        resolved_iv = fallback_iv
+        if iv_pool:
+            best_k = min(iv_pool, key=lambda c: (abs(c.strike - spot_price), c.strike)).strike
+            ivs = [c.iv for c in iv_pool if math.isclose(c.strike, best_k, abs_tol=1e-4)]
+            if ivs:
+                mean_iv = sum(ivs) / float(len(ivs))
+                if math.isfinite(mean_iv) and mean_iv > 0.0:
+                    resolved_iv = float(mean_iv)
+        return (True, resolved_iv, straddle_mid)
+
+    def compute_gex_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        *,
+        config: Layer1Config | None = None,
+        vix_value: float | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> GexRegimeState:
+        """Compute ``GexRegimeState`` via Rust CSR store with Python fallback."""
+        from rth_backtest.strategies.institutional_short_dte.config import Layer1Config as _L1Cfg
+        from rth_backtest.strategies.institutional_short_dte.regime import (
+            GexRegimeLabel,
+            StrikeGex,
+            compute_gex_profile,
+        )
+        from rth_backtest.strategies.institutional_short_dte.regime import (
+            GexRegimeState as _GexRegimeState,
+        )
+
+        cfg = config or _L1Cfg()
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        store = self._get_store(sym)
+        rust_store = store._get_rust_store()
+        if rust_store is not None:
+            res = rust_store.compute_gex_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                self.same_session_only,
+                self.max_staleness_minutes,
+                int(min_dte),
+                int(max_dte),
+                float(spot_price),
+                int(cfg.gex_dte_min),
+                int(cfg.gex_dte_max),
+                int(cfg.gex_intraday_dte_max),
+                float(cfg.dealer_sign_convention),
+                float(cfg.gamma_flip_span_pct),
+                float(cfg.gamma_flip_grid_step),
+                float(cfg.risk_free_rate),
+                float(cfg.dividend_yield),
+                float(cfg.positive_gex_sizing_mult),
+                float(vix_value) if vix_value is not None else None,
+                float(cfg.vix_negative_gex_threshold),
+                float(cfg.vix_positive_gex_threshold),
+            )
+            out_ts = (
+                _utc_ns_to_et_timestamp(res.matched_ns)
+                if res.matched_ns is not None
+                else ts_et
+            )
+            per_strike = tuple(
+                StrikeGex(
+                    strike=s[0],
+                    call_gex=s[1],
+                    put_gex=s[2],
+                    net_gex=s[3],
+                    call_oi=s[4],
+                    put_oi=s[5],
+                )
+                for s in res.per_strike
+            )
+            return _GexRegimeState(
+                as_of_et=out_ts,
+                underlying=sym,
+                spot_price=res.resolved_spot,
+                per_strike=per_strike,
+                total_gex=res.total_gex,
+                intraday_total_gex=res.intraday_total_gex,
+                put_wall=res.put_wall,
+                call_wall=res.call_wall,
+                gamma_flip=res.gamma_flip,
+                regime=cast(GexRegimeLabel, res.regime),
+                sizing_multiplier=res.sizing_mult,
+                used_vix_proxy=res.used_vix_proxy,
+                intraday_put_wall=res.intraday_put_wall,
+                intraday_call_wall=res.intraday_call_wall,
+                intraday_max_pain=res.intraday_max_pain,
+            )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, min_dte=min_dte, max_dte=max_dte
+        )
+        return compute_gex_profile(snap, config=cfg, vix_value=vix_value)
+
+    def compute_iv_term_ratio_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        *,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> float | None:
+        """Compute ATM IV term ratio via Rust CSR store with Python fallback."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        store = self._get_store(sym)
+        rust_store = store._get_rust_store()
+        if rust_store is not None:
+            return rust_store.compute_iv_term_ratio_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                self.same_session_only,
+                self.max_staleness_minutes,
+                int(min_dte),
+                int(max_dte),
+                float(spot_price),
+            )
+
+        from rth_backtest.strategies.institutional_short_dte.regime import (
+            compute_chain_iv_term_ratio,
+        )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, min_dte=min_dte, max_dte=max_dte
+        )
+        return compute_chain_iv_term_ratio(snap)

@@ -15,3 +15,5 @@ tools/theta_terminal/
 *.sqlite
 *.sqlite3
 *.db
+rust/rth_rust_core/target/
+*.pyd

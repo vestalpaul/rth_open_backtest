@@ -3498,6 +3498,7 @@ def test_wave10_m1_parquet_streaming_cold_build_and_cache_release(
     # - Batch 2 (rows 2..3): ts1 rows with spot_price=551.25 then 552.0 & custom DTE
     # - Batch 3 (rows 4..5): dropped invalid-quote snapshot at ts2 (valid_ratio = 0 < 0.5)
     # - Batch 4 (rows 6..7): ts3 with custom non-canonical option_symbol & custom DTE
+    # - Batch 5 (rows 8..9): ts4 boundary valid_ratio = 1/2 = 0.50 with inverted ask < bid
     df_rich = pd.DataFrame(
         [
             _row(
@@ -3539,6 +3540,16 @@ def test_wave10_m1_parquet_streaming_cold_build_and_cache_release(
                 ts3_str, "2026-06-19", "P", 560.0, 4.0, 4.2,
                 "", spot_price=553.5,
                 dte_calendar=def_cal_3, dte_trading=def_trad_3,
+            ),
+            _row(
+                ts4_str, "2026-06-19", "C", 565.0, 2.5, 2.1,
+                "SPY   260619C00565000", spot_price=554.0,
+                dte_calendar=def_cal_4, dte_trading=def_trad_4,
+            ),
+            _row(
+                ts4_str, "2026-06-19", "P", 565.0, -1.0, 0.0,
+                "DROPPED_HALF", spot_price=554.0,
+                dte_calendar=def_cal_4, dte_trading=def_trad_4,
             ),
         ]
     )
@@ -3582,10 +3593,16 @@ def test_wave10_m1_parquet_streaming_cold_build_and_cache_release(
             expect_custom_cal=True,
             expect_custom_trad=True,
         )
-        for ts in (ts1, ts3):
+        assert len(pq_rich_store.ts_ns) == 3
+        for ts in (ts1, ts3, ts4):
             assert pq_rich_adapter.get_chain("SPY", ts, 550.0) == csv_rich_adapter.get_chain(
                 "SPY", ts, 550.0
             )
+        snap_ts4 = pq_rich_adapter.get_chain("SPY", ts4, 550.0)
+        assert snap_ts4 is not None
+        assert len(snap_ts4.contracts) == 1
+        assert snap_ts4.contracts[0].bid == pytest.approx(2.5)
+        assert snap_ts4.contracts[0].ask == pytest.approx(2.5)
 
         # (2) clear_materialized_cache releases Python dicts while keeping memmap backing
         assert len(pq_rich_store.materialized) > 0

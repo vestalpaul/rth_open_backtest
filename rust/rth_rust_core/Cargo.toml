@@ -1,0 +1,15 @@
+[package]
+name = "rth_rust_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rth_rust_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311", "generate-import-lib"] }
+memmap2 = "0.9"
+libm = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

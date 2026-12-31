@@ -799,6 +799,9 @@ def evaluate_put_alignment_gate(
     vix_close: float | None,
     vix_vwap: float | None,
     vix_rising_2bars: bool,
+    put_require_breadth_below_vwap: bool = False,
+    breadth_close: float | None = None,
+    breadth_vwap: float | None = None,
 ) -> GateVerdict:
     """Enforce Section 3.3 Put Alignment Gate: paired index below VWAP + VIX confirming."""
     if paired_spot is None or paired_vwap is None or not math.isfinite(paired_vwap):
@@ -824,6 +827,22 @@ def evaluate_put_alignment_gate(
             passed=False,
             reason="VIX neither above VIX_Intraday_VWAP nor rising over prior 2 bars",
         )
+    if put_require_breadth_below_vwap:
+        if (
+            breadth_close is None
+            or breadth_vwap is None
+            or not math.isfinite(breadth_close)
+            or not math.isfinite(breadth_vwap)
+        ):
+            return GateVerdict(
+                passed=False,
+                reason="Put rejected: missing breadth ETF VWAP context",
+            )
+        if breadth_close >= breadth_vwap:
+            return GateVerdict(
+                passed=False,
+                reason="Put rejected: breadth ETF not strictly below VWAP",
+            )
     return GateVerdict(passed=True, reason="PUT_ALIGNMENT_PASS")
 
 
@@ -1095,6 +1114,9 @@ class SetupStateMachine:
             vix_close=ctx.vix_close,
             vix_vwap=ctx.vix_vwap,
             vix_rising_2bars=ctx.vix_rising_2bars,
+            put_require_breadth_below_vwap=self.config.put_require_breadth_below_vwap,
+            breadth_close=ctx.breadth_close,
+            breadth_vwap=ctx.breadth_vwap,
         )
         call_gate = evaluate_call_alignment_gate(
             primary_spot=ctx.close_5m,
@@ -1307,6 +1329,8 @@ class SetupStateMachine:
                 sweep_levels.append(("PDL", ctx.liquidity.pdl))
             if ctx.liquidity.onl is not None:
                 sweep_levels.append(("ONL", ctx.liquidity.onl))
+            if self.config.include_orl15_in_call_setup_a and ctx.liquidity.orl_15 is not None:
+                sweep_levels.append(("ORL_15", ctx.liquidity.orl_15))
             if ctx.climax_low_B_price is not None:
                 sweep_levels.append(("climax_low_B", ctx.climax_low_B_price))
 

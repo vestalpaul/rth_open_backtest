@@ -243,6 +243,77 @@ def _classify_vix_proxy(
     )
 
 
+def compute_chain_iv_term_ratio(chain: OptionChainSnapshot) -> float | None:
+    """Compute ATM implied volatility term ratio (front 1-2d [or 0d fallback] / back 5-10d)."""
+    if (
+        not chain.contracts
+        or not math.isfinite(chain.spot_price)
+        or chain.spot_price <= 0.0
+    ):
+        return None
+
+    spot = float(chain.spot_price)
+    as_of_d = to_et_timestamp(chain.as_of_et).date()
+    dte_by_exp: dict[date, int] = {}
+    valid: list[OptionContract] = []
+    for c in chain.contracts:
+        if not (
+            math.isfinite(c.bid)
+            and math.isfinite(c.ask)
+            and math.isfinite(c.mid)
+            and math.isfinite(c.iv)
+            and math.isfinite(c.strike)
+            and c.bid >= 0.0
+            and c.ask >= c.bid
+            and c.mid > 0.0
+            and c.iv > 0.0
+            and c.strike > 0.0
+        ):
+            continue
+        if c.expiration not in dte_by_exp:
+            dte_by_exp[c.expiration] = trading_session_dte(as_of_d, c.expiration)
+        valid.append(c)
+    if not valid:
+        return None
+
+    def _atm_avg_iv(exp_pool: Sequence[OptionContract]) -> float:
+        best_strike = min(
+            exp_pool,
+            key=lambda c: (abs(c.strike - spot), c.strike),
+        ).strike
+        ivs = [c.iv for c in exp_pool if math.isclose(c.strike, best_strike, abs_tol=1e-4)]
+        return sum(ivs) / float(len(ivs))
+
+    front_pool = [c for c in valid if 1 <= dte_by_exp[c.expiration] <= 2]
+    if not front_pool:
+        front_pool = [c for c in valid if dte_by_exp[c.expiration] == 0]
+    if not front_pool:
+        return None
+    front_exp = min(c.expiration for c in front_pool)
+    front_exp_pool = [c for c in front_pool if c.expiration == front_exp]
+    front_iv = _atm_avg_iv(front_exp_pool)
+
+    back_pool = [c for c in valid if 5 <= dte_by_exp[c.expiration] <= 10]
+    if not back_pool:
+        return None
+    back_exp = min(
+        {c.expiration for c in back_pool},
+        key=lambda exp: (abs(dte_by_exp[exp] - 7), exp),
+    )
+    back_exp_pool = [c for c in back_pool if c.expiration == back_exp]
+    back_iv = _atm_avg_iv(back_exp_pool)
+
+    if (
+        math.isfinite(front_iv)
+        and front_iv > 0.0
+        and math.isfinite(back_iv)
+        and back_iv > 0.0
+    ):
+        ratio = float(front_iv / back_iv)
+        return ratio if math.isfinite(ratio) else None
+    return None
+
+
 def compute_gex_profile(
     chain: OptionChainSnapshot,
     *,

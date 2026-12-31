@@ -178,7 +178,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = replace(cfg, primary_symbols=tuple(dict.fromkeys(normalized_symbols)))
 
     store_5m = RthBarStore(args.data_dir, timeframe="5m", rth_only=False)
-    bars_5m = store_5m.load_universe(resolve_required_bar_symbols(cfg.primary_symbols))
+    bars_5m = store_5m.load_universe(
+        resolve_required_bar_symbols(
+            cfg.primary_symbols,
+            confirmation_symbols=(cfg.layer2.confirmation_symbol,),
+        )
+    )
 
     bars_1m: dict[str, pd.DataFrame] | None = None
     if args.data_1m_dir is not None:

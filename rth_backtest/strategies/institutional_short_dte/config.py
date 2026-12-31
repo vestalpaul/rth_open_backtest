@@ -252,6 +252,9 @@ class Layer1Config:
     disable_put_wall_magnet_boost_in_bull_trend: bool = False
     exempt_bull_trend_calls_from_positive_gex: bool = False
     require_bull_trend_for_calls: bool = False
+    use_paired_daily_trend_on_single_primary: bool = False
+    positive_gex_min_iv_term_ratio: float | None = None
+    min_put_iv_term_ratio: float | None = None
 
     def __post_init__(self) -> None:
         if self.min_vix_entry is not None and (
@@ -333,6 +336,24 @@ class Layer1Config:
                 "require_bull_trend_for_calls must be a bool, "
                 f"got {self.require_bull_trend_for_calls!r}"
             )
+        if not isinstance(self.use_paired_daily_trend_on_single_primary, bool):
+            raise ValueError(
+                "use_paired_daily_trend_on_single_primary must be a bool, "
+                f"got {self.use_paired_daily_trend_on_single_primary!r}"
+            )
+        for ratio_field in ("positive_gex_min_iv_term_ratio", "min_put_iv_term_ratio"):
+            raw_ratio = getattr(self, ratio_field)
+            if raw_ratio is not None:
+                if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)):
+                    raise ValueError(
+                        f"{ratio_field} must be a finite float > 0 or None, got {raw_ratio!r}"
+                    )
+                fv = float(raw_ratio)
+                if not math.isfinite(fv) or fv <= 0.0:
+                    raise ValueError(
+                        f"{ratio_field} must be finite and > 0, got {raw_ratio!r}"
+                    )
+                object.__setattr__(self, ratio_field, fv)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Layer1Config:
@@ -366,6 +387,39 @@ class Layer1Config:
             raise ValueError(
                 "require_bull_trend_for_calls must be a bool, "
                 f"got {raw_req_bull_calls!r}"
+            )
+        raw_use_paired_dt = data.get(
+            "use_paired_daily_trend_on_single_primary",
+            base.use_paired_daily_trend_on_single_primary,
+        )
+        if not isinstance(raw_use_paired_dt, bool):
+            raise ValueError(
+                "use_paired_daily_trend_on_single_primary must be a bool, "
+                f"got {raw_use_paired_dt!r}"
+            )
+        raw_pos_gex_ratio = data.get(
+            "positive_gex_min_iv_term_ratio",
+            base.positive_gex_min_iv_term_ratio,
+        )
+        if raw_pos_gex_ratio is not None and (
+            isinstance(raw_pos_gex_ratio, bool)
+            or not isinstance(raw_pos_gex_ratio, (int, float))
+        ):
+            raise ValueError(
+                "positive_gex_min_iv_term_ratio must be a float or None, "
+                f"got {raw_pos_gex_ratio!r}"
+            )
+        raw_min_put_ratio = data.get(
+            "min_put_iv_term_ratio",
+            base.min_put_iv_term_ratio,
+        )
+        if raw_min_put_ratio is not None and (
+            isinstance(raw_min_put_ratio, bool)
+            or not isinstance(raw_min_put_ratio, (int, float))
+        ):
+            raise ValueError(
+                "min_put_iv_term_ratio must be a float or None, "
+                f"got {raw_min_put_ratio!r}"
             )
         return cls(
             gex_dte_min=int(data.get("gex_dte_min", base.gex_dte_min)),
@@ -469,6 +523,13 @@ class Layer1Config:
             ),
             exempt_bull_trend_calls_from_positive_gex=raw_exempt_bull_pos_gex,
             require_bull_trend_for_calls=raw_req_bull_calls,
+            use_paired_daily_trend_on_single_primary=raw_use_paired_dt,
+            positive_gex_min_iv_term_ratio=(
+                float(raw_pos_gex_ratio) if raw_pos_gex_ratio is not None else None
+            ),
+            min_put_iv_term_ratio=(
+                float(raw_min_put_ratio) if raw_min_put_ratio is not None else None
+            ),
         )
 
 
@@ -526,6 +587,9 @@ class Layer2Config:
     call_setup_a_hammer_min_lower_wick: float = 0.55
     call_setup_a_hammer_min_clv: float = 0.65
     call_setup_a_hammer_min_rvol: float = 1.50
+    confirmation_symbol: str | None = None
+    put_require_breadth_below_vwap: bool = False
+    include_orl15_in_call_setup_a: bool = False
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.put_setup_a_min_rvol) or self.put_setup_a_min_rvol < 0.0:
@@ -642,10 +706,24 @@ class Layer2Config:
             "call_setup_b_pullback_require_volume_dryup",
             "put_setup_b_require_retest_volume_dryup",
             "enable_call_setup_a_stopping_hammer",
+            "put_require_breadth_below_vwap",
+            "include_orl15_in_call_setup_a",
         ):
             val = getattr(self, bool_field)
             if not isinstance(val, bool):
                 raise ValueError(f"{bool_field} must be a bool, got {val!r}")
+        if self.confirmation_symbol is not None:
+            if isinstance(self.confirmation_symbol, bool) or not isinstance(
+                self.confirmation_symbol, str
+            ):
+                raise ValueError(
+                    "confirmation_symbol must be a non-empty str or None, "
+                    f"got {self.confirmation_symbol!r}"
+                )
+            norm_conf = self.confirmation_symbol.strip().upper()
+            if not norm_conf:
+                raise ValueError("confirmation_symbol must be non-empty when set")
+            object.__setattr__(self, "confirmation_symbol", norm_conf)
         if self.vwap_pullback_cooldown_bars is not None and (
             isinstance(self.vwap_pullback_cooldown_bars, bool)
             or not isinstance(self.vwap_pullback_cooldown_bars, int)
@@ -780,12 +858,21 @@ class Layer2Config:
             raise ValueError(
                 f"vwap_pullback_cooldown_bars must be an int or None, got {raw_cd_bars!r}"
             )
+        raw_conf_sym = data.get("confirmation_symbol", base.confirmation_symbol)
+        if raw_conf_sym is not None and (
+            isinstance(raw_conf_sym, bool) or not isinstance(raw_conf_sym, str)
+        ):
+            raise ValueError(
+                f"confirmation_symbol must be a str or None, got {raw_conf_sym!r}"
+            )
         w8b_bools: dict[str, bool] = {}
         for bool_field in (
             "enable_put_setup_a_vpa_upthrust",
             "call_setup_b_pullback_require_volume_dryup",
             "put_setup_b_require_retest_volume_dryup",
             "enable_call_setup_a_stopping_hammer",
+            "put_require_breadth_below_vwap",
+            "include_orl15_in_call_setup_a",
         ):
             raw_b = data.get(bool_field, getattr(base, bool_field))
             if not isinstance(raw_b, bool):
@@ -925,6 +1012,9 @@ class Layer2Config:
             ],
             call_setup_a_hammer_min_clv=w8b_floats["call_setup_a_hammer_min_clv"],
             call_setup_a_hammer_min_rvol=w8b_floats["call_setup_a_hammer_min_rvol"],
+            confirmation_symbol=raw_conf_sym,
+            put_require_breadth_below_vwap=w8b_bools["put_require_breadth_below_vwap"],
+            include_orl15_in_call_setup_a=w8b_bools["include_orl15_in_call_setup_a"],
         )
 
 
@@ -984,6 +1074,7 @@ class Layer3Config:
     min_credit_to_width_ratio: float = 0.10
     bull_credit_min_vix: float = 15.0
     bull_credit_min_iv_rank: float | None = 25.0
+    enforce_min_t1_room_on_profile_nodes: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -1067,6 +1158,11 @@ class Layer3Config:
             raise ValueError(
                 "call_wall_front_run_positive_gex_only must be a bool, "
                 f"got {self.call_wall_front_run_positive_gex_only!r}"
+            )
+        if not isinstance(self.enforce_min_t1_room_on_profile_nodes, bool):
+            raise ValueError(
+                "enforce_min_t1_room_on_profile_nodes must be a bool, "
+                f"got {self.enforce_min_t1_room_on_profile_nodes!r}"
             )
         merged_tiers = {**default_contract_tiers(), **dict(self.contract_tiers)}
         object.__setattr__(self, "contract_tiers", merged_tiers)
@@ -1239,6 +1335,15 @@ class Layer3Config:
             raise ValueError(
                 "call_wall_front_run_positive_gex_only must be a bool, "
                 f"got {raw_call_wall_pos!r}"
+            )
+        raw_enforce_prof_t1_room = data.get(
+            "enforce_min_t1_room_on_profile_nodes",
+            base.enforce_min_t1_room_on_profile_nodes,
+        )
+        if not isinstance(raw_enforce_prof_t1_room, bool):
+            raise ValueError(
+                "enforce_min_t1_room_on_profile_nodes must be a bool, "
+                f"got {raw_enforce_prof_t1_room!r}"
             )
         raw_tiers = data.get("contract_tiers")
         provided_tiers = (
@@ -1485,6 +1590,7 @@ class Layer3Config:
             bull_credit_min_iv_rank=(
                 float(raw_bull_c_ivr) if raw_bull_c_ivr is not None else None
             ),
+            enforce_min_t1_room_on_profile_nodes=raw_enforce_prof_t1_room,
         )
 
 

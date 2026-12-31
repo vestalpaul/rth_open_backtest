@@ -769,10 +769,14 @@ def build_target_ladder(
     if direction == "PUT":
         t1_cands: list[float] = [spot - 0.5 * em_1sigma]
         if 0.0 < prior_profile.poc < spot - front_run:
-            t1_cands.append(prior_profile.poc + front_run)
+            cand = prior_profile.poc + front_run
+            if not cfg.enforce_min_t1_room_on_profile_nodes or (spot - cand) >= min_wall_room:
+                t1_cands.append(cand)
         for h in combined_hvns:
             if 0.0 < h < spot - front_run:
-                t1_cands.append(h + front_run)
+                cand = h + front_run
+                if not cfg.enforce_min_t1_room_on_profile_nodes or (spot - cand) >= min_wall_room:
+                    t1_cands.append(cand)
         if (
             cfg.front_run_intraday_walls_t1
             and gex_state is not None
@@ -809,10 +813,14 @@ def build_target_ladder(
     else:
         t1_cands = [spot + 0.5 * em_1sigma]
         if prior_profile.poc > spot + front_run:
-            t1_cands.append(prior_profile.poc - front_run)
+            cand = prior_profile.poc - front_run
+            if not cfg.enforce_min_t1_room_on_profile_nodes or (cand - spot) >= min_wall_room:
+                t1_cands.append(cand)
         for h in combined_hvns:
             if h > spot + front_run:
-                t1_cands.append(h - front_run)
+                cand = h - front_run
+                if not cfg.enforce_min_t1_room_on_profile_nodes or (cand - spot) >= min_wall_room:
+                    t1_cands.append(cand)
         if (
             cfg.front_run_intraday_walls_t1
             and gex_state is not None

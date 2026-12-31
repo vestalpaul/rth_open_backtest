@@ -31,6 +31,7 @@ from rth_backtest.strategies.institutional_short_dte.config import (
 from rth_backtest.strategies.institutional_short_dte.runner import (
     InstitutionalBacktestResult,
     InstitutionalShortDteRunner,
+    _normalize_et_df,
     _truncate_df_end_date,
 )
 from rth_backtest.strategies.institutional_short_dte.telemetry import TradeTelemetryRecord
@@ -2032,7 +2033,11 @@ def build_wave9_hypothesis_grid(
     return validate_unique_candidates(candidates)
 
 
-def resolve_required_bar_symbols(primary_symbols: Sequence[str]) -> tuple[str, ...]:
+def resolve_required_bar_symbols(
+    primary_symbols: Sequence[str],
+    *,
+    confirmation_symbols: Sequence[str | None] = (),
+) -> tuple[str, ...]:
     """Return normalized symbols plus cross-symbol SMT confirmation dependencies."""
     ordered = list(
         dict.fromkeys(s.strip().upper() for s in primary_symbols if s and s.strip())
@@ -2041,6 +2046,12 @@ def resolve_required_bar_symbols(primary_symbols: Sequence[str]) -> tuple[str, .
         ordered.append("QQQ")
     if any(sym != "SPY" for sym in ordered) and "SPY" not in ordered:
         ordered.append("SPY")
+    for raw_conf in confirmation_symbols:
+        if raw_conf is None:
+            continue
+        conf = raw_conf.strip().upper()
+        if conf and conf not in ordered:
+            ordered.append(conf)
     return tuple(ordered)
 
 
@@ -2191,6 +2202,202 @@ def build_wave10_hypothesis_grid(
             complexity_rank=11,
             description="SPY-only leg of W10_C05",
             config=replace(w10_c05_cfg, primary_symbols=("SPY",)),
+        ),
+    )
+    return validate_unique_candidates(candidates)
+
+
+def build_wave11_hypothesis_grid(
+    base_cfg: InstitutionalOptionsConfig,
+) -> tuple[ShortDteCandidateSpec, ...]:
+    """Build the 12-candidate Wave 11 orthogonal SPY hypothesis grid."""
+    w10_c06 = build_wave10_hypothesis_grid(base_cfg)[6].config
+
+    w11_c00_cfg = replace(
+        w10_c06,
+        layer1=replace(
+            w10_c06.layer1,
+            block_positive_gex_entries=False,
+            use_paired_daily_trend_on_single_primary=False,
+            positive_gex_min_iv_term_ratio=None,
+            min_put_iv_term_ratio=None,
+        ),
+        layer2=replace(
+            w10_c06.layer2,
+            confirmation_symbol=None,
+            put_require_breadth_below_vwap=False,
+            include_orl15_in_call_setup_a=False,
+        ),
+        layer3=replace(
+            w10_c06.layer3,
+            enforce_min_t1_room_on_profile_nodes=False,
+        ),
+    )
+    w11_c01_cfg = replace(
+        w11_c00_cfg,
+        layer1=replace(
+            w11_c00_cfg.layer1,
+            use_paired_daily_trend_on_single_primary=True,
+        ),
+    )
+    w11_c02_cfg = replace(
+        w11_c01_cfg,
+        layer1=replace(
+            w11_c01_cfg.layer1,
+            block_positive_gex_entries=True,
+        ),
+    )
+    w11_c03_cfg = replace(
+        w11_c01_cfg,
+        layer1=replace(
+            w11_c01_cfg.layer1,
+            positive_gex_min_iv_term_ratio=1.00,
+        ),
+    )
+    w11_c04_cfg = replace(
+        w11_c01_cfg,
+        layer2=replace(
+            w11_c01_cfg.layer2,
+            put_require_breadth_below_vwap=True,
+        ),
+    )
+    w11_c05_cfg = replace(
+        w11_c01_cfg,
+        layer1=replace(
+            w11_c01_cfg.layer1,
+            min_put_iv_term_ratio=0.95,
+            positive_gex_min_iv_term_ratio=1.00,
+        ),
+    )
+    w11_c06_cfg = replace(
+        w11_c02_cfg,
+        layer3=replace(
+            w11_c02_cfg.layer3,
+            enforce_min_t1_room_on_profile_nodes=True,
+        ),
+    )
+    w11_c07_cfg = replace(
+        w11_c06_cfg,
+        layer2=replace(
+            w11_c06_cfg.layer2,
+            include_orl15_in_call_setup_a=True,
+        ),
+    )
+    w11_c08_cfg = replace(
+        w11_c06_cfg,
+        layer2=replace(
+            w11_c06_cfg.layer2,
+            put_require_breadth_below_vwap=True,
+        ),
+    )
+    w11_c09_cfg = replace(
+        w11_c08_cfg,
+        layer2=replace(
+            w11_c08_cfg.layer2,
+            confirmation_symbol="XLK",
+        ),
+    )
+    w11_c10_cfg = replace(
+        w11_c06_cfg,
+        risk=replace(
+            w11_c06_cfg.risk,
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0135,
+            call_stop_risk_pct=0.0120,
+            max_position_notional_pct=0.055,
+        ),
+    )
+    w11_c11_cfg = replace(
+        w11_c09_cfg,
+        layer2=replace(
+            w11_c09_cfg.layer2,
+            include_orl15_in_call_setup_a=True,
+        ),
+        risk=replace(
+            w11_c09_cfg.risk,
+            sizing_mode="STOP_RISK_PCT",
+            put_stop_risk_pct=0.0135,
+            call_stop_risk_pct=0.0120,
+            max_position_notional_pct=0.055,
+        ),
+    )
+
+    candidates = (
+        ShortDteCandidateSpec(
+            candidate_id="W11_C00_spy_legacy_sma_control",
+            complexity_rank=0,
+            description="W10_C06 SPY-only legacy SMA control with Wave 11 defaults pinned",
+            config=w11_c00_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C01_spy_paired_sma_control",
+            complexity_rank=1,
+            description="W11_C00 + use_paired_daily_trend_on_single_primary=True",
+            config=w11_c01_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C02_spy_block_pos_gex",
+            complexity_rank=2,
+            description="W11_C01 + block_positive_gex_entries=True",
+            config=w11_c02_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C03_spy_pos_gex_iv_backwardation",
+            complexity_rank=3,
+            description="W11_C01 + positive_gex_min_iv_term_ratio=1.00",
+            config=w11_c03_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C04_spy_put_rsp_breadth",
+            complexity_rank=4,
+            description="W11_C01 + put_require_breadth_below_vwap=True",
+            config=w11_c04_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C05_spy_chain_term_ratio_095",
+            complexity_rank=5,
+            description=(
+                "W11_C01 + min_put_iv_term_ratio=0.95 + positive_gex_min_iv_term_ratio=1.00"
+            ),
+            config=w11_c05_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C06_spy_floored_profile_t1",
+            complexity_rank=6,
+            description="W11_C02 + enforce_min_t1_room_on_profile_nodes=True",
+            config=w11_c06_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C07_spy_orl15_call_a_reclaim",
+            complexity_rank=7,
+            description="W11_C06 + include_orl15_in_call_setup_a=True",
+            config=w11_c07_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C08_spy_neg_gex_put_breadth_t1",
+            complexity_rank=8,
+            description="W11_C06 + put_require_breadth_below_vwap=True",
+            config=w11_c08_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C09_spy_xlk_confirmation_stack",
+            complexity_rank=9,
+            description="W11_C08 + confirmation_symbol='XLK'",
+            config=w11_c09_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C10_spy_clean_stoprisk_cap55",
+            complexity_rank=10,
+            description="W11_C06 + STOP_RISK_PCT (put 1.35%/call 1.20%, cap 5.5%)",
+            config=w11_c10_cfg,
+        ),
+        ShortDteCandidateSpec(
+            candidate_id="W11_C11_spy_full_orthogonal_xlk_stoprisk",
+            complexity_rank=11,
+            description=(
+                "W11_C09 + include_orl15_in_call_setup_a + STOP_RISK_PCT (1.35%/1.20%, cap 5.5%)"
+            ),
+            config=w11_c11_cfg,
         ),
     )
     return validate_unique_candidates(candidates)
@@ -2552,6 +2759,16 @@ def evaluate_candidates_by_quarter(
     cand_tuple = validate_unique_candidates(candidates)
     q_tuple = validate_disjoint_quarters(quarters)
 
+    norm_bars_5m = {sym: _normalize_et_df(df) for sym, df in bars_5m_by_symbol.items()}
+    norm_bars_1m = (
+        {sym: _normalize_et_df(df) for sym, df in bars_1m_by_symbol.items()}
+        if bars_1m_by_symbol is not None
+        else None
+    )
+    norm_vix_5m = _normalize_et_df(vix_5m) if vix_5m is not None else None
+    norm_tick_1m = _normalize_et_df(tick_1m) if tick_1m is not None else None
+    norm_breadth_5m = _normalize_et_df(breadth_5m) if breadth_5m is not None else None
+
     use_parallel = validated_workers > 1 and len(q_tuple) > 1
     chain_spec: tuple[Path, float | None, float, bool, bool] | None = None
     if use_parallel:
@@ -2603,21 +2820,29 @@ def evaluate_candidates_by_quarter(
                 end_dt = date.fromisoformat(q.end_date)
                 b5_slice = {
                     sym: _truncate_df_end_date(df, end_dt)
-                    for sym, df in bars_5m_by_symbol.items()
+                    for sym, df in norm_bars_5m.items()
                 }
                 b1_slice = (
                     {
                         sym: _truncate_df_end_date(df, end_dt)
-                        for sym, df in bars_1m_by_symbol.items()
+                        for sym, df in norm_bars_1m.items()
                     }
-                    if bars_1m_by_symbol is not None
+                    if norm_bars_1m is not None
                     else None
                 )
-                v_slice = _truncate_df_end_date(vix_5m, end_dt) if vix_5m is not None else None
-                t_slice = _truncate_df_end_date(tick_1m, end_dt) if tick_1m is not None else None
+                v_slice = (
+                    _truncate_df_end_date(norm_vix_5m, end_dt)
+                    if norm_vix_5m is not None
+                    else None
+                )
+                t_slice = (
+                    _truncate_df_end_date(norm_tick_1m, end_dt)
+                    if norm_tick_1m is not None
+                    else None
+                )
                 br_slice = (
-                    _truncate_df_end_date(breadth_5m, end_dt)
-                    if breadth_5m is not None
+                    _truncate_df_end_date(norm_breadth_5m, end_dt)
+                    if norm_breadth_5m is not None
                     else None
                 )
                 futures.append(
@@ -2649,11 +2874,11 @@ def evaluate_candidates_by_quarter(
             q_evals = _evaluate_quarter_sequential(
                 q,
                 cand_tuple,
-                bars_5m_by_symbol,
-                bars_1m_by_symbol=bars_1m_by_symbol,
-                vix_5m=vix_5m,
-                tick_1m=tick_1m,
-                breadth_5m=breadth_5m,
+                norm_bars_5m,
+                bars_1m_by_symbol=norm_bars_1m,
+                vix_5m=norm_vix_5m,
+                tick_1m=norm_tick_1m,
+                breadth_5m=norm_breadth_5m,
                 chain_port=effective_chain_port,
                 show_progress=show_progress,
                 done_start=done,

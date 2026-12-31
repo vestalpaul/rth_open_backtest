@@ -12,6 +12,7 @@ from typing import Literal, cast
 import numpy as np
 import pandas as pd
 
+from rth_backtest._rust_bridge import is_rust_enabled
 from rth_backtest.analytics import (
     PortfolioConfig,
     PortfolioResult,
@@ -22,6 +23,7 @@ from rth_backtest.analytics import (
 from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.chain_store import (
     CausalSyntheticChainAdapter,
+    HistoricalChainFileAdapter,
     OptionChainPort,
     OptionChainSnapshot,
     OptionContract,
@@ -65,6 +67,7 @@ from rth_backtest.strategies.institutional_short_dte.profile_and_execution impor
 from rth_backtest.strategies.institutional_short_dte.regime import (
     GexRegimeState,
     compute_causal_daily_trend_regime,
+    compute_chain_iv_term_ratio,
     compute_expected_move_envelopes,
     compute_gex_profile,
     evaluate_calendar_gates,
@@ -1413,15 +1416,23 @@ class InstitutionalShortDteRunner:
                     )
                     if not math.isfinite(causal_iv_w) or causal_iv_w <= 0.0:
                         causal_iv_w = 0.25
-                    snap_w = self.chain_port.get_chain(
-                        s_up,
-                        close_ts_w,
-                        spot_w,
-                        causal_iv=causal_iv_w,
-                        min_dte=0,
-                        max_dte=14,
-                    )
-                    iv_w, _ = _extract_chain_em_inputs(snap_w, spot_w, causal_iv_w)
+                    if (
+                        isinstance(self.chain_port, HistoricalChainFileAdapter)
+                        and is_rust_enabled()
+                    ):
+                        _, iv_w, _ = self.chain_port.extract_em_inputs_fast(
+                            s_up, close_ts_w, spot_w, causal_iv_w, min_dte=0, max_dte=14
+                        )
+                    else:
+                        snap_w = self.chain_port.get_chain(
+                            s_up,
+                            close_ts_w,
+                            spot_w,
+                            causal_iv=causal_iv_w,
+                            min_dte=0,
+                            max_dte=14,
+                        )
+                        iv_w, _ = _extract_chain_em_inputs(snap_w, spot_w, causal_iv_w)
                     if math.isfinite(iv_w) and iv_w > 0.0:
                         hist_w.append(iv_w)
                 if hist_w:
@@ -1434,18 +1445,23 @@ class InstitutionalShortDteRunner:
             c_iv: float,
             existing_chain: OptionChainSnapshot | None = None,
         ) -> None:
-            c_snap = (
-                existing_chain
-                if existing_chain is not None
-                else self.chain_port.get_chain(
+            if existing_chain is not None:
+                iv_val, _ = _extract_chain_em_inputs(existing_chain, spot_px, c_iv)
+                has_contracts = bool(existing_chain.contracts)
+            elif isinstance(self.chain_port, HistoricalChainFileAdapter) and is_rust_enabled():
+                has_contracts, iv_val, _ = self.chain_port.extract_em_inputs_fast(
+                    s_name, ts_et, spot_px, c_iv, min_dte=0, max_dte=14
+                )
+            else:
+                c_snap = self.chain_port.get_chain(
                     s_name, ts_et, spot_px, causal_iv=c_iv, min_dte=0, max_dte=14
                 )
-            )
-            iv_val, _ = _extract_chain_em_inputs(c_snap, spot_px, c_iv)
+                iv_val, _ = _extract_chain_em_inputs(c_snap, spot_px, c_iv)
+                has_contracts = bool(c_snap.contracts)
             if (
                 math.isfinite(iv_val)
                 and iv_val > 0.0
-                and (c_snap.contracts or s_name not in session_last_atm_iv)
+                and (has_contracts or s_name not in session_last_atm_iv)
             ):
                 session_last_atm_iv[s_name] = iv_val
 
@@ -1604,10 +1620,18 @@ class InstitutionalShortDteRunner:
                 causal_iv = 0.25
 
             is_last_bar_of_session = row_idx == sym_sess_last_row.get((sym, sess_str))
-            paired_sym = "QQQ" if sym == "SPY" else "SPY"
+            conf_sym = self.config.layer2.confirmation_symbol
+            if conf_sym is not None and conf_sym != sym:
+                paired_sym = conf_sym
+            else:
+                paired_sym = "QQQ" if sym == "SPY" else "SPY"
             if self.config.layer1.daily_trend_mode == "CAUSAL_SMA":
                 sym_bias = daily_trend_by_sym[sym].get(sess_str, self.config.daily_trend_bias)
-                if len(self.config.primary_symbols) == 1 or paired_sym not in daily_trend_by_sym:
+                single_primary_short_circuit = (
+                    len(self.config.primary_symbols) == 1
+                    and not self.config.layer1.use_paired_daily_trend_on_single_primary
+                )
+                if single_primary_short_circuit or paired_sym not in daily_trend_by_sym:
                     eff_daily_bias: DailyTrendBias = sym_bias
                 else:
                     paired_bias = daily_trend_by_sym[paired_sym].get(
@@ -1726,55 +1750,104 @@ class InstitutionalShortDteRunner:
                         for j in range(lo_i, hi_i):
                             m1_close_ts = m1.close_ts_et[j]
                             m1_adverse_spot = float(m1_px[j])
-                            snap_1m = self.chain_port.get_chain(
-                                sym,
-                                m1_close_ts,
-                                m1_adverse_spot,
-                                causal_iv=causal_iv,
-                                min_dte=0,
-                                max_dte=14,
-                            )
-                            if snap_1m.contracts and snap_1m.as_of_et == m1_close_ts:
-                                i_mid, i_bid, i_iv = _mark_position_quotes(
-                                    act.position,
-                                    snap_1m,
-                                    as_of_et=m1_close_ts,
-                                    spot_price=m1_adverse_spot,
-                                    entry_iv=act.last_valid_iv,
-                                    short_entry_iv=act.last_valid_short_iv,
-                                    risk_free_rate=self.config.layer1.risk_free_rate,
-                                    dividend_yield=self._effective_dividend_yield(
-                                        use_calendar_time=True
-                                    ),
-                                    min_half_spread=act.last_valid_half_spread,
-                                    use_calendar_time=True,
-                                )
-                            elif (
-                                self.config.risk.historical_intrabar_bs_reprice
-                                and act.last_valid_iv_date == bar_date
+                            div_y_m1 = self._effective_dividend_yield(use_calendar_time=True)
+                            if (
+                                isinstance(self.chain_port, HistoricalChainFileAdapter)
+                                and is_rust_enabled()
                             ):
-                                empty_snap = OptionChainSnapshot(
-                                    as_of_et=m1_close_ts,
-                                    underlying=sym,
-                                    spot_price=m1_adverse_spot,
-                                    contracts=(),
-                                )
-                                i_mid, i_bid, i_iv = _mark_position_quotes(
-                                    act.position,
-                                    empty_snap,
-                                    as_of_et=m1_close_ts,
+                                m1_fast = self.chain_port.mark_position_fast(
+                                    sym,
+                                    m1_close_ts,
+                                    right=act.position.right,
+                                    expiration=act.position.expiration,
+                                    long_strike=act.position.long_strike,
+                                    short_strike=act.position.short_strike,
+                                    is_credit_spread=(
+                                        act.position.entry_structure == "credit_spread"
+                                    ),
                                     spot_price=m1_adverse_spot,
                                     entry_iv=act.last_valid_iv,
                                     short_entry_iv=act.last_valid_short_iv,
                                     risk_free_rate=self.config.layer1.risk_free_rate,
-                                    dividend_yield=self._effective_dividend_yield(
-                                        use_calendar_time=True
-                                    ),
+                                    dividend_yield=div_y_m1,
                                     min_half_spread=act.last_valid_half_spread,
                                     use_calendar_time=True,
+                                    min_dte=0,
+                                    max_dte=14,
+                                    require_exact_snapshot_ts=True,
                                 )
+                                if m1_fast is not None:
+                                    i_mid, i_bid, i_iv = m1_fast[0], m1_fast[1], m1_fast[2]
+                                elif (
+                                    self.config.risk.historical_intrabar_bs_reprice
+                                    and act.last_valid_iv_date == bar_date
+                                ):
+                                    empty_snap = OptionChainSnapshot(
+                                        as_of_et=m1_close_ts,
+                                        underlying=sym,
+                                        spot_price=m1_adverse_spot,
+                                        contracts=(),
+                                    )
+                                    i_mid, i_bid, i_iv = _mark_position_quotes(
+                                        act.position,
+                                        empty_snap,
+                                        as_of_et=m1_close_ts,
+                                        spot_price=m1_adverse_spot,
+                                        entry_iv=act.last_valid_iv,
+                                        short_entry_iv=act.last_valid_short_iv,
+                                        risk_free_rate=self.config.layer1.risk_free_rate,
+                                        dividend_yield=div_y_m1,
+                                        min_half_spread=act.last_valid_half_spread,
+                                        use_calendar_time=True,
+                                    )
+                                else:
+                                    continue
                             else:
-                                continue
+                                snap_1m = self.chain_port.get_chain(
+                                    sym,
+                                    m1_close_ts,
+                                    m1_adverse_spot,
+                                    causal_iv=causal_iv,
+                                    min_dte=0,
+                                    max_dte=14,
+                                )
+                                if snap_1m.contracts and snap_1m.as_of_et == m1_close_ts:
+                                    i_mid, i_bid, i_iv = _mark_position_quotes(
+                                        act.position,
+                                        snap_1m,
+                                        as_of_et=m1_close_ts,
+                                        spot_price=m1_adverse_spot,
+                                        entry_iv=act.last_valid_iv,
+                                        short_entry_iv=act.last_valid_short_iv,
+                                        risk_free_rate=self.config.layer1.risk_free_rate,
+                                        dividend_yield=div_y_m1,
+                                        min_half_spread=act.last_valid_half_spread,
+                                        use_calendar_time=True,
+                                    )
+                                elif (
+                                    self.config.risk.historical_intrabar_bs_reprice
+                                    and act.last_valid_iv_date == bar_date
+                                ):
+                                    empty_snap = OptionChainSnapshot(
+                                        as_of_et=m1_close_ts,
+                                        underlying=sym,
+                                        spot_price=m1_adverse_spot,
+                                        contracts=(),
+                                    )
+                                    i_mid, i_bid, i_iv = _mark_position_quotes(
+                                        act.position,
+                                        empty_snap,
+                                        as_of_et=m1_close_ts,
+                                        spot_price=m1_adverse_spot,
+                                        entry_iv=act.last_valid_iv,
+                                        short_entry_iv=act.last_valid_short_iv,
+                                        risk_free_rate=self.config.layer1.risk_free_rate,
+                                        dividend_yield=div_y_m1,
+                                        min_half_spread=act.last_valid_half_spread,
+                                        use_calendar_time=True,
+                                    )
+                                else:
+                                    continue
                             hit = self._check_intrabar_stop_hit(
                                 act,
                                 intra_ts=m1_close_ts,
@@ -1887,55 +1960,109 @@ class InstitutionalShortDteRunner:
                         _record_session_close_iv(sym, bar_close_et, spot, causal_iv)
                     continue
 
-                chain = self.chain_port.get_chain(
-                    sym,
-                    bar_close_et,
-                    spot,
-                    causal_iv=causal_iv,
-                    min_dte=0,
-                    max_dte=14,
-                )
-                if is_last_bar_of_session:
-                    _record_session_close_iv(
-                        sym, bar_close_et, spot, causal_iv, existing_chain=chain
-                    )
-                mark_mid, mark_bid, mark_iv = self._mark_position_at(
-                    act, sym, bar_close_et, spot, causal_iv, chain=chain
-                )
-                long_q = chain.find_contract(
-                    act.position.right, act.position.long_strike, act.position.expiration
-                )
-                short_q = (
-                    chain.find_contract(
-                        act.position.right,
-                        act.position.short_strike,
-                        act.position.expiration,
-                    )
-                    if act.position.short_strike is not None
-                    else None
-                )
-                long_valid = long_q is not None and _has_valid_contract_quote(long_q)
-                short_valid = short_q is not None and _has_valid_contract_quote(short_q)
-                if long_valid and long_q is not None:
-                    if math.isfinite(long_q.iv) and long_q.iv > 0.0:
-                        act.last_valid_iv = long_q.iv
-                    elif math.isfinite(mark_iv) and mark_iv > 0.0:
-                        act.last_valid_iv = mark_iv
+                pos_chain: OptionChainSnapshot | None = None
                 if (
-                    short_valid
-                    and short_q is not None
-                    and math.isfinite(short_q.iv)
-                    and short_q.iv > 0.0
+                    isinstance(self.chain_port, HistoricalChainFileAdapter)
+                    and is_rust_enabled()
                 ):
-                    act.last_valid_short_iv = short_q.iv
-                if long_valid or short_valid:
-                    act.last_valid_iv_date = bar_date
-                    half_sp = 0.01
+                    if is_last_bar_of_session:
+                        _record_session_close_iv(sym, bar_close_et, spot, causal_iv)
+                    fast_mark = self.chain_port.mark_position_fast(
+                        sym,
+                        bar_close_et,
+                        right=act.position.right,
+                        expiration=act.position.expiration,
+                        long_strike=act.position.long_strike,
+                        short_strike=act.position.short_strike,
+                        is_credit_spread=(act.position.entry_structure == "credit_spread"),
+                        spot_price=spot,
+                        entry_iv=act.last_valid_iv,
+                        short_entry_iv=act.last_valid_short_iv,
+                        risk_free_rate=self.config.layer1.risk_free_rate,
+                        dividend_yield=self._effective_dividend_yield(use_calendar_time=True),
+                        use_calendar_time=True,
+                        min_dte=0,
+                        max_dte=14,
+                        require_exact_snapshot_ts=False,
+                    )
+                    if fast_mark is None:
+                        raise RuntimeError("Unexpected None from mark_position_fast")
+                    (
+                        mark_mid,
+                        mark_bid,
+                        mark_iv,
+                        long_valid,
+                        long_raw_iv,
+                        long_hs,
+                        short_valid,
+                        short_raw_iv,
+                        short_hs,
+                    ) = fast_mark
+                    if long_valid:
+                        if math.isfinite(long_raw_iv) and long_raw_iv > 0.0:
+                            act.last_valid_iv = long_raw_iv
+                        elif math.isfinite(mark_iv) and mark_iv > 0.0:
+                            act.last_valid_iv = mark_iv
+                    if short_valid and math.isfinite(short_raw_iv) and short_raw_iv > 0.0:
+                        act.last_valid_short_iv = short_raw_iv
+                    if long_valid or short_valid:
+                        act.last_valid_iv_date = bar_date
+                        half_sp = 0.01
+                        if long_valid:
+                            half_sp = max(half_sp, long_hs)
+                        if short_valid:
+                            half_sp = max(half_sp, short_hs)
+                        act.last_valid_half_spread = half_sp
+                else:
+                    pos_chain = self.chain_port.get_chain(
+                        sym,
+                        bar_close_et,
+                        spot,
+                        causal_iv=causal_iv,
+                        min_dte=0,
+                        max_dte=14,
+                    )
+                    if is_last_bar_of_session:
+                        _record_session_close_iv(
+                            sym, bar_close_et, spot, causal_iv, existing_chain=pos_chain
+                        )
+                    mark_mid, mark_bid, mark_iv = self._mark_position_at(
+                        act, sym, bar_close_et, spot, causal_iv, chain=pos_chain
+                    )
+                    long_q = pos_chain.find_contract(
+                        act.position.right, act.position.long_strike, act.position.expiration
+                    )
+                    short_q = (
+                        pos_chain.find_contract(
+                            act.position.right,
+                            act.position.short_strike,
+                            act.position.expiration,
+                        )
+                        if act.position.short_strike is not None
+                        else None
+                    )
+                    long_valid = long_q is not None and _has_valid_contract_quote(long_q)
+                    short_valid = short_q is not None and _has_valid_contract_quote(short_q)
                     if long_valid and long_q is not None:
-                        half_sp = max(half_sp, long_q.half_spread)
-                    if short_valid and short_q is not None:
-                        half_sp = max(half_sp, short_q.half_spread)
-                    act.last_valid_half_spread = half_sp
+                        if math.isfinite(long_q.iv) and long_q.iv > 0.0:
+                            act.last_valid_iv = long_q.iv
+                        elif math.isfinite(mark_iv) and mark_iv > 0.0:
+                            act.last_valid_iv = mark_iv
+                    if (
+                        short_valid
+                        and short_q is not None
+                        and math.isfinite(short_q.iv)
+                        and short_q.iv > 0.0
+                    ):
+                        act.last_valid_short_iv = short_q.iv
+                    if long_valid or short_valid:
+                        act.last_valid_iv_date = bar_date
+                        half_sp = 0.01
+                        if long_valid and long_q is not None:
+                            half_sp = max(half_sp, long_q.half_spread)
+                        if short_valid and short_q is not None:
+                            half_sp = max(half_sp, short_q.half_spread)
+                        act.last_valid_half_spread = half_sp
                 vpa_rvol_raw = float(arr.rvol[row_idx])
                 vpa_clv_raw = float(arr.vpa_clv[row_idx])
                 vpa_sp_raw = float(arr.vpa_spread_ratio[row_idx])
@@ -2071,17 +2198,43 @@ class InstitutionalShortDteRunner:
                         act.position.profit_ratchet_active = True
 
                     # Optional Free-Spread Runner Lock on remaining runner.
-                    lock_order = evaluate_free_spread_runner_lock(
-                        act.position,
-                        current_long_mark=mark_mid,
-                        chain=chain,
-                        config=self.config.risk,
+                    lock_order = None
+                    can_try_lock = (
+                        not act.position.runner_lock_active
+                        and act.position.short_strike is None
+                        and act.position.remaining_contracts >= 1
+                        and act.position.entry_fill_price > 0.0
+                        and (
+                            (mark_mid - act.position.entry_fill_price)
+                            / act.position.entry_fill_price
+                        )
+                        >= (
+                            self.config.risk.runner_lock_put_gain_pct
+                            if act.position.direction == "PUT"
+                            else self.config.risk.runner_lock_call_gain_pct
+                        )
                     )
-                    if lock_order is not None:
+                    if can_try_lock:
+                        if pos_chain is None:
+                            pos_chain = self.chain_port.get_chain(
+                                sym,
+                                bar_close_et,
+                                spot,
+                                causal_iv=causal_iv,
+                                min_dte=0,
+                                max_dte=14,
+                            )
+                        lock_order = evaluate_free_spread_runner_lock(
+                            act.position,
+                            current_long_mark=mark_mid,
+                            chain=pos_chain,
+                            config=self.config.risk,
+                        )
+                    if lock_order is not None and pos_chain is not None:
                         act.position.runner_lock_active = True
                         act.position.short_strike = lock_order.short_strike
                         act.position.locked_short_credit_per_share = lock_order.short_leg_bid
-                        locked_short_c = chain.find_contract(
+                        locked_short_c = pos_chain.find_contract(
                             act.position.right,
                             lock_order.short_strike,
                             act.position.expiration,
@@ -2308,23 +2461,61 @@ class InstitutionalShortDteRunner:
                 continue
 
             # Layer 1 GEX & Expected Move.
-            chain = self.chain_port.get_chain(
-                sym,
-                bar_close_et,
-                spot,
-                causal_iv=causal_iv,
-                min_dte=0,
-                max_dte=14,
+            need_iv_term = (
+                self.config.layer1.positive_gex_min_iv_term_ratio is not None
+                or self.config.layer1.min_put_iv_term_ratio is not None
             )
-            gex_state = compute_gex_profile(
-                chain, config=self.config.layer1, vix_value=vix_close
-            )
+            chain: OptionChainSnapshot | None = None
+            if (
+                isinstance(self.chain_port, HistoricalChainFileAdapter)
+                and is_rust_enabled()
+            ):
+                gex_state = self.chain_port.compute_gex_fast(
+                    sym,
+                    bar_close_et,
+                    spot,
+                    config=self.config.layer1,
+                    vix_value=vix_close,
+                    min_dte=0,
+                    max_dte=14,
+                )
+                iv_term_ratio: float | None = (
+                    self.chain_port.compute_iv_term_ratio_fast(
+                        sym, bar_close_et, spot, min_dte=0, max_dte=14
+                    )
+                    if need_iv_term
+                    else None
+                )
+                has_em_contracts, em_iv, straddle_1d = (
+                    self.chain_port.extract_em_inputs_fast(
+                        sym, bar_close_et, spot, causal_iv, min_dte=0, max_dte=14
+                    )
+                )
+                em_straddle_map: dict[float, float] | None = (
+                    {1.0: float(straddle_1d)} if straddle_1d is not None else None
+                )
+            else:
+                chain = self.chain_port.get_chain(
+                    sym,
+                    bar_close_et,
+                    spot,
+                    causal_iv=causal_iv,
+                    min_dte=0,
+                    max_dte=14,
+                )
+                gex_state = compute_gex_profile(
+                    chain, config=self.config.layer1, vix_value=vix_close
+                )
+                iv_term_ratio = (
+                    compute_chain_iv_term_ratio(chain) if need_iv_term else None
+                )
+                em_iv, em_straddle_map = _extract_chain_em_inputs(chain, spot, causal_iv)
+                has_em_contracts = bool(chain.contracts)
             prior_close = prior_close_by_sym_date.get((sym, sess_str), spot)
-            em_iv, em_straddle_map = _extract_chain_em_inputs(chain, spot, causal_iv)
             if (
                 math.isfinite(em_iv)
                 and em_iv > 0.0
-                and (chain.contracts or sym not in session_last_atm_iv)
+                and (has_em_contracts or sym not in session_last_atm_iv)
             ):
                 session_last_atm_iv[sym] = em_iv
             entry_iv_rank: float | None = None
@@ -2474,6 +2665,28 @@ class InstitutionalShortDteRunner:
                             l1_reject_reason = "POSITIVE_GEX_AGAINST_PIN"
                 if (
                     l1_reject_reason is None
+                    and self.config.layer1.positive_gex_min_iv_term_ratio is not None
+                    and gex_state.regime in ("POSITIVE_GEX", "POSITIVE_GEX_PROXY")
+                    and (
+                        iv_term_ratio is None
+                        or not math.isfinite(iv_term_ratio)
+                        or iv_term_ratio < self.config.layer1.positive_gex_min_iv_term_ratio
+                    )
+                ):
+                    l1_reject_reason = "POSITIVE_GEX_IV_TERM_BELOW_MIN"
+                if (
+                    l1_reject_reason is None
+                    and sig.direction == "PUT"
+                    and self.config.layer1.min_put_iv_term_ratio is not None
+                    and (
+                        iv_term_ratio is None
+                        or not math.isfinite(iv_term_ratio)
+                        or iv_term_ratio < self.config.layer1.min_put_iv_term_ratio
+                    )
+                ):
+                    l1_reject_reason = "PUT_IV_TERM_BELOW_MIN"
+                if (
+                    l1_reject_reason is None
                     and sig.direction == "PUT"
                     and self.config.layer1.min_atm_iv_entry_put is not None
                     and (
@@ -2602,6 +2815,16 @@ class InstitutionalShortDteRunner:
                         )
                     )
                     continue
+
+                if chain is None:
+                    chain = self.chain_port.get_chain(
+                        sym,
+                        bar_close_et,
+                        spot,
+                        causal_iv=causal_iv,
+                        min_dte=0,
+                        max_dte=14,
+                    )
 
                 plan, plan_reason = select_option_contract_with_reason(
                     symbol=sym,
@@ -2935,12 +3158,38 @@ class InstitutionalShortDteRunner:
                 exit_iv = 0.0
                 end_reason = "EXPIRATION_SETTLEMENT"
             else:
-                chain = self.chain_port.get_chain(
-                    sym, last_ts, last_spot, causal_iv=causal_iv, min_dte=0, max_dte=14
-                )
-                _, exit_px, exit_iv = self._mark_position_at(
-                    act, sym, last_ts, last_spot, causal_iv, chain=chain
-                )
+                if (
+                    isinstance(self.chain_port, HistoricalChainFileAdapter)
+                    and is_rust_enabled()
+                ):
+                    end_fast = self.chain_port.mark_position_fast(
+                        sym,
+                        last_ts,
+                        right=act.position.right,
+                        expiration=act.position.expiration,
+                        long_strike=act.position.long_strike,
+                        short_strike=act.position.short_strike,
+                        is_credit_spread=(act.position.entry_structure == "credit_spread"),
+                        spot_price=last_spot,
+                        entry_iv=act.last_valid_iv,
+                        short_entry_iv=act.last_valid_short_iv,
+                        risk_free_rate=self.config.layer1.risk_free_rate,
+                        dividend_yield=self._effective_dividend_yield(use_calendar_time=True),
+                        use_calendar_time=True,
+                        min_dte=0,
+                        max_dte=14,
+                        require_exact_snapshot_ts=False,
+                    )
+                    if end_fast is None:
+                        raise RuntimeError("Unexpected None from mark_position_fast")
+                    exit_px, exit_iv = end_fast[1], end_fast[2]
+                else:
+                    chain = self.chain_port.get_chain(
+                        sym, last_ts, last_spot, causal_iv=causal_iv, min_dte=0, max_dte=14
+                    )
+                    _, exit_px, exit_iv = self._mark_position_at(
+                        act, sym, last_ts, last_spot, causal_iv, chain=chain
+                    )
                 end_reason = "END_OF_BACKTEST"
             t_rec, tel_rec = self._finalize_position(
                 act,
