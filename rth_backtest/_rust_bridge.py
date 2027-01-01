@@ -11,6 +11,26 @@ OptionRight = Literal["C", "P"]
 MarkPositionTuple = tuple[float, float, float, bool, float, float, bool, float, float]
 ExtractEmInputsTuple = tuple[bool, float, float | None]
 StrikeGexTuple = tuple[float, float, float, float, int, int]
+Mark1mWindowTuple = tuple[int, float, float, float]
+RunnerLockShortTuple = tuple[float, float, float]
+SyntheticLegTuple = tuple[
+    int,
+    int,
+    float,
+    bool,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    int,
+    int,
+    str,
+]
 
 
 class RustGexResultProtocol(Protocol):
@@ -59,10 +79,310 @@ class RustGexResultProtocol(Protocol):
     def intraday_max_pain(self) -> float | None: ...
 
 
+class RustContractSelectionResultProtocol(Protocol):
+    """Typed view of ``rth_rust_core.RustContractSelectionResult``."""
+
+    @property
+    def matched_ns(self) -> int | None: ...
+
+    @property
+    def resolved_spot(self) -> float: ...
+
+    @property
+    def accepted(self) -> bool: ...
+
+    @property
+    def reject_reason(self) -> str: ...
+
+    @property
+    def structure(self) -> str: ...
+
+    @property
+    def exp_ord(self) -> int: ...
+
+    @property
+    def dte_calendar(self) -> int: ...
+
+    @property
+    def dte_trading_sessions(self) -> int: ...
+
+    @property
+    def long_strike(self) -> float: ...
+
+    @property
+    def short_strike(self) -> float | None: ...
+
+    @property
+    def entry_limit_price(self) -> float: ...
+
+    @property
+    def max_risk_per_contract_usd(self) -> float: ...
+
+    @property
+    def is_spread_substitution(self) -> bool: ...
+
+    @property
+    def entry_iv(self) -> float: ...
+
+    @property
+    def entry_delta(self) -> float: ...
+
+    @property
+    def primary_row_idx(self) -> int: ...
+
+    @property
+    def secondary_row_idx(self) -> int | None: ...
+
+    @property
+    def primary_leg(self) -> SyntheticLegTuple | None: ...
+
+    @property
+    def secondary_leg(self) -> SyntheticLegTuple | None: ...
+
+
+class RustSyntheticChainColumnsProtocol(Protocol):
+    """Typed view of ``rth_rust_core.RustSyntheticChainColumns``."""
+
+    @property
+    def exp_ord(self) -> list[int]: ...
+
+    @property
+    def dte_calendar(self) -> list[int]: ...
+
+    @property
+    def dte_trading(self) -> list[float]: ...
+
+    @property
+    def is_call(self) -> list[int]: ...
+
+    @property
+    def strike(self) -> list[float]: ...
+
+    @property
+    def bid(self) -> list[float]: ...
+
+    @property
+    def ask(self) -> list[float]: ...
+
+    @property
+    def mid(self) -> list[float]: ...
+
+    @property
+    def iv(self) -> list[float]: ...
+
+    @property
+    def delta(self) -> list[float]: ...
+
+    @property
+    def gamma(self) -> list[float]: ...
+
+    @property
+    def theta(self) -> list[float]: ...
+
+    @property
+    def vega(self) -> list[float]: ...
+
+    @property
+    def open_interest(self) -> list[int]: ...
+
+    @property
+    def volume(self) -> list[int]: ...
+
+    @property
+    def option_symbol(self) -> list[str]: ...
+
+
+class RustSyntheticChainGeneratorProtocol(Protocol):
+    """Typed interface for an instance of ``rth_rust_core.RustSyntheticChainGenerator``."""
+
+    def compute_gex_at_ns(
+        self,
+        as_of_utc_ns: int,
+        spot_price: float,
+        causal_iv: float | None,
+        min_dte: int,
+        max_dte: int,
+        gex_dte_min: int,
+        gex_dte_max: int,
+        gex_intraday_dte_max: int,
+        dealer_sign_convention: float,
+        gamma_flip_span_pct: float,
+        gamma_flip_grid_step: float,
+        risk_free_rate: float,
+        dividend_yield: float,
+        positive_gex_sizing_mult: float,
+        vix_value: float | None,
+        vix_negative_gex_threshold: float,
+        vix_positive_gex_threshold: float,
+    ) -> RustGexResultProtocol: ...
+
+    def extract_em_inputs_at_ns(
+        self,
+        as_of_utc_ns: int,
+        spot_price: float,
+        causal_iv: float | None,
+        fallback_iv: float,
+        min_dte: int,
+        max_dte: int,
+    ) -> ExtractEmInputsTuple: ...
+
+    def compute_iv_term_ratio_at_ns(
+        self,
+        as_of_utc_ns: int,
+        spot_price: float,
+        causal_iv: float | None,
+        min_dte: int,
+        max_dte: int,
+    ) -> float | None: ...
+
+    def mark_position_at_ns(
+        self,
+        as_of_utc_ns: int,
+        is_call: bool,
+        exp_ord: int,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        spot_price: float,
+        causal_iv: float | None,
+    ) -> tuple[float, float, float]: ...
+
+    def mark_position_1m_window_at_ns(
+        self,
+        close_ns_vec: list[int],
+        adverse_spots: list[float],
+        is_call: bool,
+        exp_ord: int,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        causal_iv: float | None,
+    ) -> list[Mark1mWindowTuple]: ...
+
+    def mark_position_chain_at_ns(
+        self,
+        as_of_utc_ns: int,
+        min_dte: int,
+        max_dte: int,
+        is_call: bool,
+        exp_ord: int,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        spot_price: float,
+        causal_iv: float | None,
+        entry_iv: float,
+        short_entry_iv: float | None,
+        fallback_risk_free_rate: float,
+        fallback_dividend_yield: float,
+        fallback_min_half_spread: float,
+        fallback_spread_pct_of_mid: float,
+        use_calendar_time: bool,
+    ) -> MarkPositionTuple: ...
+
+    def select_contract_at_ns(
+        self,
+        underlying: str,
+        as_of_utc_ns: int,
+        spot_price: float,
+        causal_iv: float | None,
+        min_dte: int,
+        max_dte: int,
+        is_call_direction: bool,
+        use_credit_spread: bool,
+        force_debit_spread: bool,
+        reject_credit_iv_below_min: bool,
+        min_allowed_exp_ord: int | None,
+        dte_min: int,
+        dte_max: int,
+        delta_min: float,
+        delta_max: float,
+        min_option_open_interest: int,
+        max_option_spread_dollars: float,
+        max_option_spread_pct_of_mid: float,
+        credit_spread_max_leg_spread_dollars: float,
+        credit_spread_max_leg_spread_pct_of_mid: float,
+        credit_spread_put_short_delta_min: float,
+        credit_spread_put_short_delta_max: float,
+        spread_width_min_dollars: float,
+        spread_width_max_dollars: float,
+        min_credit_dollars: float,
+        min_credit_to_width_ratio: float,
+        option_tick_size: float,
+        entry_limit_mid_offset: float,
+        contract_multiplier: int,
+        high_iv_rank_threshold: float,
+        high_vix_spread_threshold: float,
+        high_atm_iv_spread_threshold: float | None,
+        allow_high_iv_call_debit_spread: bool,
+        allow_high_iv_put_debit_spread: bool,
+        debit_spread_max_leg_spread_dollars: float | None,
+        enforce_debit_spread_delta_band: bool,
+        debit_spread_fallback_to_long_option: bool,
+        debit_spread_long_delta_min: float,
+        debit_spread_long_delta_max: float,
+        debit_spread_short_delta_min: float,
+        debit_spread_short_delta_max: float,
+        min_contract_iv_put: float | None,
+        vix_value: float | None,
+        entry_iv_rank: float | None,
+        atm_iv: float | None,
+        target_t2: float | None,
+    ) -> RustContractSelectionResultProtocol: ...
+
+    def find_runner_lock_short_at_ns(
+        self,
+        as_of_utc_ns: int,
+        spot_price: float,
+        causal_iv: float | None,
+        min_dte: int,
+        max_dte: int,
+        target_exp_ord: int,
+        target_is_call: bool,
+        long_strike: float,
+        entry_fill_price: float,
+        min_width: float,
+        max_width: float,
+        min_open_interest: int,
+        max_spread_dollars: float,
+        max_spread_pct_of_mid: float,
+    ) -> RunnerLockShortTuple | None: ...
+
+    def synthesize_columns_at_ns(
+        self,
+        underlying: str,
+        as_of_utc_ns: int,
+        spot_price: float,
+        causal_iv: float | None,
+        min_dte: int,
+        max_dte: int,
+    ) -> RustSyntheticChainColumnsProtocol: ...
+
+
+class RustSyntheticChainGeneratorClassProtocol(Protocol):
+    """Typed constructor surface for ``rth_rust_core.RustSyntheticChainGenerator``."""
+
+    def __call__(
+        self,
+        iv_rv_multiplier: float,
+        risk_free_rate: float,
+        dividend_yield: float,
+        min_half_spread: float,
+        spread_pct_of_mid: float,
+        default_rv: float,
+        min_iv: float,
+        max_iv: float,
+        dte_grid: list[int],
+        num_strikes_each_side: int,
+    ) -> RustSyntheticChainGeneratorProtocol: ...
+
+
 class RustCsrChainStoreProtocol(Protocol):
     """Typed interface for an instance of ``rth_rust_core.RustCsrChainStore``."""
 
     def snapshot_count(self) -> int: ...
+
+    def has_delta(self) -> bool: ...
 
     def mark_position_at_ns(
         self,
@@ -86,6 +406,29 @@ class RustCsrChainStoreProtocol(Protocol):
         use_calendar_time: bool,
         require_exact_snapshot_ts: bool,
     ) -> MarkPositionTuple | None: ...
+
+    def mark_position_1m_window_at_ns(
+        self,
+        close_ns_vec: list[int],
+        adverse_spots: list[float],
+        same_session_only: bool,
+        max_staleness_minutes: float | None,
+        min_dte: int,
+        max_dte: int,
+        is_call: bool,
+        expiration_ord: int,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        entry_iv: float,
+        short_entry_iv: float | None,
+        risk_free_rate: float,
+        dividend_yield: float,
+        min_half_spread: float,
+        spread_pct_of_mid: float,
+        use_calendar_time: bool,
+        allow_bs_reprice_fallback: bool,
+    ) -> list[Mark1mWindowTuple]: ...
 
     def extract_em_inputs_at_ns(
         self,
@@ -130,6 +473,74 @@ class RustCsrChainStoreProtocol(Protocol):
         query_spot: float,
     ) -> float | None: ...
 
+    def select_contract_at_ns(
+        self,
+        query_ns: int,
+        same_session_only: bool,
+        max_staleness_minutes: float | None,
+        min_dte: int,
+        max_dte: int,
+        query_spot: float,
+        is_call_direction: bool,
+        use_credit_spread: bool,
+        force_debit_spread: bool,
+        reject_credit_iv_below_min: bool,
+        min_allowed_exp_ord: int | None,
+        dte_min: int,
+        dte_max: int,
+        delta_min: float,
+        delta_max: float,
+        min_option_open_interest: int,
+        max_option_spread_dollars: float,
+        max_option_spread_pct_of_mid: float,
+        credit_spread_max_leg_spread_dollars: float,
+        credit_spread_max_leg_spread_pct_of_mid: float,
+        credit_spread_put_short_delta_min: float,
+        credit_spread_put_short_delta_max: float,
+        spread_width_min_dollars: float,
+        spread_width_max_dollars: float,
+        min_credit_dollars: float,
+        min_credit_to_width_ratio: float,
+        option_tick_size: float,
+        entry_limit_mid_offset: float,
+        contract_multiplier: int,
+        high_iv_rank_threshold: float,
+        high_vix_spread_threshold: float,
+        high_atm_iv_spread_threshold: float | None,
+        allow_high_iv_call_debit_spread: bool,
+        allow_high_iv_put_debit_spread: bool,
+        debit_spread_max_leg_spread_dollars: float | None,
+        enforce_debit_spread_delta_band: bool,
+        debit_spread_fallback_to_long_option: bool,
+        debit_spread_long_delta_min: float,
+        debit_spread_long_delta_max: float,
+        debit_spread_short_delta_min: float,
+        debit_spread_short_delta_max: float,
+        min_contract_iv_put: float | None,
+        vix_value: float | None,
+        entry_iv_rank: float | None,
+        atm_iv: float | None,
+        target_t2: float | None,
+    ) -> RustContractSelectionResultProtocol: ...
+
+    def find_runner_lock_short_at_ns(
+        self,
+        query_ns: int,
+        same_session_only: bool,
+        max_staleness_minutes: float | None,
+        min_dte: int,
+        max_dte: int,
+        target_exp_ord: int,
+        target_is_call: bool,
+        long_strike: float,
+        entry_fill_price: float,
+        min_width: float,
+        max_width: float,
+        min_open_interest: int,
+        max_spread_dollars: float,
+        max_spread_pct_of_mid: float,
+    ) -> RunnerLockShortTuple | None: ...
+
 
 class RustCsrChainStoreClassProtocol(Protocol):
     """Typed constructor surface for ``rth_rust_core.RustCsrChainStore``."""
@@ -152,6 +563,7 @@ class RustCsrChainStoreClassProtocol(Protocol):
         open_interest: object,
         custom_dte_calendar: object | None = None,
         custom_dte_trading: object | None = None,
+        delta: object | None = None,
     ) -> RustCsrChainStoreProtocol: ...
 
 
@@ -160,6 +572,9 @@ class RustCoreModuleProtocol(Protocol):
 
     @property
     def RustCsrChainStore(self) -> RustCsrChainStoreClassProtocol: ...
+
+    @property
+    def RustSyntheticChainGenerator(self) -> RustSyntheticChainGeneratorClassProtocol: ...
 
     def norm_cdf(self, x: float) -> float: ...
 
@@ -199,6 +614,14 @@ class RustCoreModuleProtocol(Protocol):
     ) -> float: ...
 
     def calendar_years_to_expiry(self, as_of_utc_ns: int, exp_ord: int) -> float: ...
+
+    def add_trading_days(self, start_ord: int, trading_days: int) -> int: ...
+
+    def strike_increment(self, spot: float) -> float: ...
+
+    def round_strike_default(self, raw_strike: float, step: float) -> float: ...
+
+    def format_occ_symbol(self, sym: str, exp_ord: int, is_call: bool, strike: float) -> str: ...
 
 
 def _load_rust_core() -> RustCoreModuleProtocol | None:

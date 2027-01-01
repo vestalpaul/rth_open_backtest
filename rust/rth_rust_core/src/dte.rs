@@ -144,6 +144,24 @@ pub fn count_weekdays_half_open(start_ord: i64, end_ord: i64) -> i64 {
     count
 }
 
+/// Advance ``start_ord`` forward by ``trading_days`` weekday sessions (Mon-Fri).
+/// If ``trading_days <= 0``, returns ``start_ord``.
+#[inline]
+pub fn add_trading_days_ord(start_ord: i32, trading_days: i32) -> i32 {
+    if trading_days <= 0 {
+        return start_ord;
+    }
+    let mut cur = start_ord;
+    let mut remaining = trading_days;
+    while remaining > 0 {
+        cur += 1;
+        if weekday_from_ord(cur as i64) < 5 {
+            remaining -= 1;
+        }
+    }
+    cur
+}
+
 #[inline]
 pub fn trading_session_dte_impl(as_of_ord: i32, exp_ord: i32) -> i32 {
     if exp_ord < as_of_ord {
@@ -252,5 +270,22 @@ mod tests {
         // 1969-12-31 23:00:00 UTC -> 1969-12-31 18:00:00 EST
         let et = utc_ns_to_et(-3600 * NS_PER_SEC);
         assert_eq!((et.year, et.month, et.day, et.hour), (1969, 12, 31, 18));
+    }
+
+    #[test]
+    fn test_add_trading_days_ord_weekends_and_zero() {
+        let fri = date_ord_from_civil(2024, 1, 5) as i32; // Fri
+        let sat = date_ord_from_civil(2024, 1, 6) as i32; // Sat
+        let mon = date_ord_from_civil(2024, 1, 8) as i32; // Mon
+        let tue = date_ord_from_civil(2024, 1, 9) as i32; // Tue
+        let next_fri = date_ord_from_civil(2024, 1, 12) as i32; // Fri
+
+        assert_eq!(add_trading_days_ord(fri, 0), fri);
+        assert_eq!(add_trading_days_ord(fri, -2), fri);
+        assert_eq!(add_trading_days_ord(fri, 1), mon);
+        assert_eq!(add_trading_days_ord(fri, 2), tue);
+        assert_eq!(add_trading_days_ord(fri, 5), next_fri);
+        assert_eq!(add_trading_days_ord(sat, 1), mon);
+        assert_eq!(add_trading_days_ord(sat, 0), sat);
     }
 }

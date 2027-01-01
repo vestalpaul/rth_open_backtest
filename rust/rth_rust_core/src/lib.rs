@@ -4,17 +4,25 @@ mod bs_math;
 mod dte;
 mod gex;
 mod npy_mmap;
+mod selection;
 mod store;
+mod synthetic;
 
 use pyo3::prelude::*;
 
 use crate::bs_math::{bs_greeks_impl, bs_price_impl, norm_cdf as norm_cdf_impl, norm_ppf_impl};
 use crate::dte::{
-    calendar_years_to_expiry_impl, trading_days_to_expiry_impl, trading_session_dte_impl,
-    years_to_expiry_impl,
+    add_trading_days_ord, calendar_years_to_expiry_impl, trading_days_to_expiry_impl,
+    trading_session_dte_impl, years_to_expiry_impl,
 };
 use crate::gex::RustGexResult;
+use crate::selection::RustContractSelectionResult;
 use crate::store::RustCsrChainStore;
+use crate::synthetic::{
+    format_occ_symbol as format_occ_symbol_impl, round_strike_default as round_strike_default_impl,
+    strike_increment as strike_increment_impl, RustSyntheticChainColumns,
+    RustSyntheticChainGenerator,
+};
 
 #[pyfunction]
 fn norm_cdf(x: f64) -> f64 {
@@ -75,6 +83,26 @@ fn calendar_years_to_expiry(as_of_utc_ns: i64, exp_ord: i32) -> f64 {
     calendar_years_to_expiry_impl(as_of_utc_ns, exp_ord)
 }
 
+#[pyfunction]
+fn add_trading_days(start_ord: i32, trading_days: i32) -> i32 {
+    add_trading_days_ord(start_ord, trading_days)
+}
+
+#[pyfunction]
+fn strike_increment(spot: f64) -> PyResult<f64> {
+    strike_increment_impl(spot)
+}
+
+#[pyfunction]
+fn round_strike_default(raw_strike: f64, step: f64) -> f64 {
+    round_strike_default_impl(raw_strike, step)
+}
+
+#[pyfunction]
+fn format_occ_symbol(sym: &str, exp_ord: i32, is_call: bool, strike: f64) -> String {
+    format_occ_symbol_impl(sym, exp_ord, is_call, strike)
+}
+
 #[pymodule]
 fn rth_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(norm_cdf, m)?)?;
@@ -85,7 +113,14 @@ fn rth_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trading_days_to_expiry, m)?)?;
     m.add_function(wrap_pyfunction!(years_to_expiry, m)?)?;
     m.add_function(wrap_pyfunction!(calendar_years_to_expiry, m)?)?;
+    m.add_function(wrap_pyfunction!(add_trading_days, m)?)?;
+    m.add_function(wrap_pyfunction!(strike_increment, m)?)?;
+    m.add_function(wrap_pyfunction!(round_strike_default, m)?)?;
+    m.add_function(wrap_pyfunction!(format_occ_symbol, m)?)?;
     m.add_class::<RustGexResult>()?;
+    m.add_class::<RustContractSelectionResult>()?;
     m.add_class::<RustCsrChainStore>()?;
+    m.add_class::<RustSyntheticChainGenerator>()?;
+    m.add_class::<RustSyntheticChainColumns>()?;
     Ok(())
 }

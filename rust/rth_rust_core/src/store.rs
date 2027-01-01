@@ -16,6 +16,10 @@ use crate::gex::{
     GexParams, IvTermRow, RustGexResult,
 };
 use crate::npy_mmap::{load_npy_mmap, load_py_buffer, read_meta_json, TypedArray};
+use crate::selection::{
+    find_runner_lock_short_from_rows, select_contract_from_rows, ActiveSelectionRow,
+    RustContractSelectionResult, SelectionParams,
+};
 
 #[inline]
 fn has_valid_quote(bid: f64, ask: f64, mid: f64) -> bool {
@@ -43,6 +47,7 @@ fn validate_csr_lengths_inner(
     open_interest: &[i32],
     custom_dte_calendar: Option<&[i32]>,
     custom_dte_trading: Option<&[f64]>,
+    delta: Option<&[f64]>,
 ) -> Result<Vec<bool>, String> {
     let n_snaps = ts_ns.len();
     if !ts_ns.windows(2).all(|w| w[0] <= w[1]) {
@@ -81,6 +86,11 @@ fn validate_csr_lengths_inner(
     if let Some(trad) = custom_dte_trading {
         if trad.len() != n_rows {
             return Err("custom_dte_trading length mismatch".to_string());
+        }
+    }
+    if let Some(d_arr) = delta {
+        if d_arr.len() != n_rows {
+            return Err("delta length mismatch".to_string());
         }
     }
 
@@ -143,6 +153,7 @@ fn validate_csr_lengths(
     open_interest: &[i32],
     custom_dte_calendar: Option<&[i32]>,
     custom_dte_trading: Option<&[f64]>,
+    delta: Option<&[f64]>,
 ) -> PyResult<Vec<bool>> {
     validate_csr_lengths_inner(
         ts_ns,
@@ -159,6 +170,7 @@ fn validate_csr_lengths(
         open_interest,
         custom_dte_calendar,
         custom_dte_trading,
+        delta,
     )
     .map_err(PyValueError::new_err)
 }
@@ -179,6 +191,7 @@ pub struct RustCsrChainStore {
     open_interest: TypedArray<i32>,
     custom_dte_calendar: Option<TypedArray<i32>>,
     custom_dte_trading: Option<TypedArray<f64>>,
+    delta: Option<TypedArray<f64>>,
     exp_strike_sorted: Vec<bool>,
 }
 
@@ -313,6 +326,70 @@ impl RustCsrChainStore {
         None
     }
 
+    fn mark_empty_snap_bs(
+        query_ns: i64,
+        is_call: bool,
+        exp_ord: i32,
+        long_strike: f64,
+        short_strike: Option<f64>,
+        is_credit_spread: bool,
+        spot_price: f64,
+        entry_iv: f64,
+        short_entry_iv: Option<f64>,
+        risk_free_rate: f64,
+        dividend_yield: f64,
+        min_half_spread: f64,
+        spread_pct_of_mid: f64,
+        use_calendar_time: bool,
+    ) -> PyResult<(f64, f64, f64)> {
+        let t_rem = if use_calendar_time {
+            calendar_years_to_expiry_impl(query_ns, exp_ord)
+        } else {
+            years_to_expiry_impl(query_ns, exp_ord, 252.0)?
+        };
+        let reprice = |strike_px: f64, iv_fb: f64| -> (f64, f64, f64, f64) {
+            let iv_use = if iv_fb.is_finite() && iv_fb > 0.0 {
+                iv_fb
+            } else {
+                0.25
+            };
+            let m = bs_price_unchecked(
+                spot_price,
+                strike_px,
+                t_rem,
+                risk_free_rate,
+                iv_use,
+                is_call,
+                dividend_yield,
+            );
+            let half_sp = if t_rem > 0.0 && m > 0.0 {
+                min_half_spread.max(spread_pct_of_mid * m)
+            } else {
+                0.0
+            };
+            (m, 0.0_f64.max(m - half_sp), m + half_sp, iv_use)
+        };
+        let (long_mid, long_bid, _, long_iv) = reprice(long_strike, entry_iv);
+        let Some(short_k) = short_strike else {
+            return Ok((long_mid, long_bid, long_iv));
+        };
+        let short_iv_fb = match short_entry_iv {
+            Some(v) if v.is_finite() && v > 0.0 => v,
+            _ => long_iv,
+        };
+        let (short_mid, _, short_ask, short_iv_cur) = reprice(short_k, short_iv_fb);
+        if is_credit_spread {
+            let width = (short_k - long_strike).abs();
+            let close_mid = width.min(0.0_f64.max(short_mid - long_mid));
+            let close_ask = width.min(close_mid.max(short_ask - long_bid));
+            Ok((close_mid, close_ask, short_iv_cur))
+        } else {
+            let spread_mid = 0.0_f64.max(long_mid - short_mid);
+            let spread_bid = 0.0_f64.max(long_bid - short_ask);
+            Ok((spread_mid, spread_bid, long_iv))
+        }
+    }
+
     fn has_filtered_contracts(
         &self,
         snap_idx: usize,
@@ -382,6 +459,12 @@ impl RustCsrChainStore {
         } else {
             None
         };
+        let delta_path = arrays_dir.join("delta.npy");
+        let delta = if delta_path.is_file() {
+            Some(load_npy_mmap::<f64>(&delta_path, "<f8")?)
+        } else {
+            None
+        };
 
         let exp_strike_sorted = validate_csr_lengths(
             ts_ns.as_slice(),
@@ -398,6 +481,7 @@ impl RustCsrChainStore {
             open_interest.as_slice(),
             custom_dte_calendar.as_ref().map(TypedArray::as_slice),
             custom_dte_trading.as_ref().map(TypedArray::as_slice),
+            delta.as_ref().map(TypedArray::as_slice),
         )?;
 
         Ok(Self {
@@ -415,6 +499,7 @@ impl RustCsrChainStore {
             open_interest,
             custom_dte_calendar,
             custom_dte_trading,
+            delta,
             exp_strike_sorted,
         })
     }
@@ -435,6 +520,7 @@ impl RustCsrChainStore {
         open_interest,
         custom_dte_calendar=None,
         custom_dte_trading=None,
+        delta=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn from_buffers(
@@ -452,6 +538,7 @@ impl RustCsrChainStore {
         open_interest: &Bound<'_, PyAny>,
         custom_dte_calendar: Option<&Bound<'_, PyAny>>,
         custom_dte_trading: Option<&Bound<'_, PyAny>>,
+        delta: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let ts_ns_a = load_py_buffer::<i64>(ts_ns, "ts_ns")?;
         let indptr_a = load_py_buffer::<i64>(indptr, "indptr")?;
@@ -473,6 +560,10 @@ impl RustCsrChainStore {
             Some(obj) => Some(load_py_buffer::<f64>(obj, "custom_dte_trading")?),
             None => None,
         };
+        let delta_a = match delta {
+            Some(obj) => Some(load_py_buffer::<f64>(obj, "delta")?),
+            None => None,
+        };
 
         let exp_strike_sorted = validate_csr_lengths(
             ts_ns_a.as_slice(),
@@ -489,6 +580,7 @@ impl RustCsrChainStore {
             open_interest_a.as_slice(),
             cust_cal_a.as_ref().map(TypedArray::as_slice),
             cust_trad_a.as_ref().map(TypedArray::as_slice),
+            delta_a.as_ref().map(TypedArray::as_slice),
         )?;
 
         Ok(Self {
@@ -506,6 +598,7 @@ impl RustCsrChainStore {
             open_interest: open_interest_a,
             custom_dte_calendar: cust_cal_a,
             custom_dte_trading: cust_trad_a,
+            delta: delta_a,
             exp_strike_sorted,
         })
     }
@@ -513,6 +606,11 @@ impl RustCsrChainStore {
     #[pyo3(signature = ())]
     pub fn snapshot_count(&self) -> usize {
         self.ts_ns.len()
+    }
+
+    #[pyo3(signature = ())]
+    pub fn has_delta(&self) -> bool {
+        self.delta.is_some()
     }
 
     /// Return ``(mark_mid, mark_bid, mark_iv, long_valid, long_raw_iv, long_half_spread,
@@ -1095,6 +1193,416 @@ impl RustCsrChainStore {
         }
         compute_iv_term_ratio_from_rows(&rows, resolved_spot)
     }
+
+    /// Batch exact-timestamp marks over a 1m window, optionally falling back to BS reprice.
+    /// Returns ``Vec<(idx, mark_mid, mark_bid_or_ask, mark_iv)>``.
+    #[pyo3(signature = (
+        close_ns_vec,
+        adverse_spots,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        is_call,
+        expiration_ord,
+        long_strike,
+        short_strike,
+        is_credit_spread,
+        entry_iv,
+        short_entry_iv,
+        risk_free_rate,
+        dividend_yield,
+        min_half_spread,
+        spread_pct_of_mid,
+        use_calendar_time,
+        allow_bs_reprice_fallback,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_position_1m_window_at_ns(
+        &self,
+        close_ns_vec: Vec<i64>,
+        adverse_spots: Vec<f64>,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        is_call: bool,
+        expiration_ord: i32,
+        long_strike: f64,
+        short_strike: Option<f64>,
+        is_credit_spread: bool,
+        entry_iv: f64,
+        short_entry_iv: Option<f64>,
+        risk_free_rate: f64,
+        dividend_yield: f64,
+        min_half_spread: f64,
+        spread_pct_of_mid: f64,
+        use_calendar_time: bool,
+        allow_bs_reprice_fallback: bool,
+    ) -> PyResult<Vec<(usize, f64, f64, f64)>> {
+        if close_ns_vec.len() != adverse_spots.len() {
+            return Err(PyValueError::new_err(format!(
+                "close_ns_vec length {} != adverse_spots length {}",
+                close_ns_vec.len(),
+                adverse_spots.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(close_ns_vec.len());
+        for (k, (&ts_ns, &spot_px)) in close_ns_vec.iter().zip(adverse_spots.iter()).enumerate() {
+            let hit = self.mark_position_at_ns(
+                ts_ns,
+                same_session_only,
+                max_staleness_minutes,
+                min_dte,
+                max_dte,
+                is_call,
+                expiration_ord,
+                long_strike,
+                short_strike,
+                is_credit_spread,
+                spot_px,
+                entry_iv,
+                short_entry_iv,
+                risk_free_rate,
+                dividend_yield,
+                min_half_spread,
+                spread_pct_of_mid,
+                use_calendar_time,
+                true,
+            )?;
+            if let Some((m, b, iv, ..)) = hit {
+                out.push((k, m, b, iv));
+            } else if allow_bs_reprice_fallback {
+                let (m, b, iv) = Self::mark_empty_snap_bs(
+                    ts_ns,
+                    is_call,
+                    expiration_ord,
+                    long_strike,
+                    short_strike,
+                    is_credit_spread,
+                    spot_px,
+                    entry_iv,
+                    short_entry_iv,
+                    risk_free_rate,
+                    dividend_yield,
+                    min_half_spread,
+                    spread_pct_of_mid,
+                    use_calendar_time,
+                )?;
+                out.push((k, m, b, iv));
+            }
+        }
+        Ok(out)
+    }
+
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        query_spot,
+        is_call_direction,
+        use_credit_spread,
+        force_debit_spread,
+        reject_credit_iv_below_min,
+        min_allowed_exp_ord,
+        dte_min,
+        dte_max,
+        delta_min,
+        delta_max,
+        min_option_open_interest,
+        max_option_spread_dollars,
+        max_option_spread_pct_of_mid,
+        credit_spread_max_leg_spread_dollars,
+        credit_spread_max_leg_spread_pct_of_mid,
+        credit_spread_put_short_delta_min,
+        credit_spread_put_short_delta_max,
+        spread_width_min_dollars,
+        spread_width_max_dollars,
+        min_credit_dollars,
+        min_credit_to_width_ratio,
+        option_tick_size,
+        entry_limit_mid_offset,
+        contract_multiplier,
+        high_iv_rank_threshold,
+        high_vix_spread_threshold,
+        high_atm_iv_spread_threshold,
+        allow_high_iv_call_debit_spread,
+        allow_high_iv_put_debit_spread,
+        debit_spread_max_leg_spread_dollars,
+        enforce_debit_spread_delta_band,
+        debit_spread_fallback_to_long_option,
+        debit_spread_long_delta_min,
+        debit_spread_long_delta_max,
+        debit_spread_short_delta_min,
+        debit_spread_short_delta_max,
+        min_contract_iv_put,
+        vix_value,
+        entry_iv_rank,
+        atm_iv,
+        target_t2,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_contract_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        query_spot: f64,
+        is_call_direction: bool,
+        use_credit_spread: bool,
+        force_debit_spread: bool,
+        reject_credit_iv_below_min: bool,
+        min_allowed_exp_ord: Option<i32>,
+        dte_min: i32,
+        dte_max: i32,
+        delta_min: f64,
+        delta_max: f64,
+        min_option_open_interest: i32,
+        max_option_spread_dollars: f64,
+        max_option_spread_pct_of_mid: f64,
+        credit_spread_max_leg_spread_dollars: f64,
+        credit_spread_max_leg_spread_pct_of_mid: f64,
+        credit_spread_put_short_delta_min: f64,
+        credit_spread_put_short_delta_max: f64,
+        spread_width_min_dollars: f64,
+        spread_width_max_dollars: f64,
+        min_credit_dollars: f64,
+        min_credit_to_width_ratio: f64,
+        option_tick_size: f64,
+        entry_limit_mid_offset: f64,
+        contract_multiplier: i32,
+        high_iv_rank_threshold: f64,
+        high_vix_spread_threshold: f64,
+        high_atm_iv_spread_threshold: Option<f64>,
+        allow_high_iv_call_debit_spread: bool,
+        allow_high_iv_put_debit_spread: bool,
+        debit_spread_max_leg_spread_dollars: Option<f64>,
+        enforce_debit_spread_delta_band: bool,
+        debit_spread_fallback_to_long_option: bool,
+        debit_spread_long_delta_min: f64,
+        debit_spread_long_delta_max: f64,
+        debit_spread_short_delta_min: f64,
+        debit_spread_short_delta_max: f64,
+        min_contract_iv_put: Option<f64>,
+        vix_value: Option<f64>,
+        entry_iv_rank: Option<f64>,
+        atm_iv: Option<f64>,
+        target_t2: Option<f64>,
+    ) -> PyResult<RustContractSelectionResult> {
+        if reject_credit_iv_below_min {
+            return Ok(RustContractSelectionResult::rejected(
+                None,
+                query_spot,
+                "CREDIT_IV_BELOW_MIN",
+            ));
+        }
+        let Some(delta_arr) = self.delta.as_ref().map(TypedArray::as_slice) else {
+            return Err(PyValueError::new_err(
+                "RustCsrChainStore has no delta array loaded",
+            ));
+        };
+        let Some((snap_idx, matched_ns, snap_et_ord)) =
+            self.resolve_snapshot(query_ns, same_session_only, max_staleness_minutes)
+        else {
+            return Ok(RustContractSelectionResult::rejected(
+                None,
+                query_spot,
+                "OPTION_CHAIN_EMPTY",
+            ));
+        };
+        let raw_snap_spot = self.snap_spot.as_slice()[snap_idx];
+        let resolved_spot = if raw_snap_spot.is_finite() && raw_snap_spot > 0.0 {
+            raw_snap_spot
+        } else {
+            query_spot
+        };
+
+        let indptr = self.indptr.as_slice();
+        let lo = indptr[snap_idx] as usize;
+        let hi = indptr[snap_idx + 1] as usize;
+        let exp_arr = self.exp_ord.as_slice();
+        let is_call_arr = self.is_call.as_slice();
+        let strike_arr = self.strike.as_slice();
+        let bid_arr = self.bid.as_slice();
+        let ask_arr = self.ask.as_slice();
+        let mid_arr = self.mid.as_slice();
+        let iv_arr = self.iv.as_slice();
+        let oi_arr = self.open_interest.as_slice();
+
+        let mut rows: Vec<ActiveSelectionRow> = Vec::with_capacity(hi.saturating_sub(lo));
+        for i in lo..hi {
+            let dte_c = self.row_dte_cal(i, snap_et_ord);
+            if dte_c < min_dte || dte_c > max_dte {
+                continue;
+            }
+            rows.push(ActiveSelectionRow {
+                row_idx: i,
+                exp_ord: exp_arr[i],
+                dte_cal: dte_c,
+                dte_trad: self.row_dte_trad(i, matched_ns),
+                is_call: is_call_arr[i] == 1,
+                strike: strike_arr[i],
+                bid: bid_arr[i],
+                ask: ask_arr[i],
+                mid: mid_arr[i],
+                iv: iv_arr[i],
+                delta: delta_arr[i],
+                open_interest: oi_arr[i],
+            });
+        }
+
+        let params = SelectionParams {
+            is_call_direction,
+            use_credit_spread,
+            force_debit_spread,
+            reject_credit_iv_below_min: false,
+            min_allowed_exp_ord,
+            dte_min,
+            dte_max,
+            delta_min,
+            delta_max,
+            min_option_open_interest,
+            max_option_spread_dollars,
+            max_option_spread_pct_of_mid,
+            credit_spread_max_leg_spread_dollars,
+            credit_spread_max_leg_spread_pct_of_mid,
+            credit_spread_put_short_delta_min,
+            credit_spread_put_short_delta_max,
+            spread_width_min_dollars,
+            spread_width_max_dollars,
+            min_credit_dollars,
+            min_credit_to_width_ratio,
+            option_tick_size,
+            entry_limit_mid_offset,
+            contract_multiplier,
+            high_iv_rank_threshold,
+            high_vix_spread_threshold,
+            high_atm_iv_spread_threshold,
+            allow_high_iv_call_debit_spread,
+            allow_high_iv_put_debit_spread,
+            debit_spread_max_leg_spread_dollars,
+            enforce_debit_spread_delta_band,
+            debit_spread_fallback_to_long_option,
+            debit_spread_long_delta_min,
+            debit_spread_long_delta_max,
+            debit_spread_short_delta_min,
+            debit_spread_short_delta_max,
+            min_contract_iv_put,
+            vix_value,
+            entry_iv_rank,
+            atm_iv,
+            target_t2,
+        };
+
+        let mut res = select_contract_from_rows(&rows, snap_et_ord, &params);
+        res.matched_ns = Some(matched_ns);
+        res.resolved_spot = resolved_spot;
+        Ok(res)
+    }
+
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        target_exp_ord,
+        target_is_call,
+        long_strike,
+        entry_fill_price,
+        min_width,
+        max_width,
+        min_open_interest,
+        max_spread_dollars,
+        max_spread_pct_of_mid,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_runner_lock_short_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        target_exp_ord: i32,
+        target_is_call: bool,
+        long_strike: f64,
+        entry_fill_price: f64,
+        min_width: f64,
+        max_width: f64,
+        min_open_interest: i32,
+        max_spread_dollars: f64,
+        max_spread_pct_of_mid: f64,
+    ) -> Option<(f64, f64, f64)> {
+        let (snap_idx, _, snap_et_ord) =
+            self.resolve_snapshot(query_ns, same_session_only, max_staleness_minutes)?;
+        let indptr = self.indptr.as_slice();
+        let lo = indptr[snap_idx] as usize;
+        let hi = indptr[snap_idx + 1] as usize;
+        if lo >= hi {
+            return None;
+        }
+        let exp_arr = self.exp_ord.as_slice();
+        let is_call_arr = self.is_call.as_slice();
+        let strike_arr = self.strike.as_slice();
+        let bid_arr = self.bid.as_slice();
+        let ask_arr = self.ask.as_slice();
+        let mid_arr = self.mid.as_slice();
+        let iv_arr = self.iv.as_slice();
+        let oi_arr = self.open_interest.as_slice();
+
+        let mut rows: Vec<ActiveSelectionRow> = Vec::with_capacity(hi - lo);
+        for i in lo..hi {
+            let dte_c = self.row_dte_cal(i, snap_et_ord);
+            if dte_c < min_dte || dte_c > max_dte {
+                continue;
+            }
+            rows.push(ActiveSelectionRow {
+                row_idx: i,
+                exp_ord: exp_arr[i],
+                dte_cal: dte_c,
+                dte_trad: 0.0,
+                is_call: is_call_arr[i] == 1,
+                strike: strike_arr[i],
+                bid: bid_arr[i],
+                ask: ask_arr[i],
+                mid: mid_arr[i],
+                iv: iv_arr[i],
+                delta: 0.0,
+                open_interest: oi_arr[i],
+            });
+        }
+
+        let (_, best_strike, best_bid, row_iv) = find_runner_lock_short_from_rows(
+            &rows,
+            target_exp_ord,
+            target_is_call,
+            long_strike,
+            entry_fill_price,
+            min_width,
+            max_width,
+            min_open_interest,
+            max_spread_dollars,
+            max_spread_pct_of_mid,
+        )?;
+        let resolved_iv = self
+            .find_contract_row(
+                snap_idx,
+                snap_et_ord,
+                target_is_call,
+                best_strike,
+                target_exp_ord,
+                min_dte,
+                max_dte,
+            )
+            .map(|r_idx| iv_arr[r_idx])
+            .unwrap_or(row_iv);
+        Some((best_strike, best_bid, resolved_iv))
+    }
 }
 
 #[cfg(test)]
@@ -1131,6 +1639,7 @@ mod tests {
             &oi,
             None,
             None,
+            None,
         )
         .expect("valid");
         RustCsrChainStore {
@@ -1148,6 +1657,7 @@ mod tests {
             open_interest: TypedArray::Owned(oi),
             custom_dte_calendar: None,
             custom_dte_trading: None,
+            delta: None,
             exp_strike_sorted: sorted,
         }
     }
@@ -1206,6 +1716,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
             None,
             None,
         )
@@ -1273,5 +1784,117 @@ mod tests {
         assert!(gex_huge_zero_span
             .gamma_flip
             .is_none_or(|v| v.is_finite() && v == 1e18));
+    }
+
+    #[test]
+    fn test_store_window_selection_and_runner_lock() {
+        let mut store = make_test_store();
+        let ts = store.ts_ns.as_slice()[0];
+        let exp1 = store.exp_ord.as_slice()[0];
+        let ts_miss = ts + 60_000_000_000;
+
+        // has_delta false -> select_contract_at_ns errors cleanly
+        assert!(!store.has_delta());
+        let err = store.select_contract_at_ns(
+            ts, true, None, 0, 14, 500.0, true, false, false, false, None, 1, 5, 0.35, 0.55, 100,
+            1.0, 0.25, 1.0, 0.25, 0.20, 0.35, 1.0, 5.0, 0.20, 0.10, 0.01, 0.01, 100, 70.0, 25.0,
+            None, true, true, None, true, false, 0.45, 0.65, 0.20, 0.40, None, None, None, None,
+            None,
+        );
+        assert!(err.is_err());
+
+        // Populate delta and select long call
+        store.delta = Some(TypedArray::Owned(vec![0.48, -0.52, 0.50]));
+        assert!(store.has_delta());
+        let sel = store
+            .select_contract_at_ns(
+                ts, true, None, 0, 14, 500.0, true, false, false, false, None, 1, 5, 0.35, 0.55,
+                100, 1.0, 0.25, 1.0, 0.25, 0.20, 0.35, 1.0, 5.0, 0.20, 0.10, 0.01, 0.01, 100,
+                70.0, 25.0, None, true, true, None, true, false, 0.45, 0.65, 0.20, 0.40, None,
+                None, None, None, None,
+            )
+            .expect("sel ok");
+        assert!(sel.accepted);
+        assert_eq!(sel.structure, "long_option");
+        assert_eq!(sel.primary_row_idx, 0);
+        assert_eq!(sel.matched_ns, Some(ts));
+
+        // mark_position_1m_window_at_ns: exact hit + BS fallback
+        let w = store
+            .mark_position_1m_window_at_ns(
+                vec![ts, ts_miss],
+                vec![500.0, 502.0],
+                true,
+                None,
+                0,
+                14,
+                true,
+                exp1,
+                500.0,
+                None,
+                false,
+                0.22,
+                None,
+                0.045,
+                0.0,
+                0.01,
+                0.002,
+                true,
+                true,
+            )
+            .expect("window ok");
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].0, 0);
+        assert!((w[0].1 - 2.5).abs() < 1e-12);
+        assert_eq!(w[1].0, 1);
+        assert!(w[1].1 > 0.0);
+
+        let w_no_fb = store
+            .mark_position_1m_window_at_ns(
+                vec![ts, ts_miss],
+                vec![500.0, 502.0],
+                true,
+                None,
+                0,
+                14,
+                true,
+                exp1,
+                500.0,
+                None,
+                false,
+                0.22,
+                None,
+                0.045,
+                0.0,
+                0.01,
+                0.002,
+                true,
+                false,
+            )
+            .expect("window ok");
+        assert_eq!(w_no_fb.len(), 1);
+
+        // find_runner_lock_short_at_ns
+        let rl = store
+            .find_runner_lock_short_at_ns(
+                ts, true, None, 0, 14, exp1, true, 495.0, 1.5, 2.0, 10.0, 100, 1.0, 0.25,
+            )
+            .expect("rl hit");
+        assert_eq!(rl.0, 500.0);
+        assert!((rl.1 - 2.4).abs() < 1e-12);
+        assert!((rl.2 - 0.24).abs() < 1e-12);
+
+        // reject_credit_iv_below_min short-circuits even without delta
+        store.delta = None;
+        let rej = store
+            .select_contract_at_ns(
+                ts, true, None, 0, 14, 500.0, true, false, false, true, None, 1, 5, 0.35, 0.55,
+                100, 1.0, 0.25, 1.0, 0.25, 0.20, 0.35, 1.0, 5.0, 0.20, 0.10, 0.01, 0.01, 100,
+                70.0, 25.0, None, true, true, None, true, false, 0.45, 0.65, 0.20, 0.40, None,
+                None, None, None, None,
+            )
+            .expect("ok");
+        assert!(!rej.accepted);
+        assert_eq!(rej.reject_reason, "CREDIT_IV_BELOW_MIN");
     }
 }

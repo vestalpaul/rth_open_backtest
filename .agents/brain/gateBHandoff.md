@@ -1,23 +1,16 @@
-# Gate B Handoff -- Post-Phase-1 xdist, Vectorization & LOW-Backlog Closure
+# Gate B Handoff - Phase 2A rth_rust_core
 
-- **Active Gate B Mode:** Mode A: Full Quant & Mutation Audit
-- **Closed Backlog IDs:** `RUST-LOW-01`, `RUST-LOW-02`, `W11-LOW-01`, `W11-LOW-02`
-- **GATE_A_HASH:** `8D55556B545872042929387077BD663AFC7E1653E97D2EE90479E1F750A7F891` (`FILES=45`)
-- **RUST_CRATE_HASH:** `4EB5D7EE6F2F1357E1B05EFC35B9827A08F5ED9EB5F8AA02835D3F812CDF0EC1` (`RUST_FILES=10`)
-- **Verification:** `cargo test: 14/14` | `pytest -v: 187/187` (`PYTEST_WALL_CLOCK_SEC=294.11`) | `ruff: 0` | `basedpyright: 0/0/0` | `SUPPRESSIONS=0`
-
-## Modified Files & Line Ranges
-- `rust/rth_rust_core/src/store.rs:30-165,938-947,1003-1010,1168-1275`
-- `rust/rth_rust_core/src/gex.rs:110-143,237-249,509-600`
-- `rth_backtest/options/pricing.py:417-418`
-- `rth_backtest/strategies/institutional_short_dte/runner.py:2279-2290`
-- `pyproject.toml:23-29,82-86` | `tests/conftest.py:5-47`
-- `tests/test_rust_core_parity.py:16-39,1617-2295`
-- `tests/test_institutional_short_dte.py:9,192-244,18624-19210`
-
-## Key Audit Focus
-- `RUST-LOW-01`: non-finite, ULP-stalled, and unsorted CSR guards in `store.rs` and `gex.rs`.
-- `RUST-LOW-02`: 9+1 committed parity regressions plus `years_to_expiry` finiteness guard in `pricing.py`.
-- `W11-LOW-01`: same-session RTH `paired_spot`/`paired_vwap` guard in `runner.py`.
-- `W11-LOW-02`: Wave 11 orthogonal regressions in `test_institutional_short_dte.py`.
-- Test infra: `pytest-xdist` `-n 6 --dist=worksteal` with in-process `pytest.main` `-n 0` hook (`conftest.py`), and `0`-ULP vectorized `_make_rth_bars`.
+- Status: GATE A PASS (stopped before Gate B / commit)
+- Baseline Commit: `241c86f`
+- Scope: Zero-Copy CSR Selection & `RUNNER_LOCK`, Batched `1m` Intrabar Window Marking, `RustSyntheticChainGenerator` for `CausalSyntheticChainAdapter`
+- `GATE_A_HASH`: `0A67098BDDD64A271FE949CE5550C7DB2197894717787627183F11E81E87861F` (`FILES=45`)
+- `RUST_CRATE_HASH`: `29B2A37BC620764D88642A8CA9F94B103A7FEEFF24CD12B016EB916D2F359188` (`RUST_FILES=12`)
+- `cargo test`: `21 passed; 0 failed; 0 ignored` (doc-tests `0 passed; 0 failed`)
+- `ruff check --no-cache .`: `All checks passed!`
+- `basedpyright`: `0 errors, 0 warnings, 0 notes`
+- Inline suppressions (`noqa`/`type: ignore`/`pyright: ignore`): `0` across `44` `.py` files
+- `pytest -v`: `194 passed, 18 warnings in 85.23s` (`-n 6 --dist=worksteal`)
+- `PYTEST_WALL_CLOCK_SEC`: `86.38` (`3.12x` speedup vs prior `269.49s`)
+- Modified files: `rth_backtest/_rust_bridge.py`, `rth_backtest/options/chain_store.py`, `rth_backtest/strategies/institutional_short_dte/runner.py`, `rust/rth_rust_core/src/dte.rs`, `rust/rth_rust_core/src/lib.rs`, `rust/rth_rust_core/src/store.rs`, `tests/test_rust_core_parity.py`
+- Added files: `rust/rth_rust_core/src/selection.rs`, `rust/rth_rust_core/src/synthetic.rs`
+- Guardrails: `outputs/canonical_tier13_short_dte.json` untouched; no `git commit` or `git push` run.

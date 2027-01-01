@@ -18,8 +18,13 @@ from numpy.lib.format import open_memmap
 
 from rth_backtest._rust_bridge import (
     ExtractEmInputsTuple,
+    Mark1mWindowTuple,
     MarkPositionTuple,
+    RustContractSelectionResultProtocol,
     RustCsrChainStoreProtocol,
+    RustGexResultProtocol,
+    RustSyntheticChainGeneratorProtocol,
+    SyntheticLegTuple,
     get_rust_core,
     is_rust_enabled,
 )
@@ -40,8 +45,22 @@ from rth_backtest.options.pricing import (
 )
 
 if TYPE_CHECKING:
-    from rth_backtest.strategies.institutional_short_dte.config import Layer1Config
-    from rth_backtest.strategies.institutional_short_dte.regime import GexRegimeState
+    from rth_backtest.strategies.institutional_short_dte.config import (
+        DteTierName,
+        InstitutionalOptionsConfig,
+        Layer1Config,
+        RiskLimitsConfig,
+    )
+    from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+        OpenOptionPosition,
+        RunnerLockOrder,
+        SelectedOptionPlan,
+    )
+    from rth_backtest.strategies.institutional_short_dte.regime import (
+        CalendarGateState,
+        GexRegimeState,
+    )
+    from rth_backtest.strategies.institutional_short_dte.signals import TradeDirection
 
 
 def _format_occ_symbol(underlying: str, expiration: date, right: OptionRight, strike: float) -> str:
@@ -222,6 +241,386 @@ class OptionChainPort(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class _SelectionDispatch:
+    tier_name: DteTierName
+    exec_sym: str
+    max_hold_minutes: int
+    params: tuple[
+        bool,
+        bool,
+        bool,
+        bool,
+        int | None,
+        int,
+        int,
+        float,
+        float,
+        int,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        int,
+        float,
+        float,
+        float | None,
+        bool,
+        bool,
+        float | None,
+        bool,
+        bool,
+        float,
+        float,
+        float,
+        float,
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+    ]
+
+
+def _resolve_selection_dispatch(
+    symbol: str,
+    direction: TradeDirection,
+    config: InstitutionalOptionsConfig,
+    *,
+    dte_tier: DteTierName | None,
+    calendar_gate: CalendarGateState | None,
+    vix_value: float | None,
+    entry_iv_rank: float | None,
+    atm_iv: float | None,
+    target_t2: float | None,
+) -> _SelectionDispatch:
+    from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+        resolve_execution_symbol,
+    )
+
+    l3 = config.layer3
+    risk = config.risk
+    use_credit_spread = False
+    force_debit_spread = False
+    reject_credit_iv_below_min = False
+    tier_name: DteTierName = dte_tier or l3.default_dte_tier
+
+    if direction == "CALL":
+        tier_name = dte_tier or l3.call_dte_tier_override or l3.default_dte_tier
+        mode = l3.call_structure_mode
+        if mode == "ALWAYS_DEBIT_SPREAD":
+            force_debit_spread = True
+        elif mode == "BULL_PUT_CREDIT_SPREAD":
+            tier_name = (
+                dte_tier
+                or l3.credit_dte_tier_override
+                or l3.call_dte_tier_override
+                or l3.default_dte_tier
+            )
+            use_credit_spread = True
+        elif mode in ("CREDIT_HIGH_IV_DEBIT_LOW_IV", "CREDIT_HIGH_IV_ONLY"):
+            use_credit = (
+                vix_value is not None
+                and math.isfinite(vix_value)
+                and vix_value >= l3.bull_credit_min_vix
+            ) or (
+                l3.bull_credit_min_iv_rank is not None
+                and entry_iv_rank is not None
+                and math.isfinite(entry_iv_rank)
+                and entry_iv_rank >= l3.bull_credit_min_iv_rank
+            )
+            if use_credit:
+                tier_name = (
+                    dte_tier
+                    or l3.credit_dte_tier_override
+                    or l3.call_dte_tier_override
+                    or l3.default_dte_tier
+                )
+                use_credit_spread = True
+            elif mode == "CREDIT_HIGH_IV_ONLY":
+                reject_credit_iv_below_min = True
+            else:
+                force_debit_spread = True
+
+    min_allowed_exp: date | None = None
+    if (
+        calendar_gate is not None
+        and calendar_gate.opex_pin_gate_active
+        and calendar_gate.min_allowed_expiration is not None
+    ):
+        min_allowed_exp = calendar_gate.min_allowed_expiration
+        if tier_name in ("0_DTE", "1_2_DTE"):
+            tier_name = "3_5_DTE"
+
+    tier_cfg = l3.contract_tiers[tier_name]
+    exec_sym = resolve_execution_symbol(
+        symbol,
+        config.execution_vehicle,
+        account_equity=config.account_equity,
+        large_account_spx_threshold=l3.large_account_spx_threshold,
+    )
+
+    if direction == "PUT":
+        d_min, d_max = tier_cfg.put_delta_min, tier_cfg.put_delta_max
+        max_hold = tier_cfg.max_hold_minutes_put
+        ds_long = l3.debit_spread_put_long_delta
+        ds_short = l3.debit_spread_put_short_delta
+    else:
+        d_min, d_max = tier_cfg.call_delta_min, tier_cfg.call_delta_max
+        max_hold = tier_cfg.max_hold_minutes_call
+        ds_long = l3.debit_spread_call_long_delta
+        ds_short = l3.debit_spread_call_short_delta
+
+    params = (
+        direction == "CALL",
+        use_credit_spread,
+        force_debit_spread,
+        reject_credit_iv_below_min,
+        min_allowed_exp.toordinal() if min_allowed_exp is not None else None,
+        int(tier_cfg.dte_min),
+        int(tier_cfg.dte_max),
+        float(d_min),
+        float(d_max),
+        int(l3.min_option_open_interest),
+        float(l3.max_option_spread_dollars),
+        float(l3.max_option_spread_pct_of_mid),
+        float(l3.credit_spread_max_leg_spread_dollars),
+        float(l3.credit_spread_max_leg_spread_pct_of_mid),
+        float(l3.credit_spread_put_short_delta[0]),
+        float(l3.credit_spread_put_short_delta[1]),
+        float(l3.spread_width_min_dollars),
+        float(l3.spread_width_max_dollars),
+        float(l3.min_credit_dollars),
+        float(l3.min_credit_to_width_ratio),
+        float(risk.option_tick_size),
+        float(risk.entry_limit_mid_offset),
+        int(risk.contract_multiplier),
+        float(l3.high_iv_rank_threshold),
+        float(l3.high_vix_spread_threshold),
+        (
+            float(l3.high_atm_iv_spread_threshold)
+            if l3.high_atm_iv_spread_threshold is not None
+            else None
+        ),
+        bool(l3.allow_high_iv_call_debit_spread),
+        bool(l3.allow_high_iv_put_debit_spread),
+        (
+            float(l3.debit_spread_max_leg_spread_dollars)
+            if l3.debit_spread_max_leg_spread_dollars is not None
+            else None
+        ),
+        bool(l3.enforce_debit_spread_delta_band),
+        bool(l3.debit_spread_fallback_to_long_option),
+        float(ds_long[0]),
+        float(ds_long[1]),
+        float(ds_short[0]),
+        float(ds_short[1]),
+        float(l3.min_contract_iv_put) if l3.min_contract_iv_put is not None else None,
+        float(vix_value) if vix_value is not None else None,
+        float(entry_iv_rank) if entry_iv_rank is not None else None,
+        float(atm_iv) if atm_iv is not None else None,
+        float(target_t2) if target_t2 is not None else None,
+    )
+    return _SelectionDispatch(
+        tier_name=tier_name,
+        exec_sym=exec_sym,
+        max_hold_minutes=max_hold,
+        params=params,
+    )
+
+
+def _synthetic_leg_to_contract(
+    leg: SyntheticLegTuple,
+    *,
+    as_of_et: pd.Timestamp,
+    underlying: str,
+    spot_price: float,
+) -> OptionContract:
+    (
+        e_ord,
+        d_cal,
+        d_trad,
+        is_c,
+        strike,
+        bid,
+        ask,
+        mid,
+        iv_v,
+        delta_v,
+        gamma_v,
+        theta_v,
+        vega_v,
+        oi,
+        vol,
+        opt_sym,
+    ) = leg
+    return OptionContract(
+        as_of_et=as_of_et,
+        underlying=underlying,
+        spot_price=float(spot_price),
+        option_symbol=opt_sym,
+        expiration=date.fromordinal(e_ord),
+        dte_calendar=d_cal,
+        dte_trading=d_trad,
+        right="C" if is_c else "P",
+        strike=strike,
+        bid=bid,
+        ask=ask,
+        mid=mid,
+        iv=iv_v,
+        delta=delta_v,
+        gamma=gamma_v,
+        theta=theta_v,
+        vega=vega_v,
+        open_interest=oi,
+        volume=vol,
+    )
+
+
+def _build_selected_option_plan(
+    res: RustContractSelectionResultProtocol,
+    dispatch: _SelectionDispatch,
+    direction: TradeDirection,
+    primary_contract: OptionContract,
+    secondary_contract: OptionContract | None,
+) -> tuple[SelectedOptionPlan | None, str]:
+    from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+        SelectedOptionPlan as _SelectedOptionPlan,
+    )
+
+    exp_date = date.fromordinal(res.exp_ord)
+    structure = res.structure
+    if structure == "credit_spread":
+        if secondary_contract is None:
+            return None, "OPTION_CREDIT_SPREAD_FILTER"
+        short_leg_c = primary_contract
+        long_leg_c = secondary_contract
+        spec = OptionPositionSpec(
+            structure="credit_spread",
+            direction="long",
+            legs=(
+                OptionLeg(contract=short_leg_c, side="sell", ratio=1),
+                OptionLeg(contract=long_leg_c, side="buy", ratio=1),
+            ),
+            expiration=exp_date,
+            long_strike=res.long_strike,
+            short_strike=res.short_strike,
+            entry_iv=res.entry_iv,
+            entry_delta=res.entry_delta,
+        )
+        selection_reason = (
+            f"{dispatch.tier_name} Bull Put credit spread "
+            f"{short_leg_c.strike}/{long_leg_c.strike} "
+            f"cr={res.entry_limit_price:.2f}"
+        )
+    elif structure == "debit_spread":
+        if secondary_contract is None:
+            return None, "OPTION_SPREAD_DELTA_BAND_MISSING"
+        long_leg_c = primary_contract
+        short_leg_c = secondary_contract
+        spec = OptionPositionSpec(
+            structure="debit_spread",
+            direction="long" if direction == "CALL" else "short",
+            legs=(
+                OptionLeg(contract=long_leg_c, side="buy", ratio=1),
+                OptionLeg(contract=short_leg_c, side="sell", ratio=1),
+            ),
+            expiration=exp_date,
+            long_strike=res.long_strike,
+            short_strike=res.short_strike,
+            entry_iv=res.entry_iv,
+            entry_delta=res.entry_delta,
+        )
+        selection_reason = (
+            f"High-IV {direction} debit spread "
+            f"{long_leg_c.strike}/{short_leg_c.strike}"
+        )
+    else:
+        chosen = primary_contract
+        spec = OptionPositionSpec(
+            structure="long_option",
+            direction="long" if direction == "CALL" else "short",
+            legs=(OptionLeg(contract=chosen, side="buy", ratio=1),),
+            expiration=exp_date,
+            long_strike=res.long_strike,
+            short_strike=None,
+            entry_iv=res.entry_iv,
+            entry_delta=res.entry_delta,
+        )
+        selection_reason = (
+            f"{dispatch.tier_name} {direction} delta={abs(chosen.delta):.2f} "
+            f"exp={chosen.expiration.isoformat()}"
+        )
+
+    return (
+        _SelectedOptionPlan(
+            execution_symbol=dispatch.exec_sym,
+            position_spec=spec,
+            dte_tier=dispatch.tier_name,
+            dte_calendar=res.dte_calendar,
+            intended_max_hold_minutes=dispatch.max_hold_minutes,
+            entry_limit_price=res.entry_limit_price,
+            max_risk_per_contract_usd=res.max_risk_per_contract_usd,
+            is_spread_substitution=res.is_spread_substitution,
+            selection_reason=selection_reason,
+            dte_trading_sessions=res.dte_trading_sessions,
+        ),
+        "",
+    )
+
+
+def _build_gex_regime_state(
+    res: RustGexResultProtocol,
+    sym: str,
+    ts_et: pd.Timestamp,
+) -> GexRegimeState:
+    from rth_backtest.strategies.institutional_short_dte.regime import (
+        GexRegimeLabel,
+        StrikeGex,
+    )
+    from rth_backtest.strategies.institutional_short_dte.regime import (
+        GexRegimeState as _GexRegimeState,
+    )
+
+    out_ts = _utc_ns_to_et_timestamp(res.matched_ns) if res.matched_ns is not None else ts_et
+    per_strike = tuple(
+        StrikeGex(
+            strike=s[0],
+            call_gex=s[1],
+            put_gex=s[2],
+            net_gex=s[3],
+            call_oi=s[4],
+            put_oi=s[5],
+        )
+        for s in res.per_strike
+    )
+    return _GexRegimeState(
+        as_of_et=out_ts,
+        underlying=sym,
+        spot_price=res.resolved_spot,
+        per_strike=per_strike,
+        total_gex=res.total_gex,
+        intraday_total_gex=res.intraday_total_gex,
+        put_wall=res.put_wall,
+        call_wall=res.call_wall,
+        gamma_flip=res.gamma_flip,
+        regime=cast(GexRegimeLabel, res.regime),
+        sizing_multiplier=res.sizing_mult,
+        used_vix_proxy=res.used_vix_proxy,
+        intraday_put_wall=res.intraday_put_wall,
+        intraday_call_wall=res.intraday_call_wall,
+        intraday_max_pain=res.intraday_max_pain,
+    )
+
+
 class CausalSyntheticChainAdapter:
     """Synthetic Black-Scholes chain generator parameterized by strictly causal HV."""
 
@@ -256,6 +655,30 @@ class CausalSyntheticChainAdapter:
         self.max_iv = float(max_iv)
         self.dte_grid = tuple(sorted({int(d) for d in dte_grid if d >= 0}))
         self.num_strikes_each_side = int(num_strikes_each_side)
+        self._rust_gen: RustSyntheticChainGeneratorProtocol | None = None
+
+    def _get_rust_gen(self) -> RustSyntheticChainGeneratorProtocol | None:
+        if not is_rust_enabled():
+            return None
+        if self._rust_gen is not None:
+            return self._rust_gen
+        core = get_rust_core()
+        if core is None:
+            return None
+        gen = core.RustSyntheticChainGenerator(
+            self.iv_rv_multiplier,
+            self.risk_free_rate,
+            self.dividend_yield,
+            self.min_half_spread,
+            self.spread_pct_of_mid,
+            self.default_rv,
+            self.min_iv,
+            self.max_iv,
+            list(self.dte_grid),
+            self.num_strikes_each_side,
+        )
+        self._rust_gen = gen
+        return gen
 
     def _resolve_iv(self, causal_iv: float | None) -> float:
         rv = (
@@ -297,6 +720,84 @@ class CausalSyntheticChainAdapter:
 
         ts_et = to_et_timestamp(as_of_et)
         sym = underlying.strip().upper()
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            cols = rust_gen.synthesize_columns_at_ns(
+                sym,
+                _timestamp_to_utc_ns(ts_et),
+                float(spot_price),
+                float(causal_iv) if causal_iv is not None else None,
+                int(min_dte),
+                int(max_dte),
+            )
+            sp_f = float(spot_price)
+            date_from_ord = date.fromordinal
+            contracts_rs = tuple(
+                OptionContract(
+                    as_of_et=ts_et,
+                    underlying=sym,
+                    spot_price=sp_f,
+                    option_symbol=opt_sym,
+                    expiration=date_from_ord(e_ord),
+                    dte_calendar=d_cal,
+                    dte_trading=d_trad,
+                    right="C" if is_c == 1 else "P",
+                    strike=k,
+                    bid=b,
+                    ask=a,
+                    mid=m,
+                    iv=iv_v,
+                    delta=dlt,
+                    gamma=gam,
+                    theta=th,
+                    vega=vg,
+                    open_interest=oi,
+                    volume=vol,
+                )
+                for (
+                    e_ord,
+                    d_cal,
+                    d_trad,
+                    is_c,
+                    k,
+                    b,
+                    a,
+                    m,
+                    iv_v,
+                    dlt,
+                    gam,
+                    th,
+                    vg,
+                    oi,
+                    vol,
+                    opt_sym,
+                ) in zip(
+                    cols.exp_ord,
+                    cols.dte_calendar,
+                    cols.dte_trading,
+                    cols.is_call,
+                    cols.strike,
+                    cols.bid,
+                    cols.ask,
+                    cols.mid,
+                    cols.iv,
+                    cols.delta,
+                    cols.gamma,
+                    cols.theta,
+                    cols.vega,
+                    cols.open_interest,
+                    cols.volume,
+                    cols.option_symbol,
+                    strict=True,
+                )
+            )
+            return OptionChainSnapshot(
+                as_of_et=ts_et,
+                underlying=sym,
+                spot_price=sp_f,
+                contracts=contracts_rs,
+            )
+
         iv = self._resolve_iv(causal_iv)
         expirations = self._build_expirations(ts_et, min_dte, max_dte)
         if not expirations:
@@ -386,6 +887,545 @@ class CausalSyntheticChainAdapter:
             spot_price=float(spot_price),
             contracts=tuple(contracts),
         )
+
+    def compute_gex_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        *,
+        causal_iv: float | None = None,
+        config: Layer1Config | None = None,
+        vix_value: float | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> GexRegimeState:
+        """Compute ``GexRegimeState`` via Rust synthetic generator with Python fallback."""
+        from rth_backtest.strategies.institutional_short_dte.config import Layer1Config as _L1Cfg
+        from rth_backtest.strategies.institutional_short_dte.regime import compute_gex_profile
+
+        cfg = config or _L1Cfg()
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            res = rust_gen.compute_gex_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                float(spot_price),
+                float(causal_iv) if causal_iv is not None else None,
+                int(min_dte),
+                int(max_dte),
+                int(cfg.gex_dte_min),
+                int(cfg.gex_dte_max),
+                int(cfg.gex_intraday_dte_max),
+                float(cfg.dealer_sign_convention),
+                float(cfg.gamma_flip_span_pct),
+                float(cfg.gamma_flip_grid_step),
+                float(cfg.risk_free_rate),
+                float(cfg.dividend_yield),
+                float(cfg.positive_gex_sizing_mult),
+                float(vix_value) if vix_value is not None else None,
+                float(cfg.vix_negative_gex_threshold),
+                float(cfg.vix_positive_gex_threshold),
+            )
+            return _build_gex_regime_state(res, sym, ts_et)
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, causal_iv=causal_iv, min_dte=min_dte, max_dte=max_dte
+        )
+        return compute_gex_profile(snap, config=cfg, vix_value=vix_value)
+
+    def extract_em_inputs_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        fallback_iv: float,
+        *,
+        causal_iv: float | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> ExtractEmInputsTuple:
+        """Extract ``(has_contracts, atm_iv, straddle_1d_mid)`` via Rust synthetic generator."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        eff_causal_iv = fallback_iv if causal_iv is None else causal_iv
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            return rust_gen.extract_em_inputs_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                float(spot_price),
+                float(eff_causal_iv) if eff_causal_iv is not None else None,
+                float(fallback_iv),
+                int(min_dte),
+                int(max_dte),
+            )
+
+        from rth_backtest.strategies.institutional_short_dte.runner import (
+            _extract_chain_em_inputs,
+        )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, causal_iv=eff_causal_iv, min_dte=min_dte, max_dte=max_dte
+        )
+        em_iv, straddle_map = _extract_chain_em_inputs(snap, spot_price, fallback_iv)
+        straddle_1d = straddle_map.get(1.0) if straddle_map is not None else None
+        return (bool(snap.contracts), em_iv, straddle_1d)
+
+    def compute_iv_term_ratio_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        *,
+        causal_iv: float | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> float | None:
+        """Compute ATM IV term ratio via Rust synthetic generator with Python fallback."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            return rust_gen.compute_iv_term_ratio_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                float(spot_price),
+                float(causal_iv) if causal_iv is not None else None,
+                int(min_dte),
+                int(max_dte),
+            )
+
+        from rth_backtest.strategies.institutional_short_dte.regime import (
+            compute_chain_iv_term_ratio,
+        )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, causal_iv=causal_iv, min_dte=min_dte, max_dte=max_dte
+        )
+        return compute_chain_iv_term_ratio(snap)
+
+    def mark_position_direct_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        *,
+        right: OptionRight,
+        expiration: date,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        spot_price: float,
+        causal_iv: float | None = None,
+    ) -> tuple[float, float, float]:
+        """Direct O(1) synthetic BS mark matching empty-chain ``_mark_position_quotes``."""
+        del underlying
+        ts_et = to_et_timestamp(as_of_et)
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            return rust_gen.mark_position_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                right == "C",
+                expiration.toordinal(),
+                float(long_strike),
+                float(short_strike) if short_strike is not None else None,
+                bool(is_credit_spread),
+                float(spot_price),
+                float(causal_iv) if causal_iv is not None else None,
+            )
+
+        t_rem = years_to_expiry(ts_et, expiration)
+        iv = self._resolve_iv(causal_iv)
+
+        def _reprice(strike_px: float, iv_fb: float) -> tuple[float, float, float, float]:
+            iv_use = iv_fb if (math.isfinite(iv_fb) and iv_fb > 0.0) else 0.25
+            m = bs_price(
+                spot_price,
+                strike_px,
+                t_rem,
+                self.risk_free_rate,
+                iv_use,
+                right,
+                dividend_yield=self.dividend_yield,
+            )
+            hs = (
+                max(self.min_half_spread, self.spread_pct_of_mid * m)
+                if (t_rem > 0.0 and m > 0.0)
+                else 0.0
+            )
+            return m, max(0.0, m - hs), m + hs, iv_use
+
+        long_mid, long_bid, _, long_iv = _reprice(long_strike, iv)
+        if short_strike is None:
+            return (long_mid, long_bid, long_iv)
+        short_mid, _, short_ask, short_iv_cur = _reprice(short_strike, long_iv)
+        if is_credit_spread:
+            width = abs(short_strike - long_strike)
+            close_mid = min(width, max(0.0, short_mid - long_mid))
+            close_ask = min(width, max(close_mid, short_ask - long_bid))
+            return (close_mid, close_ask, short_iv_cur)
+        return (max(0.0, long_mid - short_mid), max(0.0, long_bid - short_ask), long_iv)
+
+    def mark_position_1m_window_fast(
+        self,
+        underlying: str,
+        close_ts_et_seq: Sequence[pd.Timestamp],
+        close_ts_ns_seq: Sequence[int],
+        adverse_spots: Sequence[float],
+        *,
+        right: OptionRight,
+        expiration: date,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        causal_iv: float | None = None,
+    ) -> list[Mark1mWindowTuple]:
+        """Batch synthetic BS marks across a 1m window with Python fallback."""
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            return rust_gen.mark_position_1m_window_at_ns(
+                [int(v) for v in close_ts_ns_seq],
+                [float(v) for v in adverse_spots],
+                right == "C",
+                expiration.toordinal(),
+                float(long_strike),
+                float(short_strike) if short_strike is not None else None,
+                bool(is_credit_spread),
+                float(causal_iv) if causal_iv is not None else None,
+            )
+
+        out: list[Mark1mWindowTuple] = []
+        for k, (ts_item, spot_px) in enumerate(zip(close_ts_et_seq, adverse_spots, strict=True)):
+            m, b, iv_v = self.mark_position_direct_fast(
+                underlying,
+                ts_item,
+                right=right,
+                expiration=expiration,
+                long_strike=long_strike,
+                short_strike=short_strike,
+                is_credit_spread=is_credit_spread,
+                spot_price=float(spot_px),
+                causal_iv=causal_iv,
+            )
+            out.append((k, m, b, iv_v))
+        return out
+
+    def mark_position_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        *,
+        right: OptionRight,
+        expiration: date,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        spot_price: float,
+        causal_iv: float | None = None,
+        entry_iv: float = 0.25,
+        short_entry_iv: float | None = None,
+        risk_free_rate: float = 0.045,
+        dividend_yield: float = 0.0,
+        min_half_spread: float = 0.01,
+        spread_pct_of_mid: float = 0.002,
+        use_calendar_time: bool = False,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> MarkPositionTuple:
+        """Mark an option leg/spread on the synthetic chain grid with BS fallback."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            return rust_gen.mark_position_chain_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                int(min_dte),
+                int(max_dte),
+                right == "C",
+                expiration.toordinal(),
+                float(long_strike),
+                float(short_strike) if short_strike is not None else None,
+                bool(is_credit_spread),
+                float(spot_price),
+                float(causal_iv) if causal_iv is not None else None,
+                float(entry_iv),
+                float(short_entry_iv) if short_entry_iv is not None else None,
+                float(risk_free_rate),
+                float(dividend_yield),
+                float(min_half_spread),
+                float(spread_pct_of_mid),
+                bool(use_calendar_time),
+            )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, causal_iv=causal_iv, min_dte=min_dte, max_dte=max_dte
+        )
+        t_rem = (
+            calendar_years_to_expiry(ts_et, expiration)
+            if use_calendar_time
+            else years_to_expiry(ts_et, expiration)
+        )
+
+        def _valid_q(c: OptionContract | None) -> bool:
+            return (
+                c is not None
+                and math.isfinite(c.bid)
+                and math.isfinite(c.ask)
+                and math.isfinite(c.mid)
+                and c.bid >= 0.0
+                and c.ask > 0.0
+                and c.mid > 0.0
+                and c.ask >= c.bid
+            )
+
+        def _reprice(strike_px: float, iv_fb: float) -> tuple[float, float, float, float]:
+            iv_use = iv_fb if (math.isfinite(iv_fb) and iv_fb > 0.0) else 0.25
+            m = bs_price(
+                spot_price,
+                strike_px,
+                t_rem,
+                risk_free_rate,
+                iv_use,
+                right,
+                dividend_yield=dividend_yield,
+            )
+            hs = max(min_half_spread, spread_pct_of_mid * m) if (t_rem > 0.0 and m > 0.0) else 0.0
+            return m, max(0.0, m - hs), m + hs, iv_use
+
+        long_c = snap.find_contract(right, long_strike, expiration)
+        if long_c is not None and _valid_q(long_c):
+            long_mid, long_bid = long_c.mid, long_c.bid
+            long_iv = long_c.iv if (math.isfinite(long_c.iv) and long_c.iv > 0.0) else entry_iv
+            long_valid, long_raw_iv, long_hs = True, long_c.iv, long_c.half_spread
+        else:
+            long_mid, long_bid, _, long_iv = _reprice(long_strike, entry_iv)
+            long_valid, long_raw_iv, long_hs = False, 0.0, 0.0
+
+        if short_strike is None:
+            return (long_mid, long_bid, long_iv, long_valid, long_raw_iv, long_hs, False, 0.0, 0.0)
+
+        short_iv_fb = (
+            short_entry_iv
+            if (
+                short_entry_iv is not None
+                and math.isfinite(short_entry_iv)
+                and short_entry_iv > 0.0
+            )
+            else long_iv
+        )
+        short_c = snap.find_contract(right, short_strike, expiration)
+        if short_c is not None and _valid_q(short_c):
+            short_mid, short_ask = short_c.mid, short_c.ask
+            short_iv_cur = (
+                short_c.iv
+                if (math.isfinite(short_c.iv) and short_c.iv > 0.0)
+                else short_iv_fb
+            )
+            short_valid, short_raw_iv, short_hs = True, short_c.iv, short_c.half_spread
+        else:
+            short_mid, _, short_ask, short_iv_cur = _reprice(short_strike, short_iv_fb)
+            short_valid, short_raw_iv, short_hs = False, 0.0, 0.0
+
+        if is_credit_spread:
+            width = abs(short_strike - long_strike)
+            close_mid = min(width, max(0.0, short_mid - long_mid))
+            close_ask = min(width, max(close_mid, short_ask - long_bid))
+            return (
+                close_mid,
+                close_ask,
+                short_iv_cur,
+                long_valid,
+                long_raw_iv,
+                long_hs,
+                short_valid,
+                short_raw_iv,
+                short_hs,
+            )
+        return (
+            max(0.0, long_mid - short_mid),
+            max(0.0, long_bid - short_ask),
+            long_iv,
+            long_valid,
+            long_raw_iv,
+            long_hs,
+            short_valid,
+            short_raw_iv,
+            short_hs,
+        )
+
+    def select_option_contract_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        *,
+        direction: TradeDirection,
+        config: InstitutionalOptionsConfig,
+        causal_iv: float | None = None,
+        dte_tier: DteTierName | None = None,
+        calendar_gate: CalendarGateState | None = None,
+        vix_value: float | None = None,
+        entry_iv_rank: float | None = None,
+        atm_iv: float | None = None,
+        target_t2: float | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> tuple[SelectedOptionPlan | None, str]:
+        """Select option contract via Rust synthetic generator without materializing chain."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            dispatch = _resolve_selection_dispatch(
+                sym,
+                direction,
+                config,
+                dte_tier=dte_tier,
+                calendar_gate=calendar_gate,
+                vix_value=vix_value,
+                entry_iv_rank=entry_iv_rank,
+                atm_iv=atm_iv,
+                target_t2=target_t2,
+            )
+            res = rust_gen.select_contract_at_ns(
+                sym,
+                _timestamp_to_utc_ns(ts_et),
+                float(spot_price),
+                float(causal_iv) if causal_iv is not None else None,
+                int(min_dte),
+                int(max_dte),
+                *dispatch.params,
+            )
+            if not res.accepted or res.primary_leg is None:
+                return None, res.reject_reason
+            primary_c = _synthetic_leg_to_contract(
+                res.primary_leg, as_of_et=ts_et, underlying=sym, spot_price=res.resolved_spot
+            )
+            secondary_c = (
+                _synthetic_leg_to_contract(
+                    res.secondary_leg,
+                    as_of_et=ts_et,
+                    underlying=sym,
+                    spot_price=res.resolved_spot,
+                )
+                if res.secondary_leg is not None
+                else None
+            )
+            return _build_selected_option_plan(res, dispatch, direction, primary_c, secondary_c)
+
+        from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+            select_option_contract_with_reason,
+        )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, causal_iv=causal_iv, min_dte=min_dte, max_dte=max_dte
+        )
+        return select_option_contract_with_reason(
+            symbol=sym,
+            direction=direction,
+            chain=snap,
+            config=config,
+            dte_tier=dte_tier,
+            calendar_gate=calendar_gate,
+            vix_value=vix_value,
+            entry_iv_rank=entry_iv_rank,
+            atm_iv=atm_iv,
+            target_t2=target_t2,
+        )
+
+    def find_runner_lock_short_fast(
+        self,
+        position: OpenOptionPosition,
+        *,
+        current_long_mark: float,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        causal_iv: float | None = None,
+        config: RiskLimitsConfig | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> tuple[RunnerLockOrder | None, float | None]:
+        """Find best outer short leg for ``RUNNER_LOCK`` via Rust synthetic generator."""
+        from rth_backtest.strategies.institutional_short_dte.config import (
+            RiskLimitsConfig as _RiskLimitsConfig,
+        )
+        from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+            RunnerLockOrder as _RunnerLockOrder,
+        )
+        from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+            evaluate_free_spread_runner_lock,
+        )
+
+        cfg = config or _RiskLimitsConfig()
+        if (
+            position.runner_lock_active
+            or position.short_strike is not None
+            or position.remaining_contracts < 1
+            or position.entry_fill_price <= 0.0
+        ):
+            return None, None
+        gain_pct = (current_long_mark - position.entry_fill_price) / position.entry_fill_price
+        req_gain = (
+            cfg.runner_lock_put_gain_pct
+            if position.direction == "PUT"
+            else cfg.runner_lock_call_gain_pct
+        )
+        if gain_pct < req_gain:
+            return None, None
+
+        ts_et = to_et_timestamp(as_of_et)
+        rust_gen = self._get_rust_gen()
+        if rust_gen is not None:
+            hit = rust_gen.find_runner_lock_short_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                float(spot_price),
+                float(causal_iv) if causal_iv is not None else None,
+                int(min_dte),
+                int(max_dte),
+                position.expiration.toordinal(),
+                position.right == "C",
+                float(position.long_strike),
+                float(position.entry_fill_price),
+                float(cfg.runner_lock_min_width),
+                float(cfg.runner_lock_max_width),
+                int(cfg.runner_lock_min_open_interest),
+                float(cfg.runner_lock_max_spread_dollars),
+                float(cfg.runner_lock_max_spread_pct_of_mid),
+            )
+            if hit is None:
+                return None, None
+            short_strike, short_bid, short_iv = hit
+            order = _RunnerLockOrder(
+                action="SELL_TO_OPEN",
+                underlying=position.symbol,
+                expiration=position.expiration,
+                right=position.right,
+                long_strike=position.long_strike,
+                short_strike=short_strike,
+                contracts=position.remaining_contracts,
+                short_leg_bid=short_bid,
+                original_entry_fill_price=position.entry_fill_price,
+                net_locked_cost_basis=position.entry_fill_price - short_bid,
+            )
+            return order, short_iv
+
+        snap = self.get_chain(
+            position.symbol,
+            ts_et,
+            spot_price,
+            causal_iv=causal_iv,
+            min_dte=min_dte,
+            max_dte=max_dte,
+        )
+        order = evaluate_free_spread_runner_lock(
+            position,
+            current_long_mark=current_long_mark,
+            chain=snap,
+            config=cfg,
+        )
+        if order is None:
+            return None, None
+        short_c = snap.find_contract(position.right, order.short_strike, position.expiration)
+        return order, (short_c.iv if short_c is not None else None)
 
 
 def _coerce_date(val: object) -> date:
@@ -721,6 +1761,7 @@ class _ColumnarChainStore:
             if self.custom_dte_trading is not None
             else None
         )
+        delta_arr = np.ascontiguousarray(self.delta, dtype=np.float64)
         store = core.RustCsrChainStore.from_buffers(
             np.ascontiguousarray(self.ts_ns, dtype=np.int64),
             np.ascontiguousarray(self.indptr, dtype=np.int64),
@@ -736,9 +1777,64 @@ class _ColumnarChainStore:
             np.ascontiguousarray(self.open_interest, dtype=np.int32),
             cust_cal,
             cust_trad,
+            delta_arr,
         )
         self._rust_store = store
         return store
+
+    def materialize_row(
+        self,
+        row_idx: int,
+        ts_et: pd.Timestamp,
+        spot_price: float,
+    ) -> OptionContract:
+        """Materialize a single ``OptionContract`` at ``row_idx`` in O(1)."""
+        e_ord = int(self.exp_ord[row_idx])
+        exp_date = date.fromordinal(e_ord)
+        cur_ord = ts_et.date().toordinal()
+        cal_dte = (
+            int(self.custom_dte_calendar[row_idx])
+            if self.custom_dte_calendar is not None
+            else (e_ord - cur_ord)
+        )
+        trad_dte = (
+            float(self.custom_dte_trading[row_idx])
+            if self.custom_dte_trading is not None
+            else trading_days_to_expiry(ts_et, exp_date)
+        )
+        right: OptionRight = "C" if int(self.is_call[row_idx]) == 1 else "P"
+        strike_val = float(self.strike[row_idx])
+        sym = self.symbol
+        if self.option_symbol_codes is not None and self.option_symbol_table is not None:
+            code = int(self.option_symbol_codes[row_idx])
+            opt_sym = (
+                self.option_symbol_table[code]
+                if code >= 0
+                else _format_occ_symbol(sym, exp_date, right, strike_val)
+            )
+        else:
+            opt_sym = _format_occ_symbol(sym, exp_date, right, strike_val)
+        return OptionContract(
+            as_of_et=ts_et,
+            underlying=sym,
+            spot_price=float(spot_price),
+            option_symbol=opt_sym,
+            expiration=exp_date,
+            dte_calendar=cal_dte,
+            dte_trading=trad_dte,
+            right=right,
+            strike=strike_val,
+            bid=float(self.bid[row_idx]),
+            ask=float(self.ask[row_idx]),
+            mid=float(self.mid[row_idx]),
+            iv=float(self.iv[row_idx]),
+            delta=float(self.delta[row_idx]),
+            gamma=float(self.gamma[row_idx]),
+            theta=float(self.theta[row_idx]),
+            vega=float(self.vega[row_idx]),
+            open_interest=int(self.open_interest[row_idx]),
+            volume=int(self.volume[row_idx]),
+        )
 
     def clear_materialized_cache(self) -> None:
         """Release cached Python snapshot objects while preserving underlying arrays/memmaps."""
@@ -2424,14 +3520,7 @@ class HistoricalChainFileAdapter:
     ) -> GexRegimeState:
         """Compute ``GexRegimeState`` via Rust CSR store with Python fallback."""
         from rth_backtest.strategies.institutional_short_dte.config import Layer1Config as _L1Cfg
-        from rth_backtest.strategies.institutional_short_dte.regime import (
-            GexRegimeLabel,
-            StrikeGex,
-            compute_gex_profile,
-        )
-        from rth_backtest.strategies.institutional_short_dte.regime import (
-            GexRegimeState as _GexRegimeState,
-        )
+        from rth_backtest.strategies.institutional_short_dte.regime import compute_gex_profile
 
         cfg = config or _L1Cfg()
         ts_et = to_et_timestamp(as_of_et)
@@ -2459,44 +3548,317 @@ class HistoricalChainFileAdapter:
                 float(cfg.vix_negative_gex_threshold),
                 float(cfg.vix_positive_gex_threshold),
             )
-            out_ts = (
-                _utc_ns_to_et_timestamp(res.matched_ns)
-                if res.matched_ns is not None
-                else ts_et
-            )
-            per_strike = tuple(
-                StrikeGex(
-                    strike=s[0],
-                    call_gex=s[1],
-                    put_gex=s[2],
-                    net_gex=s[3],
-                    call_oi=s[4],
-                    put_oi=s[5],
-                )
-                for s in res.per_strike
-            )
-            return _GexRegimeState(
-                as_of_et=out_ts,
-                underlying=sym,
-                spot_price=res.resolved_spot,
-                per_strike=per_strike,
-                total_gex=res.total_gex,
-                intraday_total_gex=res.intraday_total_gex,
-                put_wall=res.put_wall,
-                call_wall=res.call_wall,
-                gamma_flip=res.gamma_flip,
-                regime=cast(GexRegimeLabel, res.regime),
-                sizing_multiplier=res.sizing_mult,
-                used_vix_proxy=res.used_vix_proxy,
-                intraday_put_wall=res.intraday_put_wall,
-                intraday_call_wall=res.intraday_call_wall,
-                intraday_max_pain=res.intraday_max_pain,
-            )
+            return _build_gex_regime_state(res, sym, ts_et)
 
         snap = self.get_chain(
             sym, ts_et, spot_price, min_dte=min_dte, max_dte=max_dte
         )
         return compute_gex_profile(snap, config=cfg, vix_value=vix_value)
+
+    def mark_position_1m_window_fast(
+        self,
+        underlying: str,
+        close_ts_et_seq: Sequence[pd.Timestamp],
+        close_ts_ns_seq: Sequence[int],
+        adverse_spots: Sequence[float],
+        *,
+        right: OptionRight,
+        expiration: date,
+        long_strike: float,
+        short_strike: float | None,
+        is_credit_spread: bool,
+        entry_iv: float,
+        short_entry_iv: float | None = None,
+        risk_free_rate: float = 0.045,
+        dividend_yield: float = 0.0,
+        min_half_spread: float = 0.01,
+        spread_pct_of_mid: float = 0.002,
+        use_calendar_time: bool = True,
+        min_dte: int = 0,
+        max_dte: int = 14,
+        allow_bs_reprice_fallback: bool = False,
+    ) -> list[Mark1mWindowTuple]:
+        """Batch exact-timestamp marks across a 1m window via Rust CSR store."""
+        sym = underlying.strip().upper()
+        store = self._get_store(sym)
+        rust_store = store._get_rust_store()
+        if rust_store is not None:
+            return rust_store.mark_position_1m_window_at_ns(
+                [int(v) for v in close_ts_ns_seq],
+                [float(v) for v in adverse_spots],
+                self.same_session_only,
+                self.max_staleness_minutes,
+                int(min_dte),
+                int(max_dte),
+                right == "C",
+                expiration.toordinal(),
+                float(long_strike),
+                float(short_strike) if short_strike is not None else None,
+                bool(is_credit_spread),
+                float(entry_iv),
+                float(short_entry_iv) if short_entry_iv is not None else None,
+                float(risk_free_rate),
+                float(dividend_yield),
+                float(min_half_spread),
+                float(spread_pct_of_mid),
+                bool(use_calendar_time),
+                bool(allow_bs_reprice_fallback),
+            )
+
+        out: list[Mark1mWindowTuple] = []
+        for k, (ts_item, spot_raw) in enumerate(zip(close_ts_et_seq, adverse_spots, strict=True)):
+            spot_px = float(spot_raw)
+            hit = self.mark_position_fast(
+                sym,
+                ts_item,
+                right=right,
+                expiration=expiration,
+                long_strike=long_strike,
+                short_strike=short_strike,
+                is_credit_spread=is_credit_spread,
+                spot_price=spot_px,
+                entry_iv=entry_iv,
+                short_entry_iv=short_entry_iv,
+                risk_free_rate=risk_free_rate,
+                dividend_yield=dividend_yield,
+                min_half_spread=min_half_spread,
+                spread_pct_of_mid=spread_pct_of_mid,
+                use_calendar_time=use_calendar_time,
+                min_dte=min_dte,
+                max_dte=max_dte,
+                require_exact_snapshot_ts=True,
+            )
+            if hit is not None:
+                out.append((k, hit[0], hit[1], hit[2]))
+            elif allow_bs_reprice_fallback:
+                ts_et = to_et_timestamp(ts_item)
+                t_rem = (
+                    calendar_years_to_expiry(ts_et, expiration)
+                    if use_calendar_time
+                    else years_to_expiry(ts_et, expiration)
+                )
+
+                def _reprice(
+                    strike_px: float,
+                    iv_fb: float,
+                    _spot: float = spot_px,
+                    _t_rem: float = t_rem,
+                ) -> tuple[float, float, float, float]:
+                    iv_use = iv_fb if (math.isfinite(iv_fb) and iv_fb > 0.0) else 0.25
+                    m = bs_price(
+                        _spot,
+                        strike_px,
+                        _t_rem,
+                        risk_free_rate,
+                        iv_use,
+                        right,
+                        dividend_yield=dividend_yield,
+                    )
+                    hs = (
+                        max(min_half_spread, spread_pct_of_mid * m)
+                        if (_t_rem > 0.0 and m > 0.0)
+                        else 0.0
+                    )
+                    return m, max(0.0, m - hs), m + hs, iv_use
+
+                long_mid, long_bid, _, long_iv = _reprice(long_strike, entry_iv)
+                if short_strike is None:
+                    out.append((k, long_mid, long_bid, long_iv))
+                else:
+                    short_iv_fb = (
+                        short_entry_iv
+                        if (
+                            short_entry_iv is not None
+                            and math.isfinite(short_entry_iv)
+                            and short_entry_iv > 0.0
+                        )
+                        else long_iv
+                    )
+                    short_mid, _, short_ask, short_iv_cur = _reprice(short_strike, short_iv_fb)
+                    if is_credit_spread:
+                        width = abs(short_strike - long_strike)
+                        close_mid = min(width, max(0.0, short_mid - long_mid))
+                        close_ask = min(width, max(close_mid, short_ask - long_bid))
+                        out.append((k, close_mid, close_ask, short_iv_cur))
+                    else:
+                        out.append(
+                            (
+                                k,
+                                max(0.0, long_mid - short_mid),
+                                max(0.0, long_bid - short_ask),
+                                long_iv,
+                            )
+                        )
+        return out
+
+    def select_option_contract_fast(
+        self,
+        underlying: str,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        *,
+        direction: TradeDirection,
+        config: InstitutionalOptionsConfig,
+        dte_tier: DteTierName | None = None,
+        calendar_gate: CalendarGateState | None = None,
+        vix_value: float | None = None,
+        entry_iv_rank: float | None = None,
+        atm_iv: float | None = None,
+        target_t2: float | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> tuple[SelectedOptionPlan | None, str]:
+        """Select option contract via Rust CSR store without materializing snapshot."""
+        ts_et = to_et_timestamp(as_of_et)
+        sym = underlying.strip().upper()
+        store = self._get_store(sym)
+        rust_store = store._get_rust_store()
+        if rust_store is not None and rust_store.has_delta():
+            dispatch = _resolve_selection_dispatch(
+                sym,
+                direction,
+                config,
+                dte_tier=dte_tier,
+                calendar_gate=calendar_gate,
+                vix_value=vix_value,
+                entry_iv_rank=entry_iv_rank,
+                atm_iv=atm_iv,
+                target_t2=target_t2,
+            )
+            res = rust_store.select_contract_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                self.same_session_only,
+                self.max_staleness_minutes,
+                int(min_dte),
+                int(max_dte),
+                float(spot_price),
+                *dispatch.params,
+            )
+            if not res.accepted:
+                return None, res.reject_reason
+            matched_ts = (
+                _utc_ns_to_et_timestamp(res.matched_ns) if res.matched_ns is not None else ts_et
+            )
+            snap_idx = int(np.searchsorted(store.indptr[1:], res.primary_row_idx, side="right"))
+            contract_spot = float(store.snap_spot[snap_idx])
+            primary_c = store.materialize_row(res.primary_row_idx, matched_ts, contract_spot)
+            secondary_c = (
+                store.materialize_row(res.secondary_row_idx, matched_ts, contract_spot)
+                if res.secondary_row_idx is not None
+                else None
+            )
+            return _build_selected_option_plan(res, dispatch, direction, primary_c, secondary_c)
+
+        from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+            select_option_contract_with_reason,
+        )
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, min_dte=min_dte, max_dte=max_dte
+        )
+        return select_option_contract_with_reason(
+            symbol=sym,
+            direction=direction,
+            chain=snap,
+            config=config,
+            dte_tier=dte_tier,
+            calendar_gate=calendar_gate,
+            vix_value=vix_value,
+            entry_iv_rank=entry_iv_rank,
+            atm_iv=atm_iv,
+            target_t2=target_t2,
+        )
+
+    def find_runner_lock_short_fast(
+        self,
+        position: OpenOptionPosition,
+        *,
+        current_long_mark: float,
+        as_of_et: pd.Timestamp,
+        spot_price: float,
+        config: RiskLimitsConfig | None = None,
+        min_dte: int = 0,
+        max_dte: int = 14,
+    ) -> tuple[RunnerLockOrder | None, float | None]:
+        """Find best outer short leg for ``RUNNER_LOCK`` via Rust CSR store."""
+        from rth_backtest.strategies.institutional_short_dte.config import (
+            RiskLimitsConfig as _RiskLimitsConfig,
+        )
+        from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+            RunnerLockOrder as _RunnerLockOrder,
+        )
+        from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+            evaluate_free_spread_runner_lock,
+        )
+
+        cfg = config or _RiskLimitsConfig()
+        if (
+            position.runner_lock_active
+            or position.short_strike is not None
+            or position.remaining_contracts < 1
+            or position.entry_fill_price <= 0.0
+        ):
+            return None, None
+        gain_pct = (current_long_mark - position.entry_fill_price) / position.entry_fill_price
+        req_gain = (
+            cfg.runner_lock_put_gain_pct
+            if position.direction == "PUT"
+            else cfg.runner_lock_call_gain_pct
+        )
+        if gain_pct < req_gain:
+            return None, None
+
+        ts_et = to_et_timestamp(as_of_et)
+        sym = position.symbol.strip().upper()
+        store = self._get_store(sym)
+        rust_store = store._get_rust_store()
+        if rust_store is not None:
+            hit = rust_store.find_runner_lock_short_at_ns(
+                _timestamp_to_utc_ns(ts_et),
+                self.same_session_only,
+                self.max_staleness_minutes,
+                int(min_dte),
+                int(max_dte),
+                position.expiration.toordinal(),
+                position.right == "C",
+                float(position.long_strike),
+                float(position.entry_fill_price),
+                float(cfg.runner_lock_min_width),
+                float(cfg.runner_lock_max_width),
+                int(cfg.runner_lock_min_open_interest),
+                float(cfg.runner_lock_max_spread_dollars),
+                float(cfg.runner_lock_max_spread_pct_of_mid),
+            )
+            if hit is None:
+                return None, None
+            short_strike, short_bid, short_iv = hit
+            order = _RunnerLockOrder(
+                action="SELL_TO_OPEN",
+                underlying=position.symbol,
+                expiration=position.expiration,
+                right=position.right,
+                long_strike=position.long_strike,
+                short_strike=short_strike,
+                contracts=position.remaining_contracts,
+                short_leg_bid=short_bid,
+                original_entry_fill_price=position.entry_fill_price,
+                net_locked_cost_basis=position.entry_fill_price - short_bid,
+            )
+            return order, short_iv
+
+        snap = self.get_chain(
+            sym, ts_et, spot_price, min_dte=min_dte, max_dte=max_dte
+        )
+        order = evaluate_free_spread_runner_lock(
+            position,
+            current_long_mark=current_long_mark,
+            chain=snap,
+            config=cfg,
+        )
+        if order is None:
+            return None, None
+        short_c = snap.find_contract(position.right, order.short_strike, position.expiration)
+        return order, (short_c.iv if short_c is not None else None)
 
     def compute_iv_term_ratio_fast(
         self,
