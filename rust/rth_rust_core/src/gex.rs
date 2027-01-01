@@ -108,19 +108,39 @@ pub struct GexActiveRow {
 }
 
 fn interpolate_gamma_flip(active: &[GexActiveRow], spot: f64, params: &GexParams) -> Option<f64> {
-    if active.is_empty() || spot <= 0.0 || params.gamma_flip_grid_step <= 0.0 {
+    if active.is_empty()
+        || !spot.is_finite()
+        || spot <= 0.0
+        || !params.gamma_flip_grid_step.is_finite()
+        || params.gamma_flip_grid_step <= 0.0
+        || !params.gamma_flip_span_pct.is_finite()
+        || params.gamma_flip_span_pct < 0.0
+    {
         return None;
     }
     let low_s = 0.5_f64.max(spot * (1.0 - params.gamma_flip_span_pct));
     let high_s = spot * (1.0 + params.gamma_flip_span_pct);
     let step = params.gamma_flip_grid_step;
+    let span_steps = (high_s - low_s) / step;
+    if !low_s.is_finite()
+        || !high_s.is_finite()
+        || high_s < low_s
+        || !span_steps.is_finite()
+        || span_steps > 100_000.0
+    {
+        return None;
+    }
     let sign_conv = params.dealer_sign_convention;
 
     let mut grid: Vec<f64> = Vec::new();
     let mut cur = low_s;
     while cur <= high_s + 1e-9 {
         grid.push(cur);
-        cur += step;
+        let next = cur + step;
+        if next <= cur {
+            break;
+        }
+        cur = next;
     }
     if grid.is_empty() {
         return None;
@@ -214,7 +234,15 @@ pub fn compute_gex_from_active(
     params: &GexParams,
 ) -> RustGexResult {
     let has_gamma_oi = active.iter().any(|c| c.oi > 0 && c.gamma > 0.0);
-    if active.is_empty() || !has_gamma_oi || spot <= 0.0 {
+    if active.is_empty()
+        || !has_gamma_oi
+        || !spot.is_finite()
+        || spot <= 0.0
+        || !params.gamma_flip_grid_step.is_finite()
+        || params.gamma_flip_grid_step <= 0.0
+        || !params.gamma_flip_span_pct.is_finite()
+        || params.gamma_flip_span_pct < 0.0
+    {
         return classify_vix_proxy(Some(matched_ns), spot, params);
     }
 
@@ -488,5 +516,85 @@ mod tests {
         ];
         let ratio = compute_iv_term_ratio_from_rows(&rows, 500.0).expect("ratio");
         assert!((ratio - 1.25).abs() < 1e-12);
+    }
+
+    fn base_params() -> GexParams {
+        GexParams {
+            gex_intraday_dte_max: 1,
+            dealer_sign_convention: 1.0,
+            gamma_flip_span_pct: 0.05,
+            gamma_flip_grid_step: 0.5,
+            risk_free_rate: 0.045,
+            dividend_yield: 0.0,
+            positive_gex_sizing_mult: 0.5,
+            vix_value: Some(22.0),
+            vix_negative_gex_threshold: 20.0,
+            vix_positive_gex_threshold: 16.0,
+        }
+    }
+
+    fn sample_active() -> Vec<GexActiveRow> {
+        vec![
+            GexActiveRow {
+                strike: 500.0,
+                dte_trading: 1.0,
+                exp_ord: 10,
+                is_call: true,
+                iv: 0.24,
+                gamma: 0.05,
+                oi: 1000,
+            },
+            GexActiveRow {
+                strike: 495.0,
+                dte_trading: 1.0,
+                exp_ord: 10,
+                is_call: false,
+                iv: 0.26,
+                gamma: 0.05,
+                oi: 1200,
+            },
+        ]
+    }
+
+    #[test]
+    fn test_gex_non_finite_spot_and_step() {
+        let active = sample_active();
+        for bad_spot in [f64::INFINITY, f64::NAN, 0.0, -500.0] {
+            let p = base_params();
+            assert!(interpolate_gamma_flip(&active, bad_spot, &p).is_none());
+            let r = compute_gex_from_active(100, 9, bad_spot, &active, &p);
+            assert!(r.used_vix_proxy);
+            assert_eq!(r.regime, "NEGATIVE_GEX_PROXY");
+        }
+
+        for bad_step in [f64::INFINITY, f64::NAN, 0.0, -0.5] {
+            let mut p = base_params();
+            p.gamma_flip_grid_step = bad_step;
+            assert!(interpolate_gamma_flip(&active, 500.0, &p).is_none());
+            let r = compute_gex_from_active(100, 9, 500.0, &active, &p);
+            assert!(r.used_vix_proxy);
+        }
+
+        for bad_span in [f64::INFINITY, f64::NAN, -0.05] {
+            let mut p = base_params();
+            p.gamma_flip_span_pct = bad_span;
+            assert!(interpolate_gamma_flip(&active, 500.0, &p).is_none());
+            let r = compute_gex_from_active(100, 9, 500.0, &active, &p);
+            assert!(r.used_vix_proxy);
+        }
+    }
+
+    #[test]
+    fn test_gamma_flip_ulp_stalled_large_spot() {
+        let active = sample_active();
+        let p = base_params();
+        assert!(interpolate_gamma_flip(&active, 1e18, &p).is_none());
+
+        // Single-point / ULP-stalled grid (1 ULP at 1e18 is 128.0 > step 0.5):
+        // must break out of while loop cleanly without hanging or OOM.
+        let mut p_zero_span = base_params();
+        p_zero_span.gamma_flip_span_pct = 0.0;
+        let res = interpolate_gamma_flip(&active, 1e18, &p_zero_span);
+        assert!(res.is_none_or(|v| v.is_finite() && v == 1e18));
     }
 }

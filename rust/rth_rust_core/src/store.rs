@@ -28,7 +28,7 @@ fn has_valid_quote(bid: f64, ask: f64, mid: f64) -> bool {
         && ask >= bid
 }
 
-fn validate_csr_lengths(
+fn validate_csr_lengths_inner(
     ts_ns: &[i64],
     indptr: &[i64],
     snap_spot: &[f64],
@@ -43,20 +43,23 @@ fn validate_csr_lengths(
     open_interest: &[i32],
     custom_dte_calendar: Option<&[i32]>,
     custom_dte_trading: Option<&[f64]>,
-) -> PyResult<Vec<bool>> {
+) -> Result<Vec<bool>, String> {
     let n_snaps = ts_ns.len();
+    if !ts_ns.windows(2).all(|w| w[0] <= w[1]) {
+        return Err("CSR ts_ns must be sorted in non-decreasing order".to_string());
+    }
     if indptr.len() != n_snaps + 1 {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "CSR indptr length mismatch: got {}, expected {}",
             indptr.len(),
             n_snaps + 1
-        )));
+        ));
     }
     if snap_spot.len() != n_snaps {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "snap_spot length mismatch: got {}, expected {n_snaps}",
             snap_spot.len()
-        )));
+        ));
     }
     let n_rows = exp_ord.len();
     if is_call.len() != n_rows
@@ -68,34 +71,28 @@ fn validate_csr_lengths(
         || gamma.len() != n_rows
         || open_interest.len() != n_rows
     {
-        return Err(PyValueError::new_err(
-            "CSR contract column array length mismatch",
-        ));
+        return Err("CSR contract column array length mismatch".to_string());
     }
     if let Some(cal) = custom_dte_calendar {
         if cal.len() != n_rows {
-            return Err(PyValueError::new_err(
-                "custom_dte_calendar length mismatch",
-            ));
+            return Err("custom_dte_calendar length mismatch".to_string());
         }
     }
     if let Some(trad) = custom_dte_trading {
         if trad.len() != n_rows {
-            return Err(PyValueError::new_err(
-                "custom_dte_trading length mismatch",
-            ));
+            return Err("custom_dte_trading length mismatch".to_string());
         }
     }
 
     let mut prev_ptr = indptr[0];
     if prev_ptr < 0 || prev_ptr as usize > n_rows {
-        return Err(PyValueError::new_err("CSR indptr[0] out of bounds"));
+        return Err("CSR indptr[0] out of bounds".to_string());
     }
     for (s_idx, &p) in indptr.iter().enumerate().skip(1) {
         if p < prev_ptr || p as usize > n_rows {
-            return Err(PyValueError::new_err(format!(
+            return Err(format!(
                 "CSR indptr[{s_idx}] invalid ({p}, prev={prev_ptr}, n_rows={n_rows})"
-            )));
+            ));
         }
         prev_ptr = p;
     }
@@ -128,6 +125,42 @@ fn validate_csr_lengths(
     }
 
     Ok(exp_strike_sorted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_csr_lengths(
+    ts_ns: &[i64],
+    indptr: &[i64],
+    snap_spot: &[f64],
+    exp_ord: &[i32],
+    is_call: &[u8],
+    strike: &[f64],
+    bid: &[f64],
+    ask: &[f64],
+    mid: &[f64],
+    iv: &[f64],
+    gamma: &[f64],
+    open_interest: &[i32],
+    custom_dte_calendar: Option<&[i32]>,
+    custom_dte_trading: Option<&[f64]>,
+) -> PyResult<Vec<bool>> {
+    validate_csr_lengths_inner(
+        ts_ns,
+        indptr,
+        snap_spot,
+        exp_ord,
+        is_call,
+        strike,
+        bid,
+        ask,
+        mid,
+        iv,
+        gamma,
+        open_interest,
+        custom_dte_calendar,
+        custom_dte_trading,
+    )
+    .map_err(PyValueError::new_err)
 }
 
 #[pyclass]
@@ -930,11 +963,14 @@ impl RustCsrChainStore {
         };
 
         let raw_snap_spot = self.snap_spot.as_slice()[snap_idx];
-        let resolved_spot = if raw_snap_spot > 0.0 {
+        let resolved_spot = if raw_snap_spot.is_finite() && raw_snap_spot > 0.0 {
             raw_snap_spot
         } else {
             query_spot
         };
+        if !resolved_spot.is_finite() || resolved_spot <= 0.0 {
+            return classify_vix_proxy(Some(matched_ns), resolved_spot, &params);
+        }
 
         let indptr = self.indptr.as_slice();
         let lo = indptr[snap_idx] as usize;
@@ -992,7 +1028,7 @@ impl RustCsrChainStore {
         let (snap_idx, _, snap_et_ord) =
             self.resolve_snapshot(query_ns, same_session_only, max_staleness_minutes)?;
         let raw_snap_spot = self.snap_spot.as_slice()[snap_idx];
-        let resolved_spot = if raw_snap_spot > 0.0 {
+        let resolved_spot = if raw_snap_spot.is_finite() && raw_snap_spot > 0.0 {
             raw_snap_spot
         } else {
             query_spot
@@ -1080,7 +1116,7 @@ mod tests {
         let iv = vec![0.24, 0.26, 0.20];
         let gamma = vec![0.05, 0.05, 0.02];
         let oi = vec![1000, 1200, 500];
-        let sorted = validate_csr_lengths(
+        let sorted = validate_csr_lengths_inner(
             &[ts],
             &[0, 3],
             &[500.0],
@@ -1151,5 +1187,91 @@ mod tests {
             .compute_iv_term_ratio_at_ns(ts, true, None, 0, 14, 500.0)
             .expect("term");
         assert!((term - 1.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_validate_csr_rejects_unsorted_ts_ns() {
+        let ts1 = (unix_days_from_civil(2024, 1, 5) * 86_400 + 15 * 3600) * 1_000_000_000;
+        let ts2 = ts1 - 1_000_000_000;
+        let err = validate_csr_lengths_inner(
+            &[ts1, ts2],
+            &[0, 0, 0],
+            &[500.0, 500.0],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .expect_err("unsorted ts_ns must fail");
+        assert!(err.contains("CSR ts_ns must be sorted in non-decreasing order"));
+    }
+
+    #[test]
+    fn test_store_non_finite_and_ulp_stalled_guards() {
+        let mut store = make_test_store();
+        let ts = store.ts_ns.as_slice()[0];
+
+        // Non-finite snap_spot falls back to valid query_spot.
+        for bad_snap in [f64::INFINITY, f64::NAN] {
+            store.snap_spot = TypedArray::Owned(vec![bad_snap]);
+            let gex = store.compute_gex_at_ns(
+                ts, true, None, 0, 14, 500.0, 0, 7, 1, 1.0, 0.05, 0.5, 0.045, 0.0, 0.5, None,
+                20.0, 16.0,
+            );
+            assert!(!gex.used_vix_proxy);
+            assert_eq!(gex.resolved_spot, 500.0);
+
+            let term = store
+                .compute_iv_term_ratio_at_ns(ts, true, None, 0, 14, 500.0)
+                .expect("fallback query_spot term");
+            assert!((term - 1.25).abs() < 1e-12);
+
+            // Both snap_spot and query_spot non-finite -> VIX proxy / None.
+            let gex_bad = store.compute_gex_at_ns(
+                ts, true, None, 0, 14, bad_snap, 0, 7, 1, 1.0, 0.05, 0.5, 0.045, 0.0, 0.5,
+                Some(25.0), 20.0, 16.0,
+            );
+            assert!(gex_bad.used_vix_proxy);
+            assert_eq!(gex_bad.matched_ns, Some(ts));
+            assert_eq!(gex_bad.regime, "NEGATIVE_GEX_PROXY");
+
+            assert!(store
+                .compute_iv_term_ratio_at_ns(ts, true, None, 0, 14, bad_snap)
+                .is_none());
+        }
+
+        // Non-finite gamma_flip_grid_step returns VIX proxy cleanly.
+        store.snap_spot = TypedArray::Owned(vec![500.0]);
+        for bad_step in [f64::INFINITY, f64::NAN, 0.0, -0.5] {
+            let gex = store.compute_gex_at_ns(
+                ts, true, None, 0, 14, 500.0, 0, 7, 1, 1.0, 0.05, bad_step, 0.045, 0.0, 0.5,
+                Some(14.0), 20.0, 16.0,
+            );
+            assert!(gex.used_vix_proxy);
+            assert!(gex.gamma_flip.is_none());
+        }
+
+        // ULP-stalled spot = 1e18 with step = 0.5 terminates cleanly.
+        store.snap_spot = TypedArray::Owned(vec![1e18]);
+        let gex_huge = store.compute_gex_at_ns(
+            ts, true, None, 0, 14, 1e18, 0, 7, 1, 1.0, 0.05, 0.5, 0.045, 0.0, 0.5, None, 20.0,
+            16.0,
+        );
+        assert!(gex_huge.gamma_flip.is_none());
+
+        let gex_huge_zero_span = store.compute_gex_at_ns(
+            ts, true, None, 0, 14, 1e18, 0, 7, 1, 1.0, 0.0, 0.5, 0.045, 0.0, 0.5, None, 20.0,
+            16.0,
+        );
+        assert!(gex_huge_zero_span
+            .gamma_flip
+            .is_none_or(|v| v.is_finite() && v == 1e18));
     }
 }

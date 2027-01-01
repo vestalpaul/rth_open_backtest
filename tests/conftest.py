@@ -2,14 +2,50 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from rth_backtest.analytics import TradeRecord
 from rth_backtest.bar_store import ET_TZ
+
+
+def _should_disable_xdist_in_process(explicit_args: tuple[str, ...] | list[str]) -> bool:
+    """Return True when pytest.main() runs in-process without an explicit -n flag."""
+    basename = os.path.basename(sys.argv[0]).lower() if sys.argv else ""
+    if basename in {"pytest", "pytest.exe", "__main__.py"}:
+        return False
+    return not any(
+        a in {"-n", "--numprocesses"}
+        or a.startswith("--numprocesses=")
+        or (a.startswith("-n") and not a.startswith("--"))
+        for a in explicit_args
+    )
+
+
+def pytest_load_initial_conftests(
+    early_config: pytest.Config,
+    parser: pytest.Parser,
+    args: list[str],
+) -> None:
+    """Disable xdist worker spawning when pytest.main() runs in-process."""
+    del parser
+    if _should_disable_xdist_in_process(early_config.invocation_params.args):
+        args.extend(["-n", "0"])
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Ensure programmatic pytest.main() stays in-process before xdist trylast setup."""
+    if _should_disable_xdist_in_process(config.invocation_params.args):
+        config.option.numprocesses = 0
+        config.option.dist = "no"
+        config.option.tx = []
 
 
 def build_session_bars(

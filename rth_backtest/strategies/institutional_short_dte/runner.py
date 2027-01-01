@@ -2277,17 +2277,16 @@ class InstitutionalShortDteRunner:
                 p_arr = sym_5m_arrays[paired_sym]
                 p_idx = int(np.searchsorted(p_arr.ts_ns, bar_close_ns, side="left")) - 1
                 if p_idx >= 0:
-                    paired_spot = float(p_arr.closes[p_idx])
-                    p_vw = float(p_arr.intraday_vwap[p_idx])
-                    if not math.isnan(p_vw):
-                        paired_vwap = p_vw
                     p_inv_cur = p_arr.liq_by_date.get(bar_date)
-                    if (
-                        p_arr.dates[p_idx] == bar_date
-                        and bool(p_arr.is_rth[p_idx])
-                        and p_inv_cur is not None
-                    ):
-                        paired_session_open = p_inv_cur.session_open
+                    if p_arr.dates[p_idx] == bar_date and bool(p_arr.is_rth[p_idx]):
+                        p_sp = float(p_arr.closes[p_idx])
+                        if math.isfinite(p_sp):
+                            paired_spot = p_sp
+                        p_vw = float(p_arr.intraday_vwap[p_idx])
+                        if math.isfinite(p_vw):
+                            paired_vwap = p_vw
+                        if p_inv_cur is not None:
+                            paired_session_open = p_inv_cur.session_open
                     paired_ret_nbar = _same_session_nbar_return(
                         p_arr.closes,
                         p_arr.dates,

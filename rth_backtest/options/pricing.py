@@ -414,7 +414,7 @@ def years_to_expiry(
     trading_days_per_year: float = TRADING_DAYS_PER_YEAR,
 ) -> float:
     """Convert remaining RTH trading days to annualized ``T`` using 252 trading days/year."""
-    if trading_days_per_year <= 0.0:
+    if not math.isfinite(trading_days_per_year) or trading_days_per_year <= 0.0:
         raise ValueError("trading_days_per_year must be positive")
     return trading_days_to_expiry(as_of_et, expiration) / float(trading_days_per_year)
 

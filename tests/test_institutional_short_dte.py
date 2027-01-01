@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import fields, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -198,31 +198,52 @@ def _make_rth_bars(
     volume: float = 100_000.0,
     timeframe_minutes: int = 5,
 ) -> pd.DataFrame:
-    rows: list[dict[str, float | pd.Timestamp]] = []
+    if not dates:
+        return pd.DataFrame(
+            {
+                "open": pd.Series(dtype=np.float64),
+                "high": pd.Series(dtype=np.float64),
+                "low": pd.Series(dtype=np.float64),
+                "close": pd.Series(dtype=np.float64),
+                "volume": pd.Series(dtype=np.float64),
+            },
+            index=pd.DatetimeIndex([], tz=ET_TZ, name="timestamp"),
+        )
     bars_per_day = 390 // timeframe_minutes
-    price = base_price
-    for d in dates:
-        start_dt = to_et_timestamp(datetime.combine(d, time(9, 30, 0)))
-        for b in range(bars_per_day):
-            ts = cast(pd.Timestamp, start_dt + pd.Timedelta(minutes=b * timeframe_minutes))
-            o = price
-            c = price + step_per_bar
-            hi = max(o, c) + 0.15
-            lo = min(o, c) - 0.15
-            rows.append(
-                {
-                    "timestamp": ts,
-                    "open": o,
-                    "high": hi,
-                    "low": lo,
-                    "close": c,
-                    "volume": volume,
-                }
-            )
-            price = c
-    df = pd.DataFrame(rows)
-    df = df.set_index("timestamp")
-    return df
+    offsets = np.arange(bars_per_day, dtype=np.int64) * (timeframe_minutes * 60_000_000_000)
+    day_ns = [
+        to_et_timestamp(datetime.combine(d, time(9, 30, 0))).value + offsets
+        for d in dates
+    ]
+    all_ns = np.concatenate(day_ns)
+    idx = pd.DatetimeIndex(
+        pd.DatetimeIndex(all_ns, tz="UTC").tz_convert(ET_TZ),
+        name="timestamp",
+    )
+    n_total = len(all_ns)
+    if step_per_bar == 0.0:
+        opens = np.full(n_total, float(base_price), dtype=np.float64)
+        closes = np.full(n_total, float(base_price), dtype=np.float64)
+    else:
+        seq = np.empty(n_total + 1, dtype=np.float64)
+        seq[0] = float(base_price)
+        seq[1:] = float(step_per_bar)
+        acc = np.add.accumulate(seq)
+        opens = acc[:-1]
+        closes = acc[1:]
+    highs = np.maximum(opens, closes) + 0.15
+    lows = np.minimum(opens, closes) - 0.15
+    volumes = np.full(n_total, float(volume), dtype=np.float64)
+    return pd.DataFrame(
+        {
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": volumes,
+        },
+        index=idx,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -15687,6 +15708,7 @@ def test_wave9_m5_three_symbol_hide_the_future_bit_identity() -> None:
     pd.testing.assert_frame_equal(eq_base, eq_shock, check_exact=True)
 
 
+
 def _make_wave10_call_a_bars(
     days: list[date],
     *,
@@ -16785,6 +16807,7 @@ def test_wave10_m5_hide_the_future_bit_identity() -> None:
             res_shock.portfolio.equity_curve["session_date"] <= cutoff_date
         ].reset_index(drop=True)
         pd.testing.assert_frame_equal(eq_base, eq_shock, check_exact=True)
+
 
 
 def _write_uniform_parquet_chains(
@@ -18591,6 +18614,590 @@ def test_wave11_m6_cli_parallel_parity_and_hide_the_future(
         res_shock.portfolio.equity_curve["session_date"] <= cutoff_date
     ].reset_index(drop=True)
     pd.testing.assert_frame_equal(eq_base, eq_shock, check_exact=True)
+
+
+# ---------------------------------------------------------------------------
+# W11-LOW-01 & W11-LOW-02: Paired Context Boundary & Orthogonal Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_w11_low01_paired_spot_vwap_no_prior_day_or_premarket_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    d1 = date(2026, 6, 15)
+    d2 = date(2026, 6, 16)
+    days = [d1, d2]
+
+    class _SimplePort:
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts_q = to_et_timestamp(as_of_et)
+            exp_d = ts_q.date() + timedelta(days=2)
+            return OptionChainSnapshot(
+                as_of_et=ts_q,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts_q,
+                        underlying=underlying,
+                        spot=spot_price,
+                        expiration=exp_d,
+                        right="P",
+                        strike=round(spot_price),
+                        bid=2.48,
+                        ask=2.52,
+                        iv=0.20,
+                        delta=-0.50,
+                        gamma=0.08,
+                        oi=20_000,
+                    ),
+                    _make_contract(
+                        as_of_et=ts_q,
+                        underlying=underlying,
+                        spot=spot_price,
+                        expiration=exp_d,
+                        right="C",
+                        strike=round(spot_price),
+                        bid=2.48,
+                        ask=2.52,
+                        iv=0.20,
+                        delta=0.50,
+                        gamma=0.02,
+                        oi=1_000,
+                    ),
+                    *_wave10_far_walls(ts_q, underlying, spot_price, exp_d),
+                ),
+            )
+
+    orig_eval = runner_mod.SetupStateMachine.evaluate_bar
+    for conf_sym, paired_sym in ((None, "QQQ"), ("XLK", "XLK")):
+        for add_premarket_bar in (False, True):
+            bars, _rsp_5m, vix_5m = _make_put_a_bars_multi(days, trigger_days=(d2,))
+            # Give paired_sym only day-1 RTH bars (close < vwap on d1 so a leak passes PUT gate).
+            paired_full = bars[paired_sym]
+            paired_d1 = paired_full.loc[pd.DatetimeIndex(paired_full.index).date == d1].copy()
+            d1_last_ts = cast(pd.Timestamp, paired_d1.index[-1])
+            paired_d1.loc[d1_last_ts, ["open", "high", "low", "close"]] = [
+                100.0,
+                101.0,
+                99.0,
+                99.5,
+            ]
+            if add_premarket_bar:
+                pm_ts = to_et_timestamp(datetime.combine(d2, time(9, 25, 0)))
+                pm_row = pd.DataFrame(
+                    {
+                        "open": [95.0],
+                        "high": [96.0],
+                        "low": [94.0],
+                        "close": [94.5],
+                        "volume": [10_000.0],
+                    },
+                    index=pd.DatetimeIndex([pm_ts], name="timestamp"),
+                )
+                paired_d1 = pd.concat([paired_d1, pm_row]).sort_index()
+            bars[paired_sym] = paired_d1
+
+            captured_d2: list[ClosedBarContext] = []
+
+            def _spy_eval(
+                self: SetupStateMachine,
+                ctx: ClosedBarContext,
+                _bucket: list[ClosedBarContext] = captured_d2,
+            ) -> tuple[SetupSignal, ...]:
+                if ctx.symbol == "SPY" and ctx.bar_timestamp_et.date() == d2:
+                    _bucket.append(ctx)
+                return orig_eval(self, ctx)
+
+            monkeypatch.setattr(runner_mod.SetupStateMachine, "evaluate_bar", _spy_eval)
+            cfg = replace(
+                InstitutionalOptionsConfig(),
+                account_equity=50_000.0,
+                primary_symbols=("SPY",),
+                daily_trend_bias="BEARISH",
+                macro_catalysts_et=(),
+                layer2=Layer2Config(
+                    rvol_min_periods=1,
+                    enable_put_setup_a=True,
+                    enable_put_setup_b=False,
+                    enable_call_setup_a=False,
+                    enable_call_setup_b=False,
+                    confirmation_symbol=conf_sym,
+                ),
+            )
+            res = InstitutionalShortDteRunner(cfg, chain_port=_SimplePort()).run(
+                bars,
+                vix_5m=vix_5m,
+                start_date=d1.isoformat(),
+                end_date=d2.isoformat(),
+            )
+            monkeypatch.setattr(runner_mod.SetupStateMachine, "evaluate_bar", orig_eval)
+
+            assert len(captured_d2) > 0
+            assert all(c.paired_spot is None for c in captured_d2)
+            assert all(c.paired_vwap is None for c in captured_d2)
+            assert len(res.portfolio.trades) == 0
+
+
+def test_w11_low02_paired_sma_breadth_iv_term_profile_and_orl15(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # M2: resolve_required_bar_symbols deduplication/order + paired SMA symmetry.
+    assert resolve_required_bar_symbols(
+        ["spy", "SPY", "qqq"], confirmation_symbols=["xlk", None, "XLK", " "]
+    ) == ("SPY", "QQQ", "XLK")
+    assert resolve_required_bar_symbols(["IWM"], confirmation_symbols=("XLK",)) == (
+        "IWM",
+        "SPY",
+        "XLK",
+    )
+
+    d1 = date(2026, 6, 15)
+    d2 = date(2026, 6, 16)
+    days = [d1, d2]
+
+    class _W11Port:
+        def __init__(
+            self,
+            *,
+            front_iv: float = 0.18,
+            back_iv: float = 0.22,
+            put_oi: int = 20_000,
+            call_oi: int = 1_000,
+        ) -> None:
+            self._front_iv = front_iv
+            self._back_iv = back_iv
+            self._put_oi = put_oi
+            self._call_oi = call_oi
+
+        def get_chain(
+            self,
+            underlying: str,
+            as_of_et: pd.Timestamp,
+            spot_price: float,
+            *,
+            causal_iv: float | None = None,
+            min_dte: int = 0,
+            max_dte: int = 60,
+        ) -> OptionChainSnapshot:
+            del causal_iv, min_dte, max_dte
+            ts_q = to_et_timestamp(as_of_et)
+            exp_f = ts_q.date() + timedelta(days=2)
+            if exp_f.weekday() >= 5:
+                exp_f += timedelta(days=7 - exp_f.weekday())
+            exp_b = exp_f + timedelta(days=7)
+            if exp_b.weekday() >= 5:
+                exp_b += timedelta(days=7 - exp_b.weekday())
+            return OptionChainSnapshot(
+                as_of_et=ts_q,
+                underlying=underlying,
+                spot_price=spot_price,
+                contracts=(
+                    _make_contract(
+                        as_of_et=ts_q,
+                        underlying=underlying,
+                        spot=spot_price,
+                        expiration=exp_f,
+                        right="P",
+                        strike=round(spot_price),
+                        bid=2.48,
+                        ask=2.52,
+                        iv=self._front_iv,
+                        delta=-0.50,
+                        gamma=0.05,
+                        oi=self._put_oi,
+                    ),
+                    _make_contract(
+                        as_of_et=ts_q,
+                        underlying=underlying,
+                        spot=spot_price,
+                        expiration=exp_f,
+                        right="C",
+                        strike=round(spot_price),
+                        bid=2.48,
+                        ask=2.52,
+                        iv=self._front_iv,
+                        delta=0.50,
+                        gamma=0.05,
+                        oi=self._call_oi,
+                    ),
+                    _make_contract(
+                        as_of_et=ts_q,
+                        underlying=underlying,
+                        spot=spot_price,
+                        expiration=exp_b,
+                        right="C",
+                        strike=round(spot_price),
+                        bid=4.48,
+                        ask=4.52,
+                        iv=self._back_iv,
+                        delta=0.50,
+                        gamma=0.03,
+                        oi=1_000,
+                    ),
+                ),
+            )
+
+    def _run_sma_pair(
+        spy_bias: Literal["BULLISH", "BEARISH"],
+        paired_bias: Literal["BULLISH", "BEARISH"],
+        conf_sym: str | None,
+    ) -> list[str]:
+        bars_m, _rsp_m, vix_m = _make_put_a_bars_multi(days, trigger_days=(d2,))
+        target_pair = conf_sym if conf_sym is not None else "QQQ"
+        orig_regime = runner_mod.compute_causal_daily_trend_regime
+
+        def _fake_regime(
+            df: pd.DataFrame, *args: Any, **kwargs: Any
+        ) -> dict[str, Literal["BULLISH", "BEARISH", "NEUTRAL"]]:
+            del args, kwargs
+            lvl = float(df["close"].iloc[0])
+            b_val = paired_bias if (target_pair == "XLK" and lvl < 300.0) else (
+                paired_bias if (target_pair == "QQQ" and 450.0 <= lvl <= 550.0) else spy_bias
+            )
+            return {d1.isoformat(): b_val, d2.isoformat(): b_val}
+
+        monkeypatch.setattr(runner_mod, "compute_causal_daily_trend_regime", _fake_regime)
+        cfg_sma = replace(
+            InstitutionalOptionsConfig(),
+            account_equity=50_000.0,
+            primary_symbols=("SPY",),
+            daily_trend_bias="BEARISH",
+            macro_catalysts_et=(),
+            layer1=Layer1Config(
+                daily_trend_mode="CAUSAL_SMA",
+                use_paired_daily_trend_on_single_primary=True,
+                block_put_setup_a_in_bull_trend=True,
+            ),
+            layer2=Layer2Config(
+                rvol_min_periods=1,
+                enable_put_setup_a=True,
+                enable_put_setup_b=False,
+                enable_call_setup_a=False,
+                enable_call_setup_b=False,
+                confirmation_symbol=conf_sym,
+            ),
+        )
+        res = InstitutionalShortDteRunner(cfg_sma, chain_port=_W11Port()).run(
+            bars_m, vix_5m=vix_m, start_date=d1.isoformat(), end_date=d2.isoformat()
+        )
+        monkeypatch.setattr(runner_mod, "compute_causal_daily_trend_regime", orig_regime)
+        return [r.reject_reason for r in res.portfolio.rejected_trades]
+
+    # SPY BEARISH + QQQ BULLISH -> NEUTRAL (NOT blocked by BULL_TREND_PUT_SETUP_A_BLOCKED).
+    rej_neutral = _run_sma_pair("BEARISH", "BULLISH", None)
+    assert "BULL_TREND_PUT_SETUP_A_BLOCKED" not in rej_neutral
+    # confirmation_symbol="XLK": SPY BULLISH + XLK BULLISH -> BULLISH blocks PUT.
+    rej_bull = _run_sma_pair("BULLISH", "BULLISH", "XLK")
+    assert "BULL_TREND_PUT_SETUP_A_BLOCKED" in rej_bull
+
+    # M3: put_require_breadth_below_vwap=True ignores 09:25 ET premarket RSP bar on d_trig.
+    bars_b, rsp_b, vix_b = _make_put_a_bars_multi(days, trigger_days=(d2,))
+    rsp_d1 = rsp_b.loc[pd.DatetimeIndex(rsp_b.index).date == d1].copy()
+    pm_rsp_ts = to_et_timestamp(datetime.combine(d2, time(9, 25, 0)))
+    pm_rsp = pd.DataFrame(
+        {
+            "open": [199.0],
+            "high": [199.5],
+            "low": [198.0],
+            "close": [198.2],
+            "volume": [50_000.0],
+        },
+        index=pd.DatetimeIndex([pm_rsp_ts], name="timestamp"),
+    )
+    rsp_pm_only_d2 = pd.concat([rsp_d1, pm_rsp]).sort_index()
+    seen_breadth: list[tuple[float | None, float | None]] = []
+    orig_eval = runner_mod.SetupStateMachine.evaluate_bar
+
+    def _spy_breadth(
+        self: SetupStateMachine, ctx: ClosedBarContext
+    ) -> tuple[SetupSignal, ...]:
+        if ctx.symbol == "SPY" and ctx.bar_timestamp_et.date() == d2:
+            seen_breadth.append((ctx.breadth_close, ctx.breadth_vwap))
+        return orig_eval(self, ctx)
+
+    monkeypatch.setattr(runner_mod.SetupStateMachine, "evaluate_bar", _spy_breadth)
+    cfg_br = replace(
+        InstitutionalOptionsConfig(),
+        account_equity=50_000.0,
+        primary_symbols=("SPY",),
+        daily_trend_bias="BEARISH",
+        macro_catalysts_et=(),
+        layer2=Layer2Config(
+            rvol_min_periods=1,
+            enable_put_setup_a=True,
+            enable_put_setup_b=False,
+            enable_call_setup_a=False,
+            enable_call_setup_b=False,
+            put_require_breadth_below_vwap=True,
+        ),
+    )
+    res_br = InstitutionalShortDteRunner(cfg_br, chain_port=_W11Port()).run(
+        bars_b,
+        vix_5m=vix_b,
+        breadth_5m=rsp_pm_only_d2,
+        start_date=d1.isoformat(),
+        end_date=d2.isoformat(),
+    )
+    monkeypatch.setattr(runner_mod.SetupStateMachine, "evaluate_bar", orig_eval)
+    assert len(seen_breadth) > 0
+    assert all(bc is None and bv is None for bc, bv in seen_breadth)
+    assert len(res_br.portfolio.trades) == 0
+
+    # M4: compute_chain_iv_term_ratio edge cases all return None.
+    ts_m4 = _ts("2026-06-16 10:00:00")
+    exp_f = date(2026, 6, 17)
+    exp_b = date(2026, 6, 25)
+    valid_back = _make_contract(
+        as_of_et=ts_m4, underlying="SPY", spot=600.0, expiration=exp_b,
+        right="C", strike=600.0, bid=4.0, ask=4.2, iv=0.22,
+    )
+    valid_front = _make_contract(
+        as_of_et=ts_m4, underlying="SPY", spot=600.0, expiration=exp_f,
+        right="C", strike=600.0, bid=2.0, ask=2.2, iv=0.20,
+    )
+    for bad_snap in (
+        OptionChainSnapshot(
+            as_of_et=ts_m4, underlying="SPY", spot_price=float("inf"),
+            contracts=(valid_front, valid_back),
+        ),
+        OptionChainSnapshot(
+            as_of_et=ts_m4, underlying="SPY", spot_price=-100.0,
+            contracts=(valid_front, valid_back),
+        ),
+        OptionChainSnapshot(
+            as_of_et=ts_m4, underlying="SPY", spot_price=600.0,
+            contracts=(replace(valid_front, iv=float("inf")), valid_back),
+        ),
+        OptionChainSnapshot(
+            as_of_et=ts_m4, underlying="SPY", spot_price=600.0,
+            contracts=(replace(valid_front, strike=float("nan")), valid_back),
+        ),
+        OptionChainSnapshot(
+            as_of_et=ts_m4, underlying="SPY", spot_price=600.0,
+            contracts=(replace(valid_front, ask=0.0, bid=0.0, mid=0.0), valid_back),
+        ),
+    ):
+        assert compute_chain_iv_term_ratio(bad_snap) is None
+
+    # M4: positive_gex_min_iv_term_ratio passes through NEUTRAL_GEX and rejects CALL on
+    # POSITIVE_GEX when exempt_bull_trend_calls_from_positive_gex=False and ratio < min.
+    orig_gex = runner_mod.compute_gex_profile
+    call_sig_bars, _rsp_c, vix_c = _make_put_a_bars_multi(days, trigger_days=(d2,))
+
+    def _run_m4_gex(regime_name: Literal["NEUTRAL_GEX_PROXY", "POSITIVE_GEX"]) -> list[str]:
+        def _fake_gex(
+            chain: OptionChainSnapshot, *args: Any, **kwargs: Any
+        ) -> GexRegimeState:
+            del args, kwargs
+            return GexRegimeState(
+                as_of_et=chain.as_of_et,
+                underlying=chain.underlying,
+                spot_price=chain.spot_price,
+                per_strike=(),
+                total_gex=1.0 if regime_name == "POSITIVE_GEX" else 0.0,
+                intraday_total_gex=1.0 if regime_name == "POSITIVE_GEX" else 0.0,
+                put_wall=None,
+                call_wall=None,
+                gamma_flip=None,
+                regime=regime_name,
+                sizing_multiplier=1.0,
+                used_vix_proxy=False,
+            )
+
+        def _force_call_sig(
+            self: SetupStateMachine, ctx: ClosedBarContext
+        ) -> tuple[SetupSignal, ...]:
+            del self
+            if (
+                ctx.symbol == "SPY"
+                and ctx.bar_timestamp_et.date() == d2
+                and ctx.bar_timestamp_et.time() == time(9, 50, 0)
+            ):
+                return (
+                    SetupSignal(
+                        symbol="SPY",
+                        timestamp_et=ctx.bar_timestamp_et,
+                        direction="CALL",
+                        setup_type="CALL_SETUP_A",
+                        reference_level_name="PDL",
+                        reference_level_price=599.0,
+                        chart_invalidation_level=598.0,
+                        signal_close=ctx.close_5m,
+                        rvol_5m=2.0,
+                        reason="FORCED_CALL",
+                    ),
+                )
+            return ()
+
+        monkeypatch.setattr(runner_mod, "compute_gex_profile", _fake_gex)
+        monkeypatch.setattr(runner_mod.SetupStateMachine, "evaluate_bar", _force_call_sig)
+        cfg_m4 = replace(
+            InstitutionalOptionsConfig(),
+            account_equity=50_000.0,
+            primary_symbols=("SPY",),
+            daily_trend_bias="BULLISH",
+            macro_catalysts_et=(),
+            layer1=Layer1Config(
+                positive_gex_min_iv_term_ratio=1.05,
+                exempt_bull_trend_calls_from_positive_gex=False,
+            ),
+            layer2=Layer2Config(rvol_min_periods=1),
+        )
+        res_m4 = InstitutionalShortDteRunner(
+            cfg_m4, chain_port=_W11Port(front_iv=0.18, back_iv=0.22)
+        ).run(call_sig_bars, vix_5m=vix_c, start_date=d1.isoformat(), end_date=d2.isoformat())
+        monkeypatch.setattr(runner_mod, "compute_gex_profile", orig_gex)
+        monkeypatch.setattr(runner_mod.SetupStateMachine, "evaluate_bar", orig_eval)
+        return [r.reject_reason for r in res_m4.portfolio.rejected_trades]
+
+    assert "POSITIVE_GEX_IV_TERM_BELOW_MIN" not in _run_m4_gex("NEUTRAL_GEX_PROXY")
+    assert "POSITIVE_GEX_IV_TERM_BELOW_MIN" in _run_m4_gex("POSITIVE_GEX")
+
+    # M5: enforce_min_t1_room_on_profile_nodes + front_run_intraday_walls_t1 interaction.
+    prior_vp = VolumeProfile(
+        buckets=(),
+        volumes=(),
+        poc=600.0,
+        vah=605.0,
+        val=595.0,
+        hvns=(),
+        lvns=(),
+        total_volume=1_000.0,
+        mean_volume=100.0,
+        std_volume=10.0,
+    )
+    comp_vp_close_hvn = VolumeProfile(
+        buckets=(),
+        volumes=(),
+        poc=600.0,
+        vah=605.0,
+        val=595.0,
+        hvns=(599.0, 594.0),
+        lvns=(),
+        total_volume=1_000.0,
+        mean_volume=100.0,
+        std_volume=10.0,
+    )
+    pos_gex_wide_wall = GexRegimeState(
+        as_of_et=ts_m4,
+        underlying="SPY",
+        spot_price=600.0,
+        per_strike=(),
+        total_gex=1e6,
+        intraday_total_gex=1e6,
+        put_wall=590.0,
+        call_wall=610.0,
+        gamma_flip=599.0,
+        regime="POSITIVE_GEX",
+        sizing_multiplier=1.0,
+        used_vix_proxy=False,
+        intraday_put_wall=592.0,
+        intraday_call_wall=608.0,
+    )
+    cfg_m5 = Layer3Config(
+        vp_front_run_dollars=0.25,
+        min_wall_t1_room_em_mult=0.25,
+        enforce_min_t1_room_on_profile_nodes=True,
+        front_run_intraday_walls_t1=True,
+    )
+    # em_1sigma=10.0 -> min_wall_room=2.5. HVN 599.0 -> cand=599.25 (room=0.75 < 2.5 filtered).
+    # HVN 594.0 -> cand=594.25 (room=5.75 >= 2.5 kept). Base 0.5*em=595.0 -> max=595.0.
+    ladder_ok = build_target_ladder(
+        "PUT",
+        600.0,
+        10.0,
+        prior_vp,
+        comp_vp_close_hvn,
+        pos_gex_wide_wall,
+        None,
+        config=cfg_m5,
+    )
+    assert ladder_ok is not None
+    assert ladder_ok.t1 == pytest.approx(595.0, abs=1e-9)
+
+    pos_gex_close_wall = replace(pos_gex_wide_wall, intraday_put_wall=599.0)
+    assert (
+        build_target_ladder(
+            "PUT",
+            600.0,
+            10.0,
+            prior_vp,
+            comp_vp_close_hvn,
+            pos_gex_close_wall,
+            None,
+            config=cfg_m5,
+        )
+        is None
+    )
+
+    # M5: include_orl15_in_call_setup_a=True pre-09:45 ET bar (orl_15=None) never emits ORL_15.
+    sm_orl = SetupStateMachine(
+        config=Layer2Config(
+            rvol_min_periods=1,
+            enable_put_setup_a=False,
+            enable_put_setup_b=False,
+            enable_call_setup_a=True,
+            enable_call_setup_b=False,
+            include_orl15_in_call_setup_a=True,
+        )
+    )
+    for hh, mm, low_px, close_px in ((9, 35, 598.0, 599.5), (9, 40, 599.0, 601.0)):
+        ts_bar = to_et_timestamp(datetime.combine(d2, time(hh, mm, 0)))
+        liq_pre = SessionLiquidityLevels(
+            as_of_et=ts_bar,
+            session_date=d2.isoformat(),
+            pdh=None,
+            pdl=None,
+            pdc=None,
+            onh=None,
+            onl=None,
+            orh_15=None,
+            orl_15=None,
+            or_mid=None,
+            ibh_60=None,
+            ibl_60=None,
+            unfilled_gap_zones=(),
+        )
+        ctx_pre = ClosedBarContext(
+            symbol="SPY",
+            bar_timestamp_et=ts_bar,
+            is_closed_bar=True,
+            open_5m=599.5,
+            high_5m=601.5,
+            low_5m=low_px,
+            close_5m=close_px,
+            volume_5m=200_000.0,
+            prev_open_5m=600.0,
+            prev_high_5m=600.5,
+            prev_low_5m=599.0,
+            prev_close_5m=599.5,
+            rvol_5m=2.5,
+            intraday_vwap=600.0,
+            vwap_plus1=601.5,
+            vwap_minus1=598.5,
+            vwap_plus2=603.0,
+            vwap_minus2=597.0,
+            liquidity=liq_pre,
+            paired_spot=501.0,
+            paired_vwap=500.0,
+            vix_close=18.0,
+            vix_vwap=19.0,
+            tick_close=600.0,
+            tick_3bar_avg=550.0,
+        )
+        sigs_pre = sm_orl.evaluate_bar(ctx_pre)
+        assert not any(s.reference_level_name == "ORL_15" for s in sigs_pre)
 
 
 

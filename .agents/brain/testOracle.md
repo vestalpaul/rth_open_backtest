@@ -7,11 +7,11 @@ cargo test --manifest-path rust/rth_rust_core/Cargo.toml
 .\.venv\Scripts\ruff.exe check .
 .\.venv\Scripts\basedpyright.exe
 ```
-- `cargo test --manifest-path rust/rth_rust_core/Cargo.toml`: **10/10 PASS**.
-- `pytest` (`9.2.0`, `testpaths = ["tests"]`, `pythonpath = ["."]`): **179/179 PASS** (3 upstream deprecation warnings in `authlib`/`websockets`/`schwab-py`).
+- `cargo test --manifest-path rust/rth_rust_core/Cargo.toml`: **14/14 PASS** (`7.79s`, `RUST_CRATE_HASH=4EB5D7EE6F2F1357E1B05EFC35B9827A08F5ED9EB5F8AA02835D3F812CDF0EC1`, `RUST_FILES=10`).
+- `pytest -v` (`9.2.0`, `xdist-3.9.0` `-n 6 --dist=worksteal`, `testpaths = ["tests"]`, `pythonpath = ["."]`): **187/187 PASS** (`269.49s` / `270.66s` wall clock; `2.21x` faster than prior `595.03s` serial `179`-test run; `0` project warnings; `18` upstream `.venv` warnings = `3` × `6` workers; `-n 6` vs `-n 0` deterministic `16/16`; `0`-ULP vectorized `_make_rth_bars` `18/18` bit-identical across DST).
 - `ruff` (`0.17.6`, `target-version = "py311"`, `line-length = 100`, rules `E, F, W, I, UP, B, SIM`): **All checks passed** (0 errors).
-- `basedpyright` (`1.40.2`, `typeCheckingMode = "standard"`, 44 `.py` files, `FILES=45`, `0` inline suppressions): **0 errors, 0 warnings, 0 notes**.
-- **Open Backlog:** `4` non-blocking `LOW` items (`RUST-LOW-01`, `RUST-LOW-02`, `W11-LOW-01`, `W11-LOW-02`; prior `W8A`/`HYG`/`W7A`/`W6A`/`W5` items remain `CLOSED`).
+- `basedpyright` (`1.40.2`, `typeCheckingMode = "standard"`, 44 `.py` files, `FILES=45`, `GATE_A_HASH=8D55556B545872042929387077BD663AFC7E1653E97D2EE90479E1F750A7F891`, `0` inline suppressions): **0 errors, 0 warnings, 0 notes**.
+- **Open Backlog:** **`0` open items** — `RUST-LOW-01`, `RUST-LOW-02`, `W11-LOW-01`, and `W11-LOW-02` all **`CLOSED`** (`32/32` standalone committed `M1..M6`, `3/3` `W11-LOW-01`, `9/9` `W11-LOW-02` live kills; prior `W10`/`W8B`/`W8A`/`HYG`/`W7A`/`W6A`/`W5` items remain `CLOSED`).
 
 ## Zero-Lookahead & Execution Redlines
 - **Daily ATR(14):** Wilder RMA True Range on daily RTH bars shifted forward 1 session (`shift(1)`).
