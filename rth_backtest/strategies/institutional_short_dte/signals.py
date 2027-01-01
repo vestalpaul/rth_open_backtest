@@ -12,6 +12,7 @@ from typing import Literal, cast
 import numpy as np
 import pandas as pd
 
+from rth_backtest._rust_bridge import get_rust_core
 from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.pricing import to_et_timestamp
 from rth_backtest.strategies.institutional_short_dte.config import (
@@ -148,6 +149,11 @@ def _to_et_index(df: pd.DataFrame) -> pd.DatetimeIndex:
     return idx.tz_convert(ET_TZ)
 
 
+def _extract_ts_ns(et_idx: pd.DatetimeIndex) -> np.ndarray:
+    """Extract contiguous UTC int64 epoch nanoseconds without calling .date/.time."""
+    return np.ascontiguousarray(et_idx.as_unit("ns").asi8, dtype=np.int64)
+
+
 def compute_anchored_vwap(
     bars_df: pd.DataFrame,
     anchor_date: date | str,
@@ -170,6 +176,24 @@ def compute_anchored_vwap(
         if "volume" in bars_df.columns
         else np.zeros(len(bars_df), dtype=float)
     )
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = _extract_ts_ns(et_idx)
+        out = np.asarray(
+            core.compute_anchored_vwap_fast(
+                ts_ns,
+                np.ascontiguousarray(high, dtype=np.float64),
+                np.ascontiguousarray(low, dtype=np.float64),
+                np.ascontiguousarray(close, dtype=np.float64),
+                np.ascontiguousarray(vol, dtype=np.float64),
+                anchor_d.toordinal(),
+            ),
+            dtype=np.float64,
+        )
+        return pd.Series(
+            out, index=bars_df.index, name=f"avwap_{anchor_d.isoformat()}", dtype=float
+        )
+
     tp = (high + low + close) / 3.0
 
     dates = et_idx.date
@@ -234,6 +258,28 @@ def compute_rolling_multi_anchor_avwaps(
         if "volume" in bars_df.columns
         else np.zeros(n, dtype=float)
     )
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = _extract_ts_ns(et_idx)
+        av_a, av_b, av_c, cb_px = core.compute_rolling_multi_anchor_avwaps_fast(
+            ts_ns,
+            np.ascontiguousarray(opens, dtype=np.float64),
+            np.ascontiguousarray(highs, dtype=np.float64),
+            np.ascontiguousarray(lows, dtype=np.float64),
+            np.ascontiguousarray(closes, dtype=np.float64),
+            np.ascontiguousarray(vol, dtype=np.float64),
+            int(lookback_sessions),
+        )
+        return pd.DataFrame(
+            {
+                "avwap_macro_high_A": np.asarray(av_a, dtype=np.float64),
+                "avwap_climax_low_B": np.asarray(av_b, dtype=np.float64),
+                "avwap_lower_high_C": np.asarray(av_c, dtype=np.float64),
+                "climax_low_B_price": np.asarray(cb_px, dtype=np.float64),
+            },
+            index=bars_df.index,
+        )
+
     tp = (highs + lows + closes) / 3.0
     clean_vol = np.where(np.isfinite(vol) & (vol > 0.0), vol, 0.0)
 
@@ -337,6 +383,28 @@ def compute_intraday_vwap_bands(bars_df: pd.DataFrame) -> pd.DataFrame:
     low = bars_df["low"].to_numpy(dtype=float)
     close = bars_df["close"].to_numpy(dtype=float)
     vol = bars_df["volume"].to_numpy(dtype=float)
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = _extract_ts_ns(et_idx)
+        vw, sg, p1, m1, p2, m2 = core.compute_intraday_vwap_bands_fast(
+            ts_ns,
+            np.ascontiguousarray(high, dtype=np.float64),
+            np.ascontiguousarray(low, dtype=np.float64),
+            np.ascontiguousarray(close, dtype=np.float64),
+            np.ascontiguousarray(vol, dtype=np.float64),
+        )
+        return pd.DataFrame(
+            {
+                "intraday_vwap": np.asarray(vw, dtype=np.float64),
+                "vwap_sigma": np.asarray(sg, dtype=np.float64),
+                "vwap_plus1": np.asarray(p1, dtype=np.float64),
+                "vwap_minus1": np.asarray(m1, dtype=np.float64),
+                "vwap_plus2": np.asarray(p2, dtype=np.float64),
+                "vwap_minus2": np.asarray(m2, dtype=np.float64),
+            },
+            index=bars_df.index,
+        )
+
     tp = (high + low + close) / 3.0
 
     n = len(bars_df)
@@ -571,6 +639,38 @@ def compute_rvol_5m(
         return pd.Series(dtype=float, name="rvol_5m")
 
     et_idx = _to_et_index(bars_5m)
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = _extract_ts_ns(et_idx)
+        vol_arr = np.ascontiguousarray(bars_5m["volume"].to_numpy(dtype=float), dtype=np.float64)
+        reset_ords = (
+            sorted(
+                {
+                    (
+                        d
+                        if isinstance(d, date) and not isinstance(d, datetime)
+                        else date.fromisoformat(str(d).strip()[:10])
+                    ).toordinal()
+                    for d in epoch_reset_dates
+                }
+            )
+            if epoch_reset_dates
+            else []
+        )
+        rvol_list = core.compute_rvol_5m_fast(
+            ts_ns,
+            vol_arr,
+            int(lookback_sessions),
+            int(min_periods),
+            reset_ords,
+        )
+        return pd.Series(
+            np.asarray(rvol_list, dtype=np.float64),
+            index=bars_5m.index,
+            name="rvol_5m",
+            dtype=float,
+        )
+
     hhmm_arr = et_idx.strftime("%H:%M")
     if epoch_reset_dates:
         reset_d = sorted(
@@ -638,17 +738,45 @@ def compute_causal_vpa_5m_features(
 
     n = len(bars_5m)
     et_idx = _to_et_index(bars_5m)
+    opens = bars_5m["open"].to_numpy(dtype=float)
+    highs = bars_5m["high"].to_numpy(dtype=float)
+    lows = bars_5m["low"].to_numpy(dtype=float)
+    closes = bars_5m["close"].to_numpy(dtype=float)
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = _extract_ts_ns(et_idx)
+        rvol_arr = np.ascontiguousarray(
+            rvol_5m.reindex(bars_5m.index).to_numpy(dtype=float), dtype=np.float64
+        )
+        sr, clv, up, lo_w, pr1, pr2 = core.compute_causal_vpa_5m_fast(
+            ts_ns,
+            np.ascontiguousarray(opens, dtype=np.float64),
+            np.ascontiguousarray(highs, dtype=np.float64),
+            np.ascontiguousarray(lows, dtype=np.float64),
+            np.ascontiguousarray(closes, dtype=np.float64),
+            rvol_arr,
+            int(spread_lookback_bars),
+            int(spread_min_periods),
+        )
+        return pd.DataFrame(
+            {
+                "spread_ratio_5m": np.asarray(sr, dtype=np.float64),
+                "clv_5m": np.asarray(clv, dtype=np.float64),
+                "upper_wick_ratio_5m": np.asarray(up, dtype=np.float64),
+                "lower_wick_ratio_5m": np.asarray(lo_w, dtype=np.float64),
+                "prev_rvol_5m": np.asarray(pr1, dtype=np.float64),
+                "prev2_rvol_5m": np.asarray(pr2, dtype=np.float64),
+            },
+            index=bars_5m.index,
+            dtype=float,
+        )
+
     et_times = et_idx.time
     is_rth = np.asarray(
         (et_times >= time(9, 30, 0)) & (et_times < time(16, 0, 0)),
         dtype=bool,
     )
     dates = et_idx.date
-
-    opens = bars_5m["open"].to_numpy(dtype=float)
-    highs = bars_5m["high"].to_numpy(dtype=float)
-    lows = bars_5m["low"].to_numpy(dtype=float)
-    closes = bars_5m["close"].to_numpy(dtype=float)
 
     clv_arr = np.full(n, np.nan, dtype=float)
     upper_arr = np.full(n, np.nan, dtype=float)
@@ -743,13 +871,34 @@ def compute_vix_intraday_vwap(
         return pd.Series(dtype=float, name="vix_intraday_vwap"), "TWAP_FALLBACK"
 
     et_idx = _to_et_index(vix_bars)
-    has_volume = (
-        "volume" in vix_bars.columns
-        and bool((vix_bars["volume"].fillna(0.0).to_numpy(dtype=float) > 0.0).any())
+    has_vol_col = "volume" in vix_bars.columns
+    vol_clean = (
+        vix_bars["volume"].fillna(0.0).to_numpy(dtype=float)
+        if has_vol_col
+        else np.zeros(len(vix_bars), dtype=float)
     )
+    has_volume = has_vol_col and bool((vol_clean > 0.0).any())
     high = vix_bars["high"].to_numpy(dtype=float)
     low = vix_bars["low"].to_numpy(dtype=float)
     close = vix_bars["close"].to_numpy(dtype=float)
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = _extract_ts_ns(et_idx)
+        out_list, used_vwap = core.compute_vix_intraday_vwap_fast(
+            ts_ns,
+            np.ascontiguousarray(high, dtype=np.float64),
+            np.ascontiguousarray(low, dtype=np.float64),
+            np.ascontiguousarray(close, dtype=np.float64),
+            np.ascontiguousarray(vol_clean, dtype=np.float64),
+            has_volume,
+        )
+        mode: Literal["VWAP", "TWAP_FALLBACK"] = "VWAP" if used_vwap else "TWAP_FALLBACK"
+        return pd.Series(
+            np.asarray(out_list, dtype=np.float64),
+            index=vix_bars.index,
+            name="vix_intraday_vwap",
+        ), mode
+
     tp = (high + low + close) / 3.0
 
     et_dates = et_idx.date

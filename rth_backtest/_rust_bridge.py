@@ -31,6 +31,108 @@ SyntheticLegTuple = tuple[
     int,
     str,
 ]
+CalendarGateTuple = tuple[bool, bool, bool, int | None, list[str]]
+VolumeProfileTuple = tuple[
+    list[float],
+    list[float],
+    float,
+    float,
+    float,
+    list[float],
+    list[float],
+    float,
+    float,
+    float,
+]
+EtBarFieldsTuple = tuple[list[int], list[int], bytes]
+VwapBandsTuple = tuple[
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]
+VpaFeaturesTuple = tuple[
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]
+RollingAvwapsTuple = tuple[list[float], list[float], list[float], list[float]]
+SessionLiquidityTuple = tuple[
+    int,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float,
+    float | None,
+    float | None,
+    float | None,
+    int,
+]
+
+
+class RustCalendarGateIndexProtocol(Protocol):
+    """Typed interface for an instance of ``rth_rust_core.RustCalendarGateIndex``."""
+
+    def evaluate_at_ns(self, as_of_utc_ns: int) -> CalendarGateTuple: ...
+
+
+class RustCalendarGateIndexClassProtocol(Protocol):
+    """Typed constructor surface for ``rth_rust_core.RustCalendarGateIndex``."""
+
+    def __call__(
+        self,
+        catalysts: list[tuple[int, bool, str]],
+        opex_ords: list[int],
+        pre_cutoff_sec: int,
+        post_observe_end_sec: int,
+        opex_thu_cutoff_sec: int,
+    ) -> RustCalendarGateIndexProtocol: ...
+
+
+class RustIncrementalVolumeProfileProtocol(Protocol):
+    """Typed interface for an instance of ``rth_rust_core.RustIncrementalVolumeProfile``."""
+
+    def add_bar(self, high: float, low: float, close: float, volume: float) -> None: ...
+
+    def add_bars_slice(
+        self,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+    ) -> None: ...
+
+    def merge_from(self, other: RustIncrementalVolumeProfileProtocol) -> None: ...
+
+    def clone_profile(self) -> RustIncrementalVolumeProfileProtocol: ...
+
+    def snapshot(self) -> VolumeProfileTuple: ...
+
+
+class RustIncrementalVolumeProfileClassProtocol(Protocol):
+    """Typed constructor surface for ``rth_rust_core.RustIncrementalVolumeProfile``."""
+
+    def __call__(
+        self,
+        bucket_size: float = 0.25,
+        value_area_pct: float = 0.70,
+        hvn_std_mult: float = 1.0,
+        lvn_std_mult: float = 0.5,
+        lvn_percentile: float = 25.0,
+        proportional: bool = True,
+    ) -> RustIncrementalVolumeProfileProtocol: ...
 
 
 class RustGexResultProtocol(Protocol):
@@ -575,6 +677,99 @@ class RustCoreModuleProtocol(Protocol):
 
     @property
     def RustSyntheticChainGenerator(self) -> RustSyntheticChainGeneratorClassProtocol: ...
+
+    @property
+    def RustCalendarGateIndex(self) -> RustCalendarGateIndexClassProtocol: ...
+
+    @property
+    def RustIncrementalVolumeProfile(self) -> RustIncrementalVolumeProfileClassProtocol: ...
+
+    def compute_volume_profile_arrays(
+        self,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+        bucket_size: float = 0.25,
+        value_area_pct: float = 0.70,
+        hvn_std_mult: float = 1.0,
+        lvn_std_mult: float = 0.5,
+        lvn_percentile: float = 25.0,
+        proportional: bool = True,
+    ) -> VolumeProfileTuple: ...
+
+    def extract_et_bar_fields(self, ts_ns_buf: object) -> EtBarFieldsTuple: ...
+
+    def compute_intraday_vwap_bands_fast(
+        self,
+        ts_ns_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+    ) -> VwapBandsTuple: ...
+
+    def compute_vix_intraday_vwap_fast(
+        self,
+        ts_ns_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+        has_positive_volume: bool,
+    ) -> tuple[list[float], bool]: ...
+
+    def compute_rvol_5m_fast(
+        self,
+        ts_ns_buf: object,
+        vols_buf: object,
+        lookback_sessions: int,
+        min_periods: int,
+        epoch_reset_ords: list[int],
+    ) -> list[float]: ...
+
+    def compute_causal_vpa_5m_fast(
+        self,
+        ts_ns_buf: object,
+        opens_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        rvol_buf: object,
+        spread_lookback_bars: int,
+        spread_min_periods: int,
+    ) -> VpaFeaturesTuple: ...
+
+    def compute_anchored_vwap_fast(
+        self,
+        ts_ns_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+        anchor_ord: int,
+    ) -> list[float]: ...
+
+    def compute_rolling_multi_anchor_avwaps_fast(
+        self,
+        ts_ns_buf: object,
+        opens_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+        lookback_sessions: int,
+    ) -> RollingAvwapsTuple: ...
+
+    def preindex_session_liquidity_fast(
+        self,
+        ts_ns_buf: object,
+        opens_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        gap_min_pct: float,
+    ) -> list[SessionLiquidityTuple]: ...
 
     def norm_cdf(self, x: float) -> float: ...
 

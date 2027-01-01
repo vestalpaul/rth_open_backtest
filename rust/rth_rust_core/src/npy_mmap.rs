@@ -8,7 +8,7 @@ use std::sync::Arc;
 use memmap2::Mmap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyByteArray, PyByteArrayMethods, PyBytes};
 use serde::Deserialize;
 
 /// A contiguous immutable typed slice backed either by a zero-copy OS ``Mmap``
@@ -276,7 +276,40 @@ pub fn load_npy_mmap<T: Copy + Send + Sync + 'static>(
     }
 }
 
-pub fn load_py_buffer<T: Copy + Send + Sync + 'static>(
+/// Scalar types accepted by [`load_py_buffer`] with PEP 3118 `memoryview.format` validation.
+pub trait BufferScalar: Copy + Send + Sync + 'static {
+    fn matches_memoryview_format(stripped_code: &str, itemsize: usize) -> bool;
+}
+
+impl BufferScalar for f64 {
+    #[inline]
+    fn matches_memoryview_format(stripped_code: &str, itemsize: usize) -> bool {
+        stripped_code == "d" && itemsize == 8
+    }
+}
+
+impl BufferScalar for i64 {
+    #[inline]
+    fn matches_memoryview_format(stripped_code: &str, itemsize: usize) -> bool {
+        matches!(stripped_code, "q" | "l") && itemsize == 8
+    }
+}
+
+impl BufferScalar for i32 {
+    #[inline]
+    fn matches_memoryview_format(stripped_code: &str, itemsize: usize) -> bool {
+        matches!(stripped_code, "i" | "l") && itemsize == 4
+    }
+}
+
+impl BufferScalar for u8 {
+    #[inline]
+    fn matches_memoryview_format(stripped_code: &str, itemsize: usize) -> bool {
+        stripped_code == "B" && itemsize == 1
+    }
+}
+
+pub fn load_py_buffer<T: BufferScalar>(
     obj: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<TypedArray<T>> {
@@ -284,13 +317,78 @@ pub fn load_py_buffer<T: Copy + Send + Sync + 'static>(
     let owned_bytes;
     let slice: &[u8] = if let Ok(py_bytes) = obj.downcast::<PyBytes>() {
         py_bytes.as_bytes()
+    } else if let Ok(py_bytearray) = obj.downcast::<PyByteArray>() {
+        owned_bytes = py_bytearray.to_vec();
+        owned_bytes.as_slice()
     } else {
-        let b_obj = obj.call_method0("tobytes").map_err(|e| {
+        let mv = obj
+            .py()
+            .import("builtins")
+            .and_then(|b| b.getattr("memoryview"))
+            .and_then(|cls| cls.call1((obj,)))
+            .map_err(|e| {
+                PyValueError::new_err(format!("Failed to create memoryview for '{name}': {e}"))
+            })?;
+        let ndim: usize = mv
+            .getattr("ndim")
+            .and_then(|v| v.extract())
+            .map_err(|e| {
+                PyValueError::new_err(format!("Failed to read memoryview.ndim for '{name}': {e}"))
+            })?;
+        if ndim != 1 {
+            return Err(PyValueError::new_err(format!(
+                "Buffer '{name}' must be 1-D, got ndim={ndim}"
+            )));
+        }
+        let itemsize: usize = mv
+            .getattr("itemsize")
+            .and_then(|v| v.extract())
+            .map_err(|e| {
+                PyValueError::new_err(format!(
+                    "Failed to read memoryview.itemsize for '{name}': {e}"
+                ))
+            })?;
+        if itemsize != elem_size {
+            return Err(PyValueError::new_err(format!(
+                "Buffer '{name}' itemsize mismatch: got {itemsize}, expected {elem_size}"
+            )));
+        }
+        let fmt: String = mv
+            .getattr("format")
+            .and_then(|v| v.extract())
+            .map_err(|e| {
+                PyValueError::new_err(format!(
+                    "Failed to read memoryview.format for '{name}': {e}"
+                ))
+            })?;
+        if fmt.starts_with('>') || fmt.starts_with('!') {
+            return Err(PyValueError::new_err(format!(
+                "Buffer '{name}' must not be big-endian, got format '{fmt}'"
+            )));
+        }
+        let stripped = fmt
+            .strip_prefix('@')
+            .or_else(|| fmt.strip_prefix('='))
+            .or_else(|| fmt.strip_prefix('<'))
+            .or_else(|| fmt.strip_prefix('|'))
+            .unwrap_or(fmt.as_str());
+        if !T::matches_memoryview_format(stripped, itemsize) {
+            return Err(PyValueError::new_err(format!(
+                "Buffer '{name}' dtype mismatch: got format '{fmt}' (itemsize={itemsize})"
+            )));
+        }
+        let b_obj = mv.call_method0("tobytes").map_err(|e| {
             PyValueError::new_err(format!("Failed to extract bytes for '{name}': {e}"))
         })?;
-        owned_bytes = b_obj.downcast::<PyBytes>().map_err(|_| {
-            PyValueError::new_err(format!("tobytes() for '{name}' did not return bytes"))
-        })?.as_bytes().to_vec();
+        owned_bytes = b_obj
+            .downcast::<PyBytes>()
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "memoryview.tobytes() for '{name}' did not return bytes"
+                ))
+            })?
+            .as_bytes()
+            .to_vec();
         owned_bytes.as_slice()
     };
     if slice.len() % elem_size != 0 {
@@ -319,5 +417,34 @@ mod tests {
         assert_eq!(off, 10 + dict.len());
         assert_eq!(n, 3);
         assert!(parse_npy_header(&buf, "<i8", "test.npy").is_err());
+    }
+
+    #[test]
+    fn test_buffer_scalar_matches_memoryview_format() {
+        // f64
+        assert!(f64::matches_memoryview_format("d", 8));
+        assert!(!f64::matches_memoryview_format("f", 4));
+        assert!(!f64::matches_memoryview_format("d", 4));
+        assert!(!f64::matches_memoryview_format("q", 8));
+
+        // i64
+        assert!(i64::matches_memoryview_format("q", 8));
+        assert!(i64::matches_memoryview_format("l", 8));
+        assert!(!i64::matches_memoryview_format("l", 4));
+        assert!(!i64::matches_memoryview_format("i", 4));
+        assert!(!i64::matches_memoryview_format("d", 8));
+
+        // i32 (LLP64 Windows long is 4 bytes)
+        assert!(i32::matches_memoryview_format("i", 4));
+        assert!(i32::matches_memoryview_format("l", 4));
+        assert!(!i32::matches_memoryview_format("l", 8));
+        assert!(!i32::matches_memoryview_format("q", 8));
+        assert!(!i32::matches_memoryview_format("f", 4));
+
+        // u8 rejects bool ("?") and signed int8 ("b")
+        assert!(u8::matches_memoryview_format("B", 1));
+        assert!(!u8::matches_memoryview_format("B", 2));
+        assert!(!u8::matches_memoryview_format("?", 1));
+        assert!(!u8::matches_memoryview_format("b", 1));
     }
 }

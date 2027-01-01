@@ -12,6 +12,11 @@ from typing import Literal, cast
 import numpy as np
 import pandas as pd
 
+from rth_backtest._rust_bridge import (
+    RustCalendarGateIndexProtocol,
+    get_rust_core,
+    is_rust_enabled,
+)
 from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.chain_store import OptionChainSnapshot, OptionContract
 from rth_backtest.options.pricing import (
@@ -606,6 +611,44 @@ def _parse_hhmmss(raw: str) -> time:
     return time(hour=parts[0], minute=parts[1], second=parts[2] if len(parts) > 2 else 0)
 
 
+def _time_to_sec(t: time) -> int:
+    return t.hour * 3600 + t.minute * 60 + t.second
+
+
+_CalGateCacheKey = tuple[
+    tuple[tuple[str, str, bool], ...],
+    tuple[str, ...],
+    str,
+    str,
+    str,
+]
+_CAL_GATE_CACHE_MAX = 64
+_CAL_GATE_CACHE: dict[_CalGateCacheKey, RustCalendarGateIndexProtocol] = {}
+
+
+def build_rust_calendar_gate_index(
+    config: InstitutionalOptionsConfig,
+) -> RustCalendarGateIndexProtocol | None:
+    """Build a reusable Rust calendar-gate index for ``config``, or ``None`` if disabled."""
+    core = get_rust_core()
+    if core is None:
+        return None
+    l1 = config.layer1
+    catalysts: list[tuple[int, bool, str]] = [
+        (
+            int(to_et_timestamp(cat.timestamp_et).as_unit("ns").value),
+            bool(cat.block_overnight_holds),
+            cat.name,
+        )
+        for cat in config.macro_catalysts_et
+    ]
+    opex_ords = [date.fromisoformat(s.strip()).toordinal() for s in config.opex_dates]
+    pre_sec = _time_to_sec(_parse_hhmmss(l1.pre_catalyst_cutoff_et))
+    post_sec = _time_to_sec(_parse_hhmmss(l1.post_catalyst_observe_end_et))
+    opex_sec = _time_to_sec(_parse_hhmmss(l1.opex_thursday_cutoff_et))
+    return core.RustCalendarGateIndex(catalysts, opex_ords, pre_sec, post_sec, opex_sec)
+
+
 def evaluate_calendar_gates(
     as_of_et: pd.Timestamp | datetime | str,
     config: InstitutionalOptionsConfig,
@@ -613,6 +656,38 @@ def evaluate_calendar_gates(
     """Evaluate Section 2.3 Macro Catalyst and OpEx Pin Gates in ``America/New_York``."""
     ts_et = to_et_timestamp(as_of_et)
     l1 = config.layer1
+    if is_rust_enabled():
+        key: _CalGateCacheKey = (
+            tuple(
+                (c.name, c.timestamp_et, c.block_overnight_holds)
+                for c in config.macro_catalysts_et
+            ),
+            tuple(config.opex_dates),
+            l1.pre_catalyst_cutoff_et,
+            l1.post_catalyst_observe_end_et,
+            l1.opex_thursday_cutoff_et,
+        )
+        idx = _CAL_GATE_CACHE.get(key)
+        if idx is None:
+            idx = build_rust_calendar_gate_index(config)
+            if idx is not None:
+                if len(_CAL_GATE_CACHE) >= _CAL_GATE_CACHE_MAX:
+                    _CAL_GATE_CACHE.pop(next(iter(_CAL_GATE_CACHE)))
+                _CAL_GATE_CACHE[key] = idx
+        if idx is not None:
+            post_cat, prohib_ov, opex_pin, min_exp_ord, reasons_l = idx.evaluate_at_ns(
+                int(ts_et.as_unit("ns").value)
+            )
+            return CalendarGateState(
+                as_of_et=ts_et,
+                post_catalyst_observe_only=post_cat,
+                prohibit_overnight_0_2_dte=prohib_ov,
+                opex_pin_gate_active=opex_pin,
+                min_allowed_expiration=(
+                    date.fromordinal(min_exp_ord) if min_exp_ord is not None else None
+                ),
+                active_reasons=tuple(reasons_l),
+            )
     cur_date = ts_et.date()
     cur_time = ts_et.time()
 

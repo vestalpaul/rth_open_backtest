@@ -341,6 +341,14 @@ fn filter_liquid_and_tier<'a>(
         if c.open_interest < min_option_open_interest {
             continue;
         }
+        if !c.bid.is_finite()
+            || !c.ask.is_finite()
+            || !c.mid.is_finite()
+            || c.bid < 0.0
+            || c.ask < c.bid
+        {
+            continue;
+        }
         if c.mid <= 0.0 {
             continue;
         }
@@ -1223,5 +1231,42 @@ mod tests {
         assert_eq!(hit.1, 505.0);
         assert_eq!(hit.2, 2.00);
         assert_eq!(hit.3, 0.22);
+    }
+
+    #[test]
+    fn test_filter_liquid_and_tier_rejects_non_finite_and_crossed_quotes() {
+        let as_of = crate::dte::date_ord_from_civil(2024, 1, 5) as i32;
+        let exp = crate::dte::date_ord_from_civil(2024, 1, 8) as i32;
+        let make_row = |idx: usize, bid: f64, ask: f64, mid: f64| ActiveSelectionRow {
+            row_idx: idx,
+            exp_ord: exp,
+            dte_cal: 3,
+            dte_trad: 1.0,
+            is_call: true,
+            strike: 500.0,
+            bid,
+            ask,
+            mid,
+            iv: 0.22,
+            delta: 0.50,
+            open_interest: 500,
+        };
+        let rows = [
+            make_row(0, f64::INFINITY, 2.10, 2.05),
+            make_row(1, 2.00, f64::INFINITY, 2.05),
+            make_row(2, 2.00, 2.10, f64::INFINITY),
+            make_row(3, f64::NAN, 2.10, 2.05),
+            make_row(4, 2.00, f64::NAN, 2.05),
+            make_row(5, 2.00, 2.10, f64::NAN),
+            make_row(6, -0.05, 2.10, 1.025),
+            make_row(7, 2.20, 2.10, 2.15),
+            make_row(8, 2.00, 2.10, 2.05),
+        ];
+        let pool: Vec<&ActiveSelectionRow> = rows.iter().collect();
+        let (liq, in_tier) = filter_liquid_and_tier(&pool, as_of, None, 100, 1.0, 0.25, 1, 5);
+        assert_eq!(liq.len(), 1);
+        assert_eq!(liq[0].row_idx, 8);
+        assert_eq!(in_tier.len(), 1);
+        assert_eq!(in_tier[0].row_idx, 8);
     }
 }

@@ -1,19 +1,28 @@
 //! PyO3 ABI3 extension module exposing zero-copy option chain storage and BS/DTE kernels.
 
 mod bs_math;
+mod calendar;
 mod dte;
+mod features;
 mod gex;
 mod npy_mmap;
 mod selection;
 mod store;
 mod synthetic;
+mod volume_profile;
 
 use pyo3::prelude::*;
 
 use crate::bs_math::{bs_greeks_impl, bs_price_impl, norm_cdf as norm_cdf_impl, norm_ppf_impl};
+use crate::calendar::RustCalendarGateIndex;
 use crate::dte::{
     add_trading_days_ord, calendar_years_to_expiry_impl, trading_days_to_expiry_impl,
     trading_session_dte_impl, years_to_expiry_impl,
+};
+use crate::features::{
+    compute_anchored_vwap_fast, compute_causal_vpa_5m_fast, compute_intraday_vwap_bands_fast,
+    compute_rolling_multi_anchor_avwaps_fast, compute_rvol_5m_fast, compute_vix_intraday_vwap_fast,
+    extract_et_bar_fields, preindex_session_liquidity_fast,
 };
 use crate::gex::RustGexResult;
 use crate::selection::RustContractSelectionResult;
@@ -23,6 +32,7 @@ use crate::synthetic::{
     strike_increment as strike_increment_impl, RustSyntheticChainColumns,
     RustSyntheticChainGenerator,
 };
+use crate::volume_profile::{compute_volume_profile_arrays, RustIncrementalVolumeProfile};
 
 #[pyfunction]
 fn norm_cdf(x: f64) -> f64 {
@@ -117,10 +127,21 @@ fn rth_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(strike_increment, m)?)?;
     m.add_function(wrap_pyfunction!(round_strike_default, m)?)?;
     m.add_function(wrap_pyfunction!(format_occ_symbol, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_volume_profile_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_et_bar_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_intraday_vwap_bands_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_vix_intraday_vwap_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_rvol_5m_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_causal_vpa_5m_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_anchored_vwap_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_rolling_multi_anchor_avwaps_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(preindex_session_liquidity_fast, m)?)?;
     m.add_class::<RustGexResult>()?;
     m.add_class::<RustContractSelectionResult>()?;
     m.add_class::<RustCsrChainStore>()?;
     m.add_class::<RustSyntheticChainGenerator>()?;
     m.add_class::<RustSyntheticChainColumns>()?;
+    m.add_class::<RustCalendarGateIndex>()?;
+    m.add_class::<RustIncrementalVolumeProfile>()?;
     Ok(())
 }

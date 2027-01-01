@@ -82,13 +82,32 @@ from rth_backtest.strategies.institutional_short_dte import (
 from rth_backtest.strategies.institutional_short_dte import (
     runner as runner_mod,
 )
+from rth_backtest.strategies.institutional_short_dte.config import MacroCatalyst
 from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+    IncrementalVolumeProfile,
+    compute_volume_profile,
+    compute_volume_profile_from_arrays,
     evaluate_free_spread_runner_lock,
+    merge_incremental_volume_profiles,
+    select_option_contract_with_reason,
 )
-from rth_backtest.strategies.institutional_short_dte.regime import CalendarGateState
+from rth_backtest.strategies.institutional_short_dte.regime import (
+    CalendarGateState,
+    build_rust_calendar_gate_index,
+    evaluate_calendar_gates,
+)
 from rth_backtest.strategies.institutional_short_dte.runner import (
     _extract_chain_em_inputs,
     _mark_position_quotes,
+    _preindex_session_liquidity,
+)
+from rth_backtest.strategies.institutional_short_dte.signals import (
+    compute_anchored_vwap,
+    compute_causal_vpa_5m_features,
+    compute_intraday_vwap_bands,
+    compute_rolling_multi_anchor_avwaps,
+    compute_rvol_5m,
+    compute_vix_intraday_vwap,
 )
 
 
@@ -3446,8 +3465,10 @@ def test_m8_synthetic_get_chain_and_ties_to_even_parity(
         )
 
         monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        assert adapter._get_rust_gen() is not None
         snap_rs = adapter.get_chain("SPY", ts, spot, causal_iv=0.23, min_dte=0, max_dte=14)
         monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        assert adapter._get_rust_gen() is None
         snap_py = adapter.get_chain("SPY", ts, spot, causal_iv=0.23, min_dte=0, max_dte=14)
         monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
 
@@ -3690,3 +3711,1283 @@ def test_m8_synthetic_20session_multisymbol_and_hide_future(
     assert res_orig_cut.portfolio.trades == res_mut_cut.portfolio.trades
     assert res_orig_cut.telemetry_records == res_mut_cut.telemetry_records
     assert res_orig_cut.portfolio.equity_curve.equals(res_mut_cut.portfolio.equity_curve)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2A Closure: P2A-LOW-01, P2A-LOW-02, P2A-LOW-03
+# ---------------------------------------------------------------------------
+
+
+def test_p2a_low_01_invalid_spot_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    core = get_rust_core()
+    assert core is not None
+    gen = core.RustSyntheticChainGenerator(
+        1.15, 0.045, 0.012, 0.01, 0.002, 0.25, 0.05, 1.50, [0, 1, 2, 3, 5, 7], 8
+    )
+    adapter = CausalSyntheticChainAdapter(
+        risk_free_rate=0.045,
+        dividend_yield=0.012,
+        min_half_spread=0.01,
+        spread_pct_of_mid=0.002,
+    )
+    ts = _ts("2025-06-02 10:00:00")
+    ns = _timestamp_to_utc_ns(ts)
+    exp = date(2025, 6, 4)
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    for bad_spot in (0.0, -10.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            gen.mark_position_at_ns(
+                ns, True, exp.toordinal(), 500.0, None, False, bad_spot, 0.22
+            )
+        with pytest.raises(ValueError):
+            adapter.mark_position_fast(
+                "SPY",
+                ts,
+                right="C",
+                expiration=exp,
+                long_strike=500.0,
+                short_strike=None,
+                is_credit_spread=False,
+                spot_price=bad_spot,
+                causal_iv=0.22,
+                entry_iv=0.22,
+                short_entry_iv=None,
+                use_calendar_time=False,
+                min_dte=0,
+                max_dte=14,
+            )
+        with pytest.raises(ValueError):
+            adapter.mark_position_1m_window_fast(
+                "SPY",
+                [ts],
+                [ns],
+                [bad_spot],
+                right="C",
+                expiration=exp,
+                long_strike=500.0,
+                short_strike=None,
+                is_credit_spread=False,
+                causal_iv=0.22,
+            )
+
+
+def test_p2a_low_02_overnight_missing_quote_gates_bs_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = _weekday_dates(date(2025, 5, 5), 14)
+    day1 = days[-2]
+    day2 = days[-1]
+    exp_d = day2 + timedelta(days=3)
+    if exp_d.weekday() >= 5:
+        exp_d = exp_d + timedelta(days=(7 - exp_d.weekday()))
+
+    bars_5m, vix_5m, tick_1m = _make_put_a_bars_multi(days, trigger_days=(day1,))
+    # Keep Day 1 close mild so the trade enters on Day 1 and holds overnight into Day 2.
+    spy_5m = bars_5m["SPY"]
+    d1_late = to_et_timestamp(datetime.combine(day1, time(9, 50, 0)))
+    for hh, mm in ((9, 50), (9, 55), (10, 0), (10, 5), (10, 10), (10, 15)):
+        ts_k = to_et_timestamp(datetime.combine(day1, time(hh, mm, 0)))
+        spy_5m.loc[ts_k, ["open", "high", "low", "close"]] = [599.9, 600.1, 599.7, 599.9]
+    assert d1_late in spy_5m.index
+
+    spy_1m = _expand_5m_to_1m(spy_5m)
+    # Inject a violent Day-2 09:32 ET adverse spike up that would trigger PUT hard stop
+    # if BS fallback ran without a same-session Day-2 historical chain quote.
+    wick_ts = to_et_timestamp(datetime.combine(day2, time(9, 32, 0)))
+    spy_1m.loc[wick_ts, ["open", "high", "low", "close"]] = [600.0, 640.0, 599.8, 600.0]
+
+    # Build chain rows for all days, but on Day 2 omit quotes before 09:35 ET.
+    raw_rows = _build_synthetic_chain_rows_for_days(days, spy_5m, iv=0.22)
+    filtered_rows: list[dict[str, object]] = []
+    for row in raw_rows:
+        r_ts = cast(pd.Timestamp, row["as_of_et"])
+        if r_ts.date() == day2 and r_ts.time() < time(9, 35, 0):
+            continue
+        filtered_rows.append(row)
+    # Ensure Day 1 has an explicit 3-5 DTE contract so it can stay open overnight.
+    for t_s in (time(9, 45, 0), time(9, 50, 0), time(9, 55, 0), time(10, 0, 0), time(15, 45, 0)):
+        ts_d1 = to_et_timestamp(datetime.combine(day1, t_s))
+        t_y = max(years_to_expiry(ts_d1, exp_d), 1e-4)
+        for strike in range(594, 607):
+            for right_v in ("C", "P"):
+                right_t: OptionRight = right_v
+                px = bs_price(600.0, float(strike), t_y, 0.045, 0.22, right_t)
+                g = bs_greeks(600.0, float(strike), t_y, 0.045, 0.22, right_t)
+                hs = 0.02
+                bid = max(0.01, px - hs)
+                ask = bid + 2.0 * hs
+                filtered_rows.append(
+                    _make_contract_row(
+                        as_of_et=ts_d1,
+                        spot=600.0,
+                        expiration=exp_d,
+                        right=right_t,
+                        strike=float(strike),
+                        bid=bid,
+                        ask=ask,
+                        mid=0.5 * (bid + ask),
+                        iv=0.22,
+                        delta=g.delta,
+                        gamma=g.gamma,
+                        theta=g.theta,
+                        vega=g.vega,
+                        oi=2000,
+                        volume=500,
+                    )
+                )
+    # Add Day 2 09:35 ET quote so position gets marked once Day 2 quotes arrive.
+    ts_d2_0935 = to_et_timestamp(datetime.combine(day2, time(9, 35, 0)))
+    t_y2 = max(years_to_expiry(ts_d2_0935, exp_d), 1e-4)
+    for strike in range(594, 607):
+        for right_v in ("C", "P"):
+            right_t = right_v
+            px = bs_price(600.0, float(strike), t_y2, 0.045, 0.22, right_t)
+            g = bs_greeks(600.0, float(strike), t_y2, 0.045, 0.22, right_t)
+            hs = max(0.01, 0.005 * px)
+            bid = max(0.01, px - hs)
+            ask = bid + 2.0 * hs
+            filtered_rows.append(
+                _make_contract_row(
+                    as_of_et=ts_d2_0935,
+                    spot=600.0,
+                    expiration=exp_d,
+                    right=right_t,
+                    strike=float(strike),
+                    bid=bid,
+                    ask=ask,
+                    mid=0.5 * (bid + ask),
+                    iv=0.22,
+                    delta=g.delta,
+                    gamma=g.gamma,
+                    theta=g.theta,
+                    vega=g.vega,
+                    oi=2000,
+                    volume=500,
+                )
+            )
+
+    c_dir = tmp_path / "p2a_low_02_chains"
+    _write_chain_parquet(c_dir, "SPY", filtered_rows)
+
+    cfg = InstitutionalOptionsConfig(
+        account_equity=150_000.0,
+        primary_symbols=("SPY",),
+        layer1=Layer1Config(),
+        layer2=Layer2Config(enable_put_setup_a=True, enable_call_setup_a=False),
+        layer3=Layer3Config(default_dte_tier="3_5_DTE"),
+        risk=RiskLimitsConfig(
+            put_hard_premium_stop_pct=-0.35,
+            eod_unlocked_flatten_mode="OFF",
+        ),
+    )
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    res_rs = InstitutionalShortDteRunner(
+        cfg,
+        chain_port=HistoricalChainFileAdapter(
+            c_dir, enable_mmap_cache=True, same_session_only=True
+        ),
+    ).run(bars_5m, bars_1m_by_symbol={"SPY": spy_1m}, vix_5m=vix_5m, tick_1m=tick_1m)
+
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    res_py = InstitutionalShortDteRunner(
+        cfg,
+        chain_port=HistoricalChainFileAdapter(
+            c_dir, enable_mmap_cache=True, same_session_only=True
+        ),
+    ).run(bars_5m, bars_1m_by_symbol={"SPY": spy_1m}, vix_5m=vix_5m, tick_1m=tick_1m)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+    assert len(res_rs.portfolio.trades) >= 1
+    assert res_rs.portfolio.trades == res_py.portfolio.trades
+    assert res_rs.telemetry_records == res_py.telemetry_records
+    # None of the trades should be stopped out at Day-2 09:32 ET / 09:33 ET wick.
+    wick_close = cast(pd.Timestamp, wick_ts + pd.Timedelta(minutes=1))
+    for tr in res_rs.portfolio.trades:
+        assert to_et_timestamp(tr.exit_time) != wick_close
+        assert to_et_timestamp(tr.exit_time) != wick_ts
+
+
+def test_p2a_low_03_non_finite_and_crossed_quotes_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core = get_rust_core()
+    assert core is not None
+    ts = _ts("2025-06-02 10:00:00")
+    exp = date(2025, 6, 4)
+    cfg = InstitutionalOptionsConfig(
+        account_equity=50_000.0,
+        primary_symbols=("SPY",),
+        layer1=Layer1Config(),
+        layer2=Layer2Config(),
+        layer3=Layer3Config(default_dte_tier="1_2_DTE"),
+        risk=RiskLimitsConfig(),
+    )
+
+    bad_quotes = (
+        (float("inf"), float("inf"), 1.0),
+        (float("nan"), 1.2, 1.0),
+        (-0.10, 1.0, 0.45),
+        (1.50, 1.20, 1.35),
+    )
+    for bid_v, ask_v, mid_v in bad_quotes:
+        store = core.RustCsrChainStore.from_buffers(
+            np.array([_timestamp_to_utc_ns(ts)], dtype=np.int64).tobytes(),
+            np.array([0, 1], dtype=np.int64).tobytes(),
+            np.array([100.0], dtype=np.float64).tobytes(),
+            np.array([exp.toordinal()], dtype=np.int32).tobytes(),
+            np.array([1], dtype=np.uint8).tobytes(),
+            np.array([100.0], dtype=np.float64).tobytes(),
+            np.array([bid_v], dtype=np.float64).tobytes(),
+            np.array([ask_v], dtype=np.float64).tobytes(),
+            np.array([mid_v], dtype=np.float64).tobytes(),
+            np.array([0.22], dtype=np.float64).tobytes(),
+            np.array([0.04], dtype=np.float64).tobytes(),
+            np.array([2000], dtype=np.int32).tobytes(),
+            delta=np.array([0.45], dtype=np.float64).tobytes(),
+        )
+        tier_cfg = cfg.layer3.contract_tiers["1_2_DTE"]
+        sel_rs = store.select_contract_at_ns(
+            _timestamp_to_utc_ns(ts),
+            True,
+            None,
+            0,
+            14,
+            100.0,
+            True,
+            False,
+            False,
+            False,
+            None,
+            tier_cfg.dte_min,
+            tier_cfg.dte_max,
+            tier_cfg.call_delta_min,
+            tier_cfg.call_delta_max,
+            cfg.layer3.min_option_open_interest,
+            cfg.layer3.max_option_spread_dollars,
+            cfg.layer3.max_option_spread_pct_of_mid,
+            cfg.layer3.credit_spread_max_leg_spread_dollars,
+            cfg.layer3.credit_spread_max_leg_spread_pct_of_mid,
+            cfg.layer3.credit_spread_put_short_delta[0],
+            cfg.layer3.credit_spread_put_short_delta[1],
+            cfg.layer3.spread_width_min_dollars,
+            cfg.layer3.spread_width_max_dollars,
+            cfg.layer3.min_credit_dollars,
+            cfg.layer3.min_credit_to_width_ratio,
+            cfg.risk.option_tick_size,
+            cfg.risk.entry_limit_mid_offset,
+            cfg.risk.contract_multiplier,
+            cfg.layer3.high_iv_rank_threshold,
+            cfg.layer3.high_vix_spread_threshold,
+            cfg.layer3.high_atm_iv_spread_threshold,
+            cfg.layer3.allow_high_iv_call_debit_spread,
+            cfg.layer3.allow_high_iv_put_debit_spread,
+            cfg.layer3.debit_spread_max_leg_spread_dollars,
+            cfg.layer3.enforce_debit_spread_delta_band,
+            cfg.layer3.debit_spread_fallback_to_long_option,
+            cfg.layer3.debit_spread_call_long_delta[0],
+            cfg.layer3.debit_spread_call_long_delta[1],
+            cfg.layer3.debit_spread_call_short_delta[0],
+            cfg.layer3.debit_spread_call_short_delta[1],
+            cfg.layer3.min_contract_iv_put,
+            None,
+            None,
+            None,
+            None,
+        )
+        assert sel_rs.accepted is False
+        assert sel_rs.reject_reason == "OPTION_LIQUIDITY_FILTER"
+
+        snap = OptionChainSnapshot(
+            as_of_et=ts,
+            underlying="SPY",
+            spot_price=100.0,
+            contracts=(
+                _make_contract_obj(
+                    as_of_et=ts,
+                    underlying="SPY",
+                    spot=100.0,
+                    expiration=exp,
+                    right="C",
+                    strike=100.0,
+                    bid=bid_v,
+                    ask=ask_v,
+                    mid=mid_v,
+                    oi=2000,
+                ),
+            ),
+        )
+        monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        plan_py, reason_py = select_option_contract_with_reason(
+            symbol="SPY",
+            direction="CALL",
+            chain=snap,
+            config=cfg,
+        )
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        assert plan_py is None
+        assert reason_py == "OPTION_LIQUIDITY_FILTER"
+
+
+# ---------------------------------------------------------------------------
+# M9: RustCalendarGateIndex Parity (DST, NFP/CPI, FOMC, Weekend, OpEx)
+# ---------------------------------------------------------------------------
+
+
+def test_m9_calendar_gate_index_dst_catalyst_and_opex_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalysts = (
+        MacroCatalyst(
+            timestamp_et="2024-03-11 08:30:00", name="CPI_SPRING", block_overnight_holds=True
+        ),
+        MacroCatalyst(
+            timestamp_et="2024-11-04 08:30:00", name="NFP_FALL", block_overnight_holds=True
+        ),
+        MacroCatalyst(
+            timestamp_et="2025-03-10 08:30:00", name="CPI_25S", block_overnight_holds=True
+        ),
+        MacroCatalyst(
+            timestamp_et="2025-11-03 08:30:00", name="NFP_25F", block_overnight_holds=True
+        ),
+        MacroCatalyst(
+            timestamp_et="2026-03-09 08:30:00", name="CPI_26S", block_overnight_holds=True
+        ),
+        MacroCatalyst(
+            timestamp_et="2026-11-02 08:30:00", name="NFP_26F", block_overnight_holds=True
+        ),
+        MacroCatalyst(
+            timestamp_et="2025-06-18 14:00:00", name="FOMC_1400", block_overnight_holds=False
+        ),
+        MacroCatalyst(
+            timestamp_et="2025-06-16 08:30:00", name="MON_NFP", block_overnight_holds=True
+        ),
+    )
+    cfg = InstitutionalOptionsConfig(
+        account_equity=50_000.0,
+        primary_symbols=("SPY",),
+        macro_catalysts_et=catalysts,
+        opex_dates=("2025-06-20", "2024-03-15", "2026-11-20"),
+    )
+
+    probes: tuple[pd.Timestamp, ...] = (
+        # DST spring-forward / fall-back Sundays (via UTC to avoid ambiguous naive local times)
+        _ts("2024-03-10 01:59:59"),
+        _ts("2024-03-10 03:00:00"),
+        _ts("2024-03-11 09:44:59"),
+        _ts("2024-03-11 09:45:00"),
+        cast(pd.Timestamp, pd.Timestamp("2024-11-03 05:30:00", tz="UTC").tz_convert(ET_TZ)),
+        cast(pd.Timestamp, pd.Timestamp("2024-11-03 06:30:00", tz="UTC").tz_convert(ET_TZ)),
+        _ts("2024-11-04 09:44:59"),
+        _ts("2024-11-04 09:45:00"),
+        _ts("2025-03-09 03:05:00"),
+        _ts("2025-03-10 09:44:59"),
+        _ts("2025-03-10 09:45:00"),
+        cast(pd.Timestamp, pd.Timestamp("2025-11-02 05:45:00", tz="UTC").tz_convert(ET_TZ)),
+        cast(pd.Timestamp, pd.Timestamp("2025-11-02 06:45:00", tz="UTC").tz_convert(ET_TZ)),
+        _ts("2025-11-03 09:44:59"),
+        _ts("2025-11-03 09:45:00"),
+        _ts("2026-03-08 03:15:00"),
+        _ts("2026-03-09 09:44:59"),
+        _ts("2026-03-09 09:45:00"),
+        cast(pd.Timestamp, pd.Timestamp("2026-11-01 05:15:00", tz="UTC").tz_convert(ET_TZ)),
+        cast(pd.Timestamp, pd.Timestamp("2026-11-01 06:15:00", tz="UTC").tz_convert(ET_TZ)),
+        _ts("2026-11-02 09:44:59"),
+        _ts("2026-11-02 09:45:00"),
+        # Friday -> Monday weekend overnight block boundary
+        _ts("2025-06-13 15:44:59"),
+        _ts("2025-06-13 15:45:00"),
+        _ts("2025-06-13 15:59:59"),
+        # 14:00 ET FOMC (block_overnight_holds=False, not <= 09:30)
+        _ts("2025-06-18 09:35:00"),
+        _ts("2025-06-18 13:55:00"),
+        _ts("2025-06-18 15:50:00"),
+        # OpEx Thursday cutoff and Friday pin gate rolls
+        _ts("2025-06-19 15:44:59"),
+        _ts("2025-06-19 15:45:00"),
+        _ts("2025-06-20 09:35:00"),
+        _ts("2025-06-20 15:55:00"),
+        _ts("2024-03-14 15:45:00"),
+        _ts("2024-03-15 10:00:00"),
+        _ts("2026-11-19 15:45:00"),
+        _ts("2026-11-20 10:00:00"),
+    )
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    idx_rs = build_rust_calendar_gate_index(cfg)
+    assert idx_rs is not None
+
+    saw_post = False
+    saw_ov = False
+    saw_opex = False
+    for ts in probes:
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        st_rs = evaluate_calendar_gates(ts, cfg)
+        post_d, ov_d, opex_d, min_ord_d, reasons_d = idx_rs.evaluate_at_ns(_timestamp_to_utc_ns(ts))
+        st_direct = CalendarGateState(
+            as_of_et=ts,
+            post_catalyst_observe_only=post_d,
+            prohibit_overnight_0_2_dte=ov_d,
+            opex_pin_gate_active=opex_d,
+            min_allowed_expiration=(
+                date.fromordinal(min_ord_d) if min_ord_d is not None else None
+            ),
+            active_reasons=tuple(reasons_d),
+        )
+        monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        st_py = evaluate_calendar_gates(ts, cfg)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        assert st_rs == st_py
+        assert st_direct == st_py
+        saw_post = saw_post or st_rs.post_catalyst_observe_only
+        saw_ov = saw_ov or st_rs.prohibit_overnight_0_2_dte
+        saw_opex = saw_opex or st_rs.opex_pin_gate_active
+
+    assert saw_post and saw_ov and saw_opex
+
+    # P2B-LOW-02 (M9_MUT_03): verify default 12:00:00 OpEx Thursday boundary.
+    assert Layer1Config().opex_thursday_cutoff_et == "12:00:00"
+    opex_default_cfg = InstitutionalOptionsConfig(
+        account_equity=50_000.0,
+        primary_symbols=("SPY",),
+        layer1=Layer1Config(),
+        opex_dates=("2025-06-20",),
+    )
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    idx_default_rs = build_rust_calendar_gate_index(opex_default_cfg)
+    assert idx_default_rs is not None
+    for ts_raw, expected_opex in (
+        ("2025-06-19 11:59:59", False),
+        ("2025-06-19 12:00:00", True),
+        ("2025-06-19 12:00:30", True),
+    ):
+        ts_chk = _ts(ts_raw)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        st_chk_rs = evaluate_calendar_gates(ts_chk, opex_default_cfg)
+        _p, _o, opex_chk_d, _m, _r = idx_default_rs.evaluate_at_ns(_timestamp_to_utc_ns(ts_chk))
+        monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        st_chk_py = evaluate_calendar_gates(ts_chk, opex_default_cfg)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        assert st_chk_rs.opex_pin_gate_active is expected_opex
+        assert opex_chk_d is expected_opex
+        assert st_chk_py.opex_pin_gate_active is expected_opex
+
+    # P2B-LOW-02 (M9_MUT_04): build_rust_calendar_gate_index returns None when Rust disabled.
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    assert build_rust_calendar_gate_index(cfg) is None
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+
+# ---------------------------------------------------------------------------
+# M10: RustIncrementalVolumeProfile & compute_volume_profile Parity
+# ---------------------------------------------------------------------------
+
+
+def _assert_vp_close(vp_a: Any, vp_b: Any, *, tol: float = 1e-12) -> None:
+    assert len(vp_a.buckets) == len(vp_b.buckets)
+    assert len(vp_a.volumes) == len(vp_b.volumes)
+    for ba, bb in zip(vp_a.buckets, vp_b.buckets, strict=True):
+        assert math.isclose(ba, bb, rel_tol=0.0, abs_tol=tol)
+    for va, vb in zip(vp_a.volumes, vp_b.volumes, strict=True):
+        assert math.isclose(va, vb, rel_tol=1e-12, abs_tol=tol)
+    assert math.isclose(vp_a.poc, vp_b.poc, rel_tol=0.0, abs_tol=tol)
+    assert math.isclose(vp_a.vah, vp_b.vah, rel_tol=0.0, abs_tol=tol)
+    assert math.isclose(vp_a.val, vp_b.val, rel_tol=0.0, abs_tol=tol)
+    assert len(vp_a.hvns) == len(vp_b.hvns)
+    for ha, hb in zip(vp_a.hvns, vp_b.hvns, strict=True):
+        assert math.isclose(ha, hb, rel_tol=0.0, abs_tol=tol)
+    assert len(vp_a.lvns) == len(vp_b.lvns)
+    for la, lb in zip(vp_a.lvns, vp_b.lvns, strict=True):
+        assert math.isclose(la, lb, rel_tol=0.0, abs_tol=tol)
+    assert math.isclose(vp_a.total_volume, vp_b.total_volume, rel_tol=1e-12, abs_tol=tol)
+    assert math.isclose(vp_a.mean_volume, vp_b.mean_volume, rel_tol=1e-12, abs_tol=tol)
+    assert math.isclose(vp_a.std_volume, vp_b.std_volume, rel_tol=1e-12, abs_tol=tol)
+
+
+def test_m10_volume_profile_and_incremental_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    core = get_rust_core()
+    assert core is not None
+    days = _weekday_dates(date(2025, 6, 2), 3)
+    bars = _make_rth_bars(days, base_price=500.0, step_per_bar=0.05, volume=1000.0)
+    # Include doji bar, zero volume bar, NaN volume bar, ties-to-even boundary prices.
+    highs = bars["high"].to_numpy(dtype=np.float64).copy()
+    lows = bars["low"].to_numpy(dtype=np.float64).copy()
+    closes = bars["close"].to_numpy(dtype=np.float64).copy()
+    vols = bars["volume"].to_numpy(dtype=np.float64).copy()
+    highs[5] = lows[5] = closes[5] = 500.375  # doji ties-to-even at 0.25 bucket
+    highs[6] = lows[6] = closes[6] = 500.625  # doji ties-to-even at 0.25 bucket
+    vols[7] = 0.0
+    vols[8] = float("nan")
+    vols[9] = 5000.0
+    bars["high"] = highs
+    bars["low"] = lows
+    bars["close"] = closes
+    bars["volume"] = vols
+
+    for bs in (0.25, 0.50, 0.10, 0.30):
+        for prop in (True, False):
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+            vp_arr_rs = compute_volume_profile_from_arrays(
+                highs, lows, closes, vols, bucket_size=bs, proportional=prop
+            )
+            vp_df_rs = compute_volume_profile(bars, bucket_size=bs, proportional=prop)
+            inc_bar = IncrementalVolumeProfile(bucket_size=bs, proportional=prop)
+            for h_v, l_v, c_v, v_v in zip(highs, lows, closes, vols, strict=True):
+                inc_bar.add_bar(float(h_v), float(l_v), float(c_v), float(v_v))
+            inc_slice = IncrementalVolumeProfile(bucket_size=bs, proportional=prop)
+            inc_slice.add_bars_slice(highs, lows, closes, vols)
+            # Split & merge_from + clone_profile
+            mid = len(highs) // 2
+            p1 = IncrementalVolumeProfile(bucket_size=bs, proportional=prop)
+            p2 = IncrementalVolumeProfile(bucket_size=bs, proportional=prop)
+            p1.add_bars_slice(highs[:mid], lows[:mid], closes[:mid], vols[:mid])
+            p2.add_bars_slice(highs[mid:], lows[mid:], closes[mid:], vols[mid:])
+            assert p1._rust_vp is not None and p2._rust_vp is not None
+            cloned = p1._rust_vp.clone_profile()
+            cloned.merge_from(p2._rust_vp)
+            p1.merge_from(p2)
+
+            monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+            vp_arr_py = compute_volume_profile_from_arrays(
+                highs, lows, closes, vols, bucket_size=bs, proportional=prop
+            )
+            vp_df_py = compute_volume_profile(bars, bucket_size=bs, proportional=prop)
+            inc_py = IncrementalVolumeProfile(bucket_size=bs, proportional=prop)
+            # P2B-LOW-02 (M10_MUT_03): Python fallback must not allocate Rust profile.
+            assert inc_py._rust_vp is None
+            inc_py.add_bars_slice(highs, lows, closes, vols)
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+            _assert_vp_close(vp_arr_rs, vp_arr_py)
+            _assert_vp_close(vp_df_rs, vp_df_py)
+            _assert_vp_close(inc_bar.snapshot(), vp_arr_py)
+            _assert_vp_close(inc_slice.snapshot(), inc_py.snapshot())
+            _assert_vp_close(p1.snapshot(), vp_arr_py)
+            assert math.isclose(cloned.snapshot()[7], vp_arr_py.total_volume, rel_tol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# M11: features.rs 5m Indicators, Session Liquidity & 25-Session E2E Parity
+# ---------------------------------------------------------------------------
+
+
+def _assert_series_nan_close(s_a: pd.Series, s_b: pd.Series, *, tol: float = 1e-12) -> None:
+    assert s_a.name == s_b.name
+    assert s_a.index.equals(s_b.index)
+    a = s_a.to_numpy(dtype=np.float64)
+    b = s_b.to_numpy(dtype=np.float64)
+    assert np.array_equal(np.isnan(a), np.isnan(b))
+    valid = ~np.isnan(a)
+    if valid.any():
+        assert np.allclose(a[valid], b[valid], rtol=1e-12, atol=tol)
+
+
+def _assert_frame_nan_close(df_a: pd.DataFrame, df_b: pd.DataFrame, *, tol: float = 1e-12) -> None:
+    assert list(df_a.columns) == list(df_b.columns)
+    assert df_a.index.equals(df_b.index)
+    for col in df_a.columns:
+        _assert_series_nan_close(
+            cast(pd.Series, df_a[col]), cast(pd.Series, df_b[col]), tol=tol
+        )
+
+
+def test_m11_features_liquidity_and_25session_e2e_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Build multi-day 5m DataFrame with Globex overnight bars (18:00..09:25 ET) and gaps.
+    days_pre = _weekday_dates(date(2026, 5, 25), 5)
+    days_post = _weekday_dates(date(2026, 6, 1), 6)
+    all_days = days_pre + days_post
+
+    rows: list[dict[str, object]] = []
+    idx: list[pd.Timestamp] = []
+    base = 550.0
+    for d_idx, d_i in enumerate(all_days):
+        # Gap on selected days
+        day_base = base + (3.5 if d_idx % 2 == 1 else -2.0) * (d_idx % 3)
+        # Overnight Globex bar from prior evening (18:00 ET) + premarket (09:15, 09:25 ET)
+        if d_idx > 0:
+            prev_d = all_days[d_idx - 1]
+            for ts_glob in (
+                to_et_timestamp(datetime.combine(prev_d, time(18, 0, 0))),
+                to_et_timestamp(datetime.combine(d_i, time(9, 15, 0))),
+                to_et_timestamp(datetime.combine(d_i, time(9, 25, 0))),
+            ):
+                idx.append(ts_glob)
+                rows.append(
+                    {
+                        "open": day_base - 0.5,
+                        "high": day_base + 1.2,
+                        "low": day_base - 1.3,
+                        "close": day_base,
+                        "volume": 5000.0,
+                    }
+                )
+        for b_i in range(78):
+            ts_rth = to_et_timestamp(
+                datetime.combine(d_i, time(9, 30, 0)) + timedelta(minutes=5 * b_i)
+            )
+            px = day_base + 0.08 * float(b_i) * (1.0 if d_idx % 2 == 0 else -1.0)
+            hi = px + 0.15 + 0.02 * float(b_i % 5)
+            lo = px - 0.10 - 0.03 * float(b_i % 4)
+            vol = 0.0 if (d_idx == 2 and b_i == 3) else 10_000.0 + 500.0 * float(b_i % 7)
+            if d_idx == 3 and b_i == 4:
+                vol = float("nan")
+            idx.append(ts_rth)
+            rows.append({"open": px, "high": hi, "low": lo, "close": px + 0.02, "volume": vol})
+    df5 = pd.DataFrame(rows, index=pd.DatetimeIndex(idx, name="timestamp")).sort_index()
+    vix_zero = df5.copy()
+    vix_zero["volume"] = 0.0
+
+    # Compare all 6 signals.py functions + _preindex_session_liquidity (Rust ON vs OFF).
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    vw_rs = compute_intraday_vwap_bands(df5)
+    vix_vw_rs, vix_vw_mode_rs = compute_vix_intraday_vwap(df5)
+    vix_tw_rs, vix_tw_mode_rs = compute_vix_intraday_vwap(vix_zero)
+    rvol_rs = compute_rvol_5m(
+        df5, lookback_sessions=4, min_periods=2, epoch_reset_dates=("2026-06-01",)
+    )
+    vpa_even_rs = compute_causal_vpa_5m_features(
+        df5, rvol_5m=rvol_rs, spread_lookback_bars=6, spread_min_periods=2
+    )
+    vpa_odd_rs = compute_causal_vpa_5m_features(
+        df5, rvol_5m=rvol_rs, spread_lookback_bars=5, spread_min_periods=2
+    )
+    av_rs = compute_anchored_vwap(df5, all_days[3])
+    rav_rs = compute_rolling_multi_anchor_avwaps(df5, 4)
+    liq_rs = _preindex_session_liquidity(df5, gap_min_pct=0.0025)
+
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    vw_py = compute_intraday_vwap_bands(df5)
+    vix_vw_py, vix_vw_mode_py = compute_vix_intraday_vwap(df5)
+    vix_tw_py, vix_tw_mode_py = compute_vix_intraday_vwap(vix_zero)
+    rvol_py = compute_rvol_5m(
+        df5, lookback_sessions=4, min_periods=2, epoch_reset_dates=("2026-06-01",)
+    )
+    vpa_even_py = compute_causal_vpa_5m_features(
+        df5, rvol_5m=rvol_py, spread_lookback_bars=6, spread_min_periods=2
+    )
+    vpa_odd_py = compute_causal_vpa_5m_features(
+        df5, rvol_5m=rvol_py, spread_lookback_bars=5, spread_min_periods=2
+    )
+    av_py = compute_anchored_vwap(df5, all_days[3])
+    rav_py = compute_rolling_multi_anchor_avwaps(df5, 4)
+    liq_py = _preindex_session_liquidity(df5, gap_min_pct=0.0025)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+    _assert_frame_nan_close(vw_rs, vw_py)
+    assert vix_vw_mode_rs == vix_vw_mode_py == "VWAP"
+    assert vix_tw_mode_rs == vix_tw_mode_py == "TWAP_FALLBACK"
+    _assert_series_nan_close(vix_vw_rs, vix_vw_py)
+    _assert_series_nan_close(vix_tw_rs, vix_tw_py)
+    _assert_series_nan_close(rvol_rs, rvol_py)
+    _assert_frame_nan_close(vpa_even_rs, vpa_even_py)
+    _assert_frame_nan_close(vpa_odd_rs, vpa_odd_py)
+    _assert_series_nan_close(av_rs, av_py)
+    _assert_frame_nan_close(rav_rs, rav_py)
+    assert list(liq_rs.keys()) == list(liq_py.keys())
+    for d_k in liq_rs:
+        lr = liq_rs[d_k]
+        lp = liq_py[d_k]
+        assert lr.session_date == lp.session_date
+        assert lr.gap_direction == lp.gap_direction
+        for fld in (
+            "pdh",
+            "pdl",
+            "pdc",
+            "onh",
+            "onl",
+            "orh_15",
+            "orl_15",
+            "or_mid",
+            "ibh_60",
+            "ibl_60",
+            "session_open",
+            "gap_low",
+            "gap_high",
+            "gap_pct",
+        ):
+            vr = getattr(lr, fld)
+            vp = getattr(lp, fld)
+            assert (vr is None) == (vp is None)
+            if vr is not None and vp is not None:
+                assert math.isclose(vr, vp, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Full 25-session runner.run parity (Rust ON vs RTH_DISABLE_RUST=1) + 10-session Hide-the-Future
+    run_days = _weekday_dates(date(2025, 4, 7), 25)
+    bars_5m, vix_5m, tick_1m = _make_put_a_bars_multi(
+        run_days, trigger_days=(run_days[10], run_days[16], run_days[21])
+    )
+    bars_1m = {
+        "SPY": _expand_5m_to_1m(bars_5m["SPY"]),
+        "QQQ": _expand_5m_to_1m(bars_5m["QQQ"]),
+    }
+    cfg = InstitutionalOptionsConfig(
+        account_equity=50_000.0,
+        primary_symbols=("SPY", "QQQ"),
+        layer1=Layer1Config(),
+        layer2=Layer2Config(enable_put_setup_a=True, enable_call_setup_a=False),
+        layer3=Layer3Config(default_dte_tier="1_2_DTE"),
+        risk=RiskLimitsConfig(put_hard_premium_stop_pct=-0.35),
+    )
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    res_rs = InstitutionalShortDteRunner(
+        cfg,
+        chain_port=CausalSyntheticChainAdapter(
+            risk_free_rate=cfg.layer1.risk_free_rate,
+            dividend_yield=cfg.layer1.dividend_yield,
+            min_half_spread=0.01,
+            spread_pct_of_mid=0.002,
+        ),
+    ).run(bars_5m, bars_1m_by_symbol=bars_1m, vix_5m=vix_5m, tick_1m=tick_1m)
+
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    res_py = InstitutionalShortDteRunner(
+        cfg,
+        chain_port=CausalSyntheticChainAdapter(
+            risk_free_rate=cfg.layer1.risk_free_rate,
+            dividend_yield=cfg.layer1.dividend_yield,
+            min_half_spread=0.01,
+            spread_pct_of_mid=0.002,
+        ),
+    ).run(bars_5m, bars_1m_by_symbol=bars_1m, vix_5m=vix_5m, tick_1m=tick_1m)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+    assert len(res_rs.portfolio.trades) >= 1
+    _assert_records_close(res_rs.portfolio.trades, res_py.portfolio.trades)
+    assert res_rs.portfolio.rejected_trades == res_py.portfolio.rejected_trades
+    _assert_records_close(res_rs.telemetry_records, res_py.telemetry_records)
+    _assert_equity_curve_close(res_rs.portfolio.equity_curve, res_py.portfolio.equity_curve)
+
+    # 10-session Hide-the-Future 0-ULP bit-identity
+    cutoff_d = run_days[14]
+    mut_5m = {k: v.copy() for k, v in bars_5m.items()}
+    mut_1m = {k: v.copy() for k, v in bars_1m.items()}
+    mut_vix = vix_5m.copy()
+    mut_tick = tick_1m.copy()
+    for df_m in (*mut_5m.values(), *mut_1m.values()):
+        fut = pd.DatetimeIndex(df_m.index).date > cutoff_d
+        df_m.loc[fut, ["open", "high", "low", "close"]] *= 2.5
+    mut_vix.loc[
+        pd.DatetimeIndex(mut_vix.index).date > cutoff_d, ["open", "high", "low", "close"]
+    ] = 60.0
+    mut_tick.loc[
+        pd.DatetimeIndex(mut_tick.index).date > cutoff_d, ["open", "high", "low", "close"]
+    ] = -950.0
+
+    res_cut_orig = InstitutionalShortDteRunner(
+        cfg,
+        chain_port=CausalSyntheticChainAdapter(
+            risk_free_rate=cfg.layer1.risk_free_rate,
+            dividend_yield=cfg.layer1.dividend_yield,
+            min_half_spread=0.01,
+            spread_pct_of_mid=0.002,
+        ),
+    ).run(
+        bars_5m,
+        bars_1m_by_symbol=bars_1m,
+        vix_5m=vix_5m,
+        tick_1m=tick_1m,
+        end_date=cutoff_d.isoformat(),
+    )
+    res_cut_mut = InstitutionalShortDteRunner(
+        cfg,
+        chain_port=CausalSyntheticChainAdapter(
+            risk_free_rate=cfg.layer1.risk_free_rate,
+            dividend_yield=cfg.layer1.dividend_yield,
+            min_half_spread=0.01,
+            spread_pct_of_mid=0.002,
+        ),
+    ).run(
+        mut_5m,
+        bars_1m_by_symbol=mut_1m,
+        vix_5m=mut_vix,
+        tick_1m=mut_tick,
+        end_date=cutoff_d.isoformat(),
+    )
+    assert res_cut_orig.portfolio.trades == res_cut_mut.portfolio.trades
+    assert res_cut_orig.telemetry_records == res_cut_mut.telemetry_records
+    assert res_cut_orig.portfolio.equity_curve.equals(res_cut_mut.portfolio.equity_curve)
+
+    # P2B-LOW-02 (M11_MUT_04): RTH-only adjacent session transition (zero premarket/overnight bars).
+    adj_days = [date(2025, 6, 2), date(2025, 6, 3)]
+    adj_idx = pd.DatetimeIndex(
+        [
+            _ts("2025-06-02 15:50:00"),
+            _ts("2025-06-02 15:55:00"),
+            _ts("2025-06-03 09:30:00"),
+            _ts("2025-06-03 09:35:00"),
+            _ts("2025-06-03 09:40:00"),
+        ],
+        name="timestamp",
+    )
+    adj_df = pd.DataFrame(
+        {
+            "open": [100.0, 100.2, 101.0, 101.2, 101.4],
+            "high": [100.3, 100.5, 101.3, 101.5, 101.7],
+            "low": [99.9, 100.1, 100.9, 101.1, 101.3],
+            "close": [100.2, 100.4, 101.2, 101.4, 101.6],
+            "volume": [1000.0, 1200.0, 1500.0, 1600.0, 1700.0],
+        },
+        index=adj_idx,
+    )
+    adj_rvol = pd.Series([1.1, 1.2, 1.3, 1.4, 1.5], index=adj_idx, name="rvol_5m")
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    adj_vpa_rs = compute_causal_vpa_5m_features(
+        adj_df, rvol_5m=adj_rvol, spread_lookback_bars=3, spread_min_periods=1
+    )
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    adj_vpa_py = compute_causal_vpa_5m_features(
+        adj_df, rvol_5m=adj_rvol, spread_lookback_bars=3, spread_min_periods=1
+    )
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    assert len(adj_days) == 2
+    _assert_frame_nan_close(adj_vpa_rs, adj_vpa_py)
+    for adj_vpa in (adj_vpa_rs, adj_vpa_py):
+        assert math.isnan(float(adj_vpa.loc[_ts("2025-06-03 09:30:00"), "prev_rvol_5m"]))
+        assert math.isnan(float(adj_vpa.loc[_ts("2025-06-03 09:35:00"), "prev2_rvol_5m"]))
+        assert math.isclose(
+            float(adj_vpa.loc[_ts("2025-06-03 09:35:00"), "prev_rvol_5m"]), 1.3, abs_tol=1e-12
+        )
+        assert math.isclose(
+            float(adj_vpa.loc[_ts("2025-06-03 09:40:00"), "prev2_rvol_5m"]), 1.3, abs_tol=1e-12
+        )
+
+    # P2B-LOW-02 (M11_MUT_01): 10x spike on session d must not pollute its own shift(1) denominator.
+    spike_days = _weekday_dates(date(2025, 6, 9), 4)
+    spike_idx = pd.DatetimeIndex(
+        [to_et_timestamp(datetime.combine(d_i, time(9, 30, 0))) for d_i in spike_days],
+        name="timestamp",
+    )
+    spike_df = pd.DataFrame(
+        {
+            "open": [100.0] * 4,
+            "high": [101.0] * 4,
+            "low": [99.0] * 4,
+            "close": [100.5] * 4,
+            "volume": [100.0, 100.0, 100.0, 1000.0],
+        },
+        index=spike_idx,
+    )
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    spike_rvol_rs = compute_rvol_5m(spike_df, lookback_sessions=3, min_periods=3)
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    spike_rvol_py = compute_rvol_5m(spike_df, lookback_sessions=3, min_periods=3)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    for sr in (spike_rvol_rs, spike_rvol_py):
+        assert math.isnan(float(sr.iloc[0]))
+        assert math.isnan(float(sr.iloc[1]))
+        assert math.isnan(float(sr.iloc[2]))
+        assert math.isclose(float(sr.iloc[3]), 10.0, rel_tol=0.0, abs_tol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B Gate B Remediation: P2B-HIGH-01, P2B-MED-01, P2B-LOW-01 Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_p2b_high_01_volume_profile_input_and_bucket_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_f64 = np.empty(0, dtype=np.float64)
+    empty_df = pd.DataFrame(
+        {
+            "high": empty_f64,
+            "low": empty_f64,
+            "close": empty_f64,
+            "volume": empty_f64,
+        },
+        index=pd.DatetimeIndex([], tz=ET_TZ, name="timestamp"),
+    )
+    bad_params: tuple[tuple[float, float, float, float, float], ...] = (
+        (0.0, 0.70, 1.0, 0.5, 25.0),
+        (-0.25, 0.70, 1.0, 0.5, 25.0),
+        (float("nan"), 0.70, 1.0, 0.5, 25.0),
+        (float("inf"), 0.70, 1.0, 0.5, 25.0),
+        (0.25, 0.0, 1.0, 0.5, 25.0),
+        (0.25, -0.1, 1.0, 0.5, 25.0),
+        (0.25, 1.01, 1.0, 0.5, 25.0),
+        (0.25, float("nan"), 1.0, 0.5, 25.0),
+        (0.25, float("inf"), 1.0, 0.5, 25.0),
+        (0.25, 0.70, float("nan"), 0.5, 25.0),
+        (0.25, 0.70, float("inf"), 0.5, 25.0),
+        (0.25, 0.70, float("-inf"), 0.5, 25.0),
+        (0.25, 0.70, 1.0, float("nan"), 25.0),
+        (0.25, 0.70, 1.0, float("inf"), 25.0),
+        (0.25, 0.70, 1.0, float("-inf"), 25.0),
+        (0.25, 0.70, 1.0, 0.5, -0.01),
+        (0.25, 0.70, 1.0, 0.5, 100.01),
+        (0.25, 0.70, 1.0, 0.5, float("nan")),
+        (0.25, 0.70, 1.0, 0.5, float("inf")),
+    )
+
+    for rust_on in (True, False):
+        if rust_on:
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        else:
+            monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+
+        # Parameter bounds & finiteness checked even on empty inputs.
+        for bs_p, va_p, hvn_p, lvn_p, lpct_p in bad_params:
+            with pytest.raises(ValueError):
+                compute_volume_profile_from_arrays(
+                    empty_f64,
+                    empty_f64,
+                    empty_f64,
+                    empty_f64,
+                    bucket_size=bs_p,
+                    value_area_pct=va_p,
+                    hvn_std_mult=hvn_p,
+                    lvn_std_mult=lvn_p,
+                    lvn_percentile=lpct_p,
+                )
+            with pytest.raises(ValueError):
+                compute_volume_profile(
+                    empty_df,
+                    bucket_size=bs_p,
+                    value_area_pct=va_p,
+                    hvn_std_mult=hvn_p,
+                    lvn_std_mult=lvn_p,
+                    lvn_percentile=lpct_p,
+                )
+            with pytest.raises(ValueError):
+                IncrementalVolumeProfile(
+                    bucket_size=bs_p,
+                    value_area_pct=va_p,
+                    hvn_std_mult=hvn_p,
+                    lvn_std_mult=lvn_p,
+                    lvn_percentile=lpct_p,
+                )
+            with pytest.raises(ValueError):
+                merge_incremental_volume_profiles(
+                    (),
+                    bucket_size=bs_p,
+                    value_area_pct=va_p,
+                    hvn_std_mult=hvn_p,
+                    lvn_std_mult=lvn_p,
+                    lvn_percentile=lpct_p,
+                )
+
+        # Invalid OHLC on fresh profile.
+        for hi, lo, cl, vol in (
+            (float("inf"), 100.0, 100.0, 100.0),
+            (100.0, float("-inf"), 100.0, 100.0),
+            (105.0, 105.0, float("nan"), 900.0),
+            (99.0, 100.0, 100.0, 100.0),
+        ):
+            vp = IncrementalVolumeProfile(bucket_size=0.25)
+            with pytest.raises(ValueError):
+                vp.add_bar(hi, lo, cl, vol)
+
+        # Valid $100.0 bar must remain uncorrupted after rejected NaN-close doji bar.
+        vp_seed = IncrementalVolumeProfile(bucket_size=0.25)
+        vp_seed.add_bar(100.0, 100.0, 100.0, 500.0)
+        snap_before = vp_seed.snapshot()
+        with pytest.raises(ValueError):
+            vp_seed.add_bar(105.0, 105.0, float("nan"), 900.0)
+        _assert_vp_close(vp_seed.snapshot(), snap_before)
+        assert vp_seed.snapshot().poc == snap_before.poc
+
+        # Atomic add_bars_slice rollback when element k > 0 is invalid.
+        for bad_idx in (1, 2):
+            for bad_bar in (
+                (105.0, 105.0, float("nan"), 900.0),
+                (float("inf"), 100.0, 100.0, 100.0),
+                (99.0, 100.0, 100.0, 100.0),
+                (1e9, 1.0, 100.0, 100.0),
+            ):
+                vp_atomic = IncrementalVolumeProfile(bucket_size=0.01)
+                vp_atomic.add_bar(100.25, 100.0, 100.1, 500.0)
+                pre_snap = vp_atomic.snapshot()
+                hs = np.array([100.5, 100.6, 100.7], dtype=np.float64)
+                ls = np.array([100.2, 100.3, 100.4], dtype=np.float64)
+                cs = np.array([100.3, 100.4, 100.5], dtype=np.float64)
+                vs = np.array([200.0, 200.0, 200.0], dtype=np.float64)
+                hs[bad_idx], ls[bad_idx], cs[bad_idx], vs[bad_idx] = bad_bar
+                with pytest.raises(ValueError):
+                    vp_atomic.add_bars_slice(hs, ls, cs, vs)
+                _assert_vp_close(vp_atomic.snapshot(), pre_snap)
+
+        # MAX_VP_BUCKETS guard across add_bar, add_bars_slice, batch, and merge_from.
+        vp_span = IncrementalVolumeProfile(bucket_size=0.01)
+        with pytest.raises(ValueError):
+            vp_span.add_bar(1e9, 1.0, 100.0, 100.0)
+        with pytest.raises(ValueError):
+            vp_span.add_bars_slice(
+                np.array([1e9], dtype=np.float64),
+                np.array([1.0], dtype=np.float64),
+                np.array([100.0], dtype=np.float64),
+                np.array([100.0], dtype=np.float64),
+            )
+        with pytest.raises(ValueError):
+            compute_volume_profile_from_arrays(
+                np.array([1e9], dtype=np.float64),
+                np.array([1.0], dtype=np.float64),
+                np.array([100.0], dtype=np.float64),
+                np.array([100.0], dtype=np.float64),
+                bucket_size=0.01,
+            )
+        p_a = IncrementalVolumeProfile(bucket_size=0.01)
+        p_a.add_bar(1.25, 1.0, 1.1, 100.0)
+        p_a_snap = p_a.snapshot()
+        p_b = IncrementalVolumeProfile(bucket_size=0.01)
+        p_b.add_bar(1e9 + 0.25, 1e9, 1e9 + 0.1, 100.0)
+        with pytest.raises(ValueError):
+            p_a.merge_from(p_b)
+        _assert_vp_close(p_a.snapshot(), p_a_snap)
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+
+def test_p2b_med_01_buffer_dtype_ndim_and_strided_view_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core = get_rust_core()
+    assert core is not None
+
+    ok_f64 = np.array([100.5, 101.0, 101.5], dtype=np.float64)
+    ok_lo = np.array([100.0, 100.5, 101.0], dtype=np.float64)
+    ok_cl = np.array([100.25, 100.75, 101.25], dtype=np.float64)
+    ok_vol = np.array([100.0, 200.0, 300.0], dtype=np.float64)
+    ok_ts = np.array(
+        [
+            _timestamp_to_utc_ns(_ts("2025-06-02 09:30:00")),
+            _timestamp_to_utc_ns(_ts("2025-06-02 09:35:00")),
+            _timestamp_to_utc_ns(_ts("2025-06-02 09:40:00")),
+        ],
+        dtype=np.int64,
+    )
+
+    bad_f64_arrays: tuple[np.ndarray, ...] = (
+        np.array([100.5, 101.0, 101.5], dtype=np.float32),
+        np.array([100, 101, 102], dtype=np.int64),
+        np.array([True, False, True], dtype=np.bool_),
+        np.array([100.5, 101.0, 101.5], dtype=np.dtype(">f8")),
+        np.array(100.5, dtype=np.float64),
+        np.ones((2, 3), dtype=np.float64, order="C"),
+        np.asfortranarray(np.ones((2, 3), dtype=np.float64)),
+        np.empty(0, dtype=np.float32),
+        np.empty((0, 2), dtype=np.float64),
+    )
+
+    bad_i64_arrays: tuple[np.ndarray, ...] = (
+        np.array([1.0, 2.0, 3.0], dtype=np.float64),
+        np.array([1, 2, 3], dtype=np.dtype(">i8")),
+        np.array(0, dtype=np.int64),
+        np.ones((2, 3), dtype=np.int64, order="C"),
+        np.asfortranarray(np.ones((2, 3), dtype=np.int64)),
+    )
+
+    # Direct Rust load_py_buffer checks on compute_volume_profile_arrays (f64)
+    for bad in bad_f64_arrays:
+        with pytest.raises(ValueError):
+            core.compute_volume_profile_arrays(
+                bad, ok_lo, ok_cl, ok_vol, 0.25, 0.70, 1.0, 0.5, 25.0, True
+            )
+
+    # Direct Rust load_py_buffer checks on compute_intraday_vwap_bands_fast (i64)
+    for bad_ts in bad_i64_arrays:
+        with pytest.raises(ValueError):
+            core.compute_intraday_vwap_bands_fast(bad_ts, ok_f64, ok_lo, ok_cl, ok_vol)
+
+    # Direct Rust load_py_buffer check for bool passed as uint8 (from_buffers is_call)
+    empty_i64 = np.empty(0, dtype=np.int64)
+    empty_f64 = np.empty(0, dtype=np.float64)
+    empty_i32 = np.empty(0, dtype=np.int32)
+    with pytest.raises(ValueError):
+        core.RustCsrChainStore.from_buffers(
+            empty_i64,
+            np.array([0], dtype=np.int64),
+            empty_f64,
+            empty_i32,
+            np.array([True, False], dtype=np.bool_),
+            empty_f64,
+            empty_f64,
+            empty_f64,
+            empty_f64,
+            empty_f64,
+            empty_f64,
+            empty_i32,
+        )
+
+    # Python wrappers (Rust ON and RTH_DISABLE_RUST=1) must enforce the same dtype/ndim contract.
+    for rust_on in (True, False):
+        if rust_on:
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        else:
+            monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        for bad in bad_f64_arrays:
+            with pytest.raises(ValueError):
+                compute_volume_profile_from_arrays(bad, ok_lo, ok_cl, ok_vol, bucket_size=0.25)
+            vp_inc = IncrementalVolumeProfile(bucket_size=0.25)
+            with pytest.raises(ValueError):
+                vp_inc.add_bars_slice(bad, ok_lo, ok_cl, ok_vol)
+
+    # Length mismatch rejected before len == 0 early return.
+    for rust_on in (True, False):
+        if rust_on:
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        else:
+            monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        with pytest.raises(ValueError):
+            compute_volume_profile_from_arrays(
+                empty_f64,
+                np.array([100.0], dtype=np.float64),
+                empty_f64,
+                empty_f64,
+            )
+        vp_len = IncrementalVolumeProfile(bucket_size=0.25)
+        with pytest.raises(ValueError):
+            vp_len.add_bars_slice(
+                empty_f64,
+                np.array([100.0], dtype=np.float64),
+                empty_f64,
+                empty_f64,
+            )
+
+    # 1-D non-contiguous strided float64 views (arr[::2]) must succeed and match contiguous.
+    base_hi = np.array([100.5, 999.0, 101.0, 999.0, 101.5, 999.0], dtype=np.float64)
+    base_lo = np.array([100.0, 1.0, 100.5, 1.0, 101.0, 1.0], dtype=np.float64)
+    base_cl = np.array([100.25, 500.0, 100.75, 500.0, 101.25, 500.0], dtype=np.float64)
+    base_vol = np.array([100.0, 10.0, 200.0, 10.0, 300.0, 10.0], dtype=np.float64)
+    s_hi, s_lo, s_cl, s_vol = base_hi[::2], base_lo[::2], base_cl[::2], base_vol[::2]
+    assert not s_hi.flags.c_contiguous
+
+    direct_contig = core.compute_volume_profile_arrays(
+        ok_f64, ok_lo, ok_cl, ok_vol, 0.25, 0.70, 1.0, 0.5, 25.0, True
+    )
+    direct_strided = core.compute_volume_profile_arrays(
+        s_hi, s_lo, s_cl, s_vol, 0.25, 0.70, 1.0, 0.5, 25.0, True
+    )
+    assert direct_strided == direct_contig
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    vp_contig_rs = compute_volume_profile_from_arrays(
+        ok_f64, ok_lo, ok_cl, ok_vol, bucket_size=0.25
+    )
+    vp_strided_rs = compute_volume_profile_from_arrays(s_hi, s_lo, s_cl, s_vol, bucket_size=0.25)
+    inc_strided_rs = IncrementalVolumeProfile(bucket_size=0.25)
+    inc_strided_rs.add_bars_slice(s_hi, s_lo, s_cl, s_vol)
+
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    vp_strided_py = compute_volume_profile_from_arrays(s_hi, s_lo, s_cl, s_vol, bucket_size=0.25)
+    inc_strided_py = IncrementalVolumeProfile(bucket_size=0.25)
+    inc_strided_py.add_bars_slice(s_hi, s_lo, s_cl, s_vol)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+    _assert_vp_close(vp_strided_rs, vp_contig_rs)
+    _assert_vp_close(inc_strided_rs.snapshot(), vp_contig_rs)
+    _assert_vp_close(vp_strided_py, vp_contig_rs)
+    _assert_vp_close(inc_strided_py.snapshot(), vp_contig_rs)
+
+    # Strided 1-D i64 check on compute_intraday_vwap_bands_fast
+    base_ts = np.array(
+        [
+            int(ok_ts[0]),
+            0,
+            int(ok_ts[1]),
+            0,
+            int(ok_ts[2]),
+            0,
+        ],
+        dtype=np.int64,
+    )
+    vw_c = core.compute_intraday_vwap_bands_fast(ok_ts, ok_f64, ok_lo, ok_cl, ok_vol)
+    vw_s = core.compute_intraday_vwap_bands_fast(base_ts[::2], s_hi, s_lo, s_cl, s_vol)
+    for arr_c, arr_s in zip(vw_c, vw_s, strict=True):
+        assert np.allclose(
+            np.asarray(arr_c, dtype=np.float64),
+            np.asarray(arr_s, dtype=np.float64),
+            rtol=0.0,
+            atol=0.0,
+            equal_nan=True,
+        )
+
+
+def test_p2b_low_01_session_liquidity_nan_propagation_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    d1 = date(2025, 6, 2)
+    d2 = date(2025, 6, 3)
+
+    def _build_df(
+        *,
+        nan_bar_idx: int | None,
+        nan_overnight_ts: str | None = None,
+    ) -> pd.DataFrame:
+        idx_list: list[pd.Timestamp] = []
+        rows: list[dict[str, float]] = []
+        if nan_overnight_ts is not None:
+            idx_list.append(_ts("2025-06-02 18:00:00"))
+            rows.append(
+                {
+                    "open": 100.0,
+                    "high": float("nan") if nan_overnight_ts == "18:00" else 102.0,
+                    "low": float("nan") if nan_overnight_ts == "18:00" else 99.0,
+                    "close": 101.0,
+                    "volume": 500.0,
+                }
+            )
+            idx_list.append(_ts("2025-06-03 09:15:00"))
+            rows.append(
+                {
+                    "open": 101.0,
+                    "high": float("nan") if nan_overnight_ts == "09:15" else 103.0,
+                    "low": float("nan") if nan_overnight_ts == "09:15" else 100.0,
+                    "close": 101.5,
+                    "volume": 500.0,
+                }
+            )
+        for d_i in (d1, d2):
+            for b_i in range(14):  # 09:30..10:35 ET (covers ORB 15m and IB 60m)
+                ts_b = to_et_timestamp(
+                    datetime.combine(d_i, time(9, 30, 0)) + timedelta(minutes=5 * b_i)
+                )
+                is_nan = d_i == d1 and nan_bar_idx == b_i
+                idx_list.append(ts_b)
+                rows.append(
+                    {
+                        "open": 100.0,
+                        "high": float("nan") if is_nan else 101.0 + 0.1 * b_i,
+                        "low": float("nan") if is_nan else 99.0 - 0.1 * b_i,
+                        "close": 100.5,
+                        "volume": 1000.0,
+                    }
+                )
+        return pd.DataFrame(rows, index=pd.DatetimeIndex(idx_list, name="timestamp")).sort_index()
+
+    # Case A (bar 0 = 09:30 ET) and Case B (bar 1 = 09:35 ET): uniform NaN propagation.
+    for bar_idx in (0, 1):
+        df_nan = _build_df(nan_bar_idx=bar_idx)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        liq_rs = _preindex_session_liquidity(df_nan, gap_min_pct=0.0025)
+        monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        liq_py = _preindex_session_liquidity(df_nan, gap_min_pct=0.0025)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        for liq in (liq_rs, liq_py):
+            for fld in ("orh_15", "orl_15", "or_mid", "ibh_60", "ibl_60"):
+                val = getattr(liq[d1], fld)
+                assert val is not None and math.isnan(val)
+            for fld in ("pdh", "pdl"):
+                val = getattr(liq[d2], fld)
+                assert val is not None and math.isnan(val)
+
+    # Case C: Globex overnight / premarket NaN propagates into ONH/ONL.
+    for ov_tag in ("18:00", "09:15"):
+        df_ov = _build_df(nan_bar_idx=None, nan_overnight_ts=ov_tag)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        liq_rs = _preindex_session_liquidity(df_ov, gap_min_pct=0.0025)
+        monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        liq_py = _preindex_session_liquidity(df_ov, gap_min_pct=0.0025)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        for liq in (liq_rs, liq_py):
+            onh_v = liq[d2].onh
+            onl_v = liq[d2].onl
+            orh_v = liq[d1].orh_15
+            orl_v = liq[d1].orl_15
+            assert onh_v is not None and math.isnan(onh_v)
+            assert onl_v is not None and math.isnan(onl_v)
+            assert orh_v is not None and not math.isnan(orh_v)
+            assert orl_v is not None and not math.isnan(orl_v)

@@ -802,6 +802,7 @@ impl RustSyntheticChainGenerator {
         spot_price: f64,
         causal_iv: Option<f64>,
     ) -> PyResult<(f64, f64, f64)> {
+        validate_spot(spot_price)?;
         let t_rem = years_to_expiry_impl(as_of_utc_ns, exp_ord, TRADING_DAYS_PER_YEAR)?;
         let iv = self.resolve_iv(causal_iv);
         let (long_mid, long_bid, _, long_iv) = Self::reprice_leg_with_params(
@@ -1710,5 +1711,16 @@ mod tests {
         assert!(rl_strike >= 500.0);
         assert!(rl_bid >= 1.0);
         assert!((rl_iv - 0.22).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_mark_position_at_ns_rejects_invalid_spot() {
+        let gen = make_gen();
+        let ts = 1_704_465_000_i64 * 1_000_000_000;
+        let exp = crate::dte::date_ord_from_civil(2024, 1, 8) as i32;
+        for bad_spot in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let res = gen.mark_position_at_ns(ts, true, exp, 500.0, None, false, bad_spot, Some(0.20));
+            assert!(res.is_err(), "expected error for bad spot={bad_spot}");
+        }
     }
 }

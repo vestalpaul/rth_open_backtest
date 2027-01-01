@@ -1,16 +1,22 @@
-# Gate B Handoff - Phase 2A rth_rust_core
+# Gate B Handoff — Phase 2B Remediation (rth_rust_core)
 
-- Status: GATE A PASS (stopped before Gate B / commit)
-- Baseline Commit: `241c86f`
-- Scope: Zero-Copy CSR Selection & `RUNNER_LOCK`, Batched `1m` Intrabar Window Marking, `RustSyntheticChainGenerator` for `CausalSyntheticChainAdapter`
-- `GATE_A_HASH`: `0A67098BDDD64A271FE949CE5550C7DB2197894717787627183F11E81E87861F` (`FILES=45`)
-- `RUST_CRATE_HASH`: `29B2A37BC620764D88642A8CA9F94B103A7FEEFF24CD12B016EB916D2F359188` (`RUST_FILES=12`)
-- `cargo test`: `21 passed; 0 failed; 0 ignored` (doc-tests `0 passed; 0 failed`)
-- `ruff check --no-cache .`: `All checks passed!`
-- `basedpyright`: `0 errors, 0 warnings, 0 notes`
-- Inline suppressions (`noqa`/`type: ignore`/`pyright: ignore`): `0` across `44` `.py` files
-- `pytest -v`: `194 passed, 18 warnings in 85.23s` (`-n 6 --dist=worksteal`)
-- `PYTEST_WALL_CLOCK_SEC`: `86.38` (`3.12x` speedup vs prior `269.49s`)
-- Modified files: `rth_backtest/_rust_bridge.py`, `rth_backtest/options/chain_store.py`, `rth_backtest/strategies/institutional_short_dte/runner.py`, `rust/rth_rust_core/src/dte.rs`, `rust/rth_rust_core/src/lib.rs`, `rust/rth_rust_core/src/store.rs`, `tests/test_rust_core_parity.py`
-- Added files: `rust/rth_rust_core/src/selection.rs`, `rust/rth_rust_core/src/synthetic.rs`
-- Guardrails: `outputs/canonical_tier13_short_dte.json` untouched; no `git commit` or `git push` run.
+- **Active Gate B Mode:** `Mode B: Fast Micro-Audit`
+- **Gate A Status:** `PASS`
+- **GATE_A_HASH:** `552AB7BB794120F0D7C3C412CE1BA8F680A49FE15FE5D3A696528B69685E22EA` (`FILES=45`: 44 `.py` + `pyproject.toml`)
+- **RUST_CRATE_HASH:** `924868642CB57B865BFA5F55735CAEDF9A5FEDD9499EC5DA9F7F0C814C4A8A17` (`RUST_FILES=15`, excluding `target/`)
+
+## Gate A Verification Summary
+- **`cargo test --manifest-path rust/rth_rust_core/Cargo.toml`:** `40 passed; 0 failed; 0 ignored` (doc-tests `0/0`)
+- **Inline Suppressions (`# noqa`, `# type: ignore`, `# pyright: ignore`):** `0` across `44` `.py` files
+- **`ruff check --no-cache .`:** `All checks passed!`
+- **`basedpyright`:** `0 errors, 0 warnings, 0 notes`
+- **`pytest -v`:** `203 passed, 18 warnings in 75.70s` (`PYTEST_WALL_CLOCK_SEC=76.74`)
+
+## Closure Verification Targets
+- `P2B-HIGH-01`, `P2B-MED-01`, `P2B-LOW-01`, `P2B-LOW-02`, `P2A-LOW-01..03`
+
+## Remediated Scope
+- `rust/rth_rust_core/src/{npy_mmap.rs,volume_profile.rs,features.rs}`
+- `rth_backtest/strategies/institutional_short_dte/{profile_and_execution.py,runner.py}`
+- `tests/test_rust_core_parity.py`
+- Untouched: `rust/rth_rust_core/Cargo.toml`, `outputs/canonical_tier13_short_dte.json`

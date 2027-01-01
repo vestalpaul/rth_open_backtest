@@ -11,6 +11,11 @@ from typing import Literal, cast
 import numpy as np
 import pandas as pd
 
+from rth_backtest._rust_bridge import (
+    RustIncrementalVolumeProfileProtocol,
+    VolumeProfileTuple,
+    get_rust_core,
+)
 from rth_backtest.bar_store import ET_TZ
 from rth_backtest.options.chain_store import (
     OptionChainSnapshot,
@@ -226,6 +231,215 @@ def _to_et_index(df: pd.DataFrame) -> pd.DatetimeIndex:
     return idx.tz_convert(ET_TZ)
 
 
+MAX_VP_BUCKETS = 10_000_000
+_Q_LO_LIM = -(2**63) // 4
+_Q_HI_LIM = (2**63 - 1) // 4
+
+
+def _validate_vp_params(
+    bucket_size: float,
+    value_area_pct: float,
+    hvn_std_mult: float,
+    lvn_std_mult: float,
+    lvn_percentile: float,
+) -> None:
+    """Validate volume profile configuration parameters consistently with Rust."""
+    if not (math.isfinite(bucket_size) and bucket_size > 0.0):
+        raise ValueError(f"bucket_size must be positive and finite, got {bucket_size}")
+    if not (math.isfinite(value_area_pct) and 0.0 < value_area_pct <= 1.0):
+        raise ValueError(f"value_area_pct must be finite and in (0, 1], got {value_area_pct}")
+    if not math.isfinite(hvn_std_mult):
+        raise ValueError(f"hvn_std_mult must be finite, got {hvn_std_mult}")
+    if not math.isfinite(lvn_std_mult):
+        raise ValueError(f"lvn_std_mult must be finite, got {lvn_std_mult}")
+    if not (math.isfinite(lvn_percentile) and 0.0 <= lvn_percentile <= 100.0):
+        raise ValueError(f"lvn_percentile must be finite and in [0, 100], got {lvn_percentile}")
+
+
+def _validate_vp_arrays(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    vols: np.ndarray,
+) -> int:
+    """Validate 1-D native-endian float64 OHLCV arrays with matching lengths."""
+    expected_dtype = np.dtype(np.float64)
+    for name, arr in (("highs", highs), ("lows", lows), ("closes", closes), ("vols", vols)):
+        if not isinstance(arr, np.ndarray):
+            raise ValueError(f"{name} must be a numpy.ndarray, got {type(arr).__name__}")
+        if arr.ndim != 1:
+            raise ValueError(f"{name} must be 1-D, got ndim={arr.ndim}")
+        if arr.dtype != expected_dtype or arr.dtype.byteorder == ">":
+            raise ValueError(f"{name} must have native float64 dtype, got {arr.dtype}")
+    n = int(highs.shape[0])
+    if int(lows.shape[0]) != n or int(closes.shape[0]) != n or int(vols.shape[0]) != n:
+        raise ValueError(
+            f"Buffer length mismatch: highs={n}, lows={lows.shape[0]}, "
+            f"closes={closes.shape[0]}, vols={vols.shape[0]}"
+        )
+    return n
+
+
+def _validate_vp_bar_ohlc(hi: float, lo: float, cl: float) -> None:
+    """Validate finite OHLC values, high >= low, and finite typical price."""
+    if not (math.isfinite(hi) and math.isfinite(lo) and math.isfinite(cl)) or hi < lo:
+        raise ValueError(f"Invalid bar OHLC: high={hi}, low={lo}, close={cl}")
+    if not math.isfinite((hi + lo + cl) / 3.0):
+        raise ValueError(f"Bar typical price overflow: high={hi}, low={lo}, close={cl}")
+
+
+def _checked_vp_bucket_grid(
+    min_price: float,
+    max_price: float,
+    bucket_size: float,
+) -> tuple[float, float, int]:
+    """Compute checked ``(start_bucket, end_bucket, n_buckets)`` matching Rust."""
+    if not (math.isfinite(min_price) and math.isfinite(max_price)) or max_price < min_price:
+        raise ValueError(
+            f"Invalid volume profile price range: min_price={min_price}, max_price={max_price}"
+        )
+    div_min = min_price / bucket_size
+    div_max = max_price / bucket_size
+    if not (math.isfinite(div_min) and math.isfinite(div_max)):
+        raise ValueError(
+            f"Volume profile bucket division overflow for "
+            f"[{min_price}, {max_price}] / {bucket_size}"
+        )
+    q_min = math.floor(div_min)
+    q_max = math.ceil(div_max)
+    if not (_Q_LO_LIM <= q_min <= _Q_HI_LIM and _Q_LO_LIM <= q_max <= _Q_HI_LIM):
+        raise ValueError(
+            f"Volume profile bucket index out of range for "
+            f"[{min_price}, {max_price}] / {bucket_size}"
+        )
+    start_bucket = q_min * bucket_size
+    end_bucket = q_max * bucket_size
+    if not (math.isfinite(start_bucket) and math.isfinite(end_bucket)):
+        raise ValueError(
+            f"Volume profile bucket bounds overflow for [{min_price}, {max_price}] / {bucket_size}"
+        )
+    raw_steps_f = (end_bucket - start_bucket) / bucket_size
+    if not math.isfinite(raw_steps_f):
+        raise ValueError(
+            f"Volume profile bucket count overflow for [{min_price}, {max_price}] / {bucket_size}"
+        )
+    raw_steps = round(raw_steps_f)
+    if raw_steps < 0 or raw_steps >= MAX_VP_BUCKETS:
+        raise ValueError(
+            f"Volume profile bucket count exceeds MAX_VP_BUCKETS ({MAX_VP_BUCKETS}) "
+            f"for [{min_price}, {max_price}] / {bucket_size}"
+        )
+    return (start_bucket, end_bucket, int(raw_steps) + 1)
+
+
+def _volume_profile_from_tuple(snap: VolumeProfileTuple) -> VolumeProfile:
+    """Convert a Rust ``VolumeProfileTuple`` into a ``VolumeProfile`` dataclass."""
+    return VolumeProfile(
+        buckets=tuple(snap[0]),
+        volumes=tuple(snap[1]),
+        poc=snap[2],
+        vah=snap[3],
+        val=snap[4],
+        hvns=tuple(snap[5]),
+        lvns=tuple(snap[6]),
+        total_volume=snap[7],
+        mean_volume=snap[8],
+        std_volume=snap[9],
+    )
+
+
+def compute_volume_profile_from_arrays(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    vols: np.ndarray,
+    *,
+    bucket_size: float = 0.25,
+    value_area_pct: float = 0.70,
+    hvn_std_mult: float = 1.0,
+    lvn_std_mult: float = 0.5,
+    lvn_percentile: float = 25.0,
+    proportional: bool = True,
+) -> VolumeProfile:
+    """Compute fixed-bucket ``VolumeProfile`` directly from OHLCV NumPy arrays."""
+    _validate_vp_params(bucket_size, value_area_pct, hvn_std_mult, lvn_std_mult, lvn_percentile)
+    n = _validate_vp_arrays(highs, lows, closes, vols)
+    if n == 0:
+        return VolumeProfile(
+            buckets=(),
+            volumes=(),
+            poc=0.0,
+            vah=0.0,
+            val=0.0,
+            hvns=(),
+            lvns=(),
+            total_volume=0.0,
+            mean_volume=0.0,
+            std_volume=0.0,
+        )
+
+    h_arr = np.ascontiguousarray(highs, dtype=np.float64)
+    l_arr = np.ascontiguousarray(lows, dtype=np.float64)
+    c_arr = np.ascontiguousarray(closes, dtype=np.float64)
+    v_arr = np.ascontiguousarray(vols, dtype=np.float64)
+
+    core = get_rust_core()
+    if core is not None:
+        return _volume_profile_from_tuple(
+            core.compute_volume_profile_arrays(
+                h_arr,
+                l_arr,
+                c_arr,
+                v_arr,
+                bucket_size,
+                value_area_pct,
+                hvn_std_mult,
+                lvn_std_mult,
+                lvn_percentile,
+                proportional,
+            )
+        )
+
+    min_price = math.inf
+    max_price = -math.inf
+    for i in range(n):
+        hi = float(h_arr[i])
+        lo = float(l_arr[i])
+        cl = float(c_arr[i])
+        _validate_vp_bar_ohlc(hi, lo, cl)
+        if lo < min_price:
+            min_price = lo
+        if hi > max_price:
+            max_price = hi
+    start_bucket, _end_bucket, n_buckets = _checked_vp_bucket_grid(
+        min_price, max_price, bucket_size
+    )
+    bucket_prices = np.array(
+        [round(start_bucket + i * bucket_size, 6) for i in range(n_buckets)],
+        dtype=float,
+    )
+    bucket_vols = np.zeros(n_buckets, dtype=float)
+    _fill_volume_buckets(
+        bucket_vols,
+        h_arr,
+        l_arr,
+        c_arr,
+        v_arr,
+        start_bucket=start_bucket,
+        bucket_size=bucket_size,
+        n_buckets=n_buckets,
+        proportional=proportional,
+    )
+    return _build_volume_profile_from_buckets(
+        bucket_prices,
+        bucket_vols,
+        value_area_pct=value_area_pct,
+        hvn_std_mult=hvn_std_mult,
+        lvn_std_mult=lvn_std_mult,
+        lvn_percentile=lvn_percentile,
+    )
+
+
 def compute_volume_profile(
     bars_df: pd.DataFrame,
     *,
@@ -240,10 +454,7 @@ def compute_volume_profile(
     bar_minutes: int = 5,
 ) -> VolumeProfile:
     """Compute strictly causal fixed-bucket Volume Profile (POC, 70% VAH/VAL, HVNs, LVNs)."""
-    if bucket_size <= 0.0:
-        raise ValueError(f"bucket_size must be positive, got {bucket_size}")
-    if not (0.0 < value_area_pct <= 1.0):
-        raise ValueError(f"value_area_pct must be in (0, 1], got {value_area_pct}")
+    _validate_vp_params(bucket_size, value_area_pct, hvn_std_mult, lvn_std_mult, lvn_percentile)
     if bars_df.empty:
         return VolumeProfile(
             buckets=(),
@@ -259,72 +470,85 @@ def compute_volume_profile(
         )
 
     et_idx = _to_et_index(bars_df)
-    mask = pd.Series(True, index=bars_df.index)
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = np.ascontiguousarray(et_idx.as_unit("ns").asi8, dtype=np.int64)
+        date_ords_l, _sec_l, is_rth_buf = core.extract_et_bar_fields(ts_ns)
+        mask_arr = np.frombuffer(is_rth_buf, dtype=np.bool_).copy()
+        if start_date is not None:
+            sd = (
+                start_date
+                if isinstance(start_date, date) and not isinstance(start_date, datetime)
+                else date.fromisoformat(str(start_date)[:10])
+            )
+            sd_ord = sd.toordinal()
+            mask_arr &= np.asarray(date_ords_l, dtype=np.int32) >= sd_ord
+        if as_of_et is not None:
+            cutoff_ns = int(to_et_timestamp(as_of_et).as_unit("ns").value)
+            bar_end_ns = ts_ns + int(bar_minutes) * 60_000_000_000
+            mask_arr &= bar_end_ns <= cutoff_ns
+        if not bool(mask_arr.any()):
+            return VolumeProfile(
+                buckets=(),
+                volumes=(),
+                poc=0.0,
+                vah=0.0,
+                val=0.0,
+                hvns=(),
+                lvns=(),
+                total_volume=0.0,
+                mean_volume=0.0,
+                std_volume=0.0,
+            )
+        sub = cast(pd.DataFrame, bars_df.loc[mask_arr])
+    else:
+        mask = pd.Series(True, index=bars_df.index)
+        et_times = et_idx.time
+        mask &= (et_times >= time(9, 30, 0)) & (et_times < time(16, 0, 0))
 
-    et_times = et_idx.time
-    mask &= (et_times >= time(9, 30, 0)) & (et_times < time(16, 0, 0))
+        if start_date is not None:
+            sd = (
+                start_date
+                if isinstance(start_date, date) and not isinstance(start_date, datetime)
+                else date.fromisoformat(str(start_date)[:10])
+            )
+            mask &= et_idx.date >= sd
 
-    if start_date is not None:
-        sd = (
-            start_date
-            if isinstance(start_date, date) and not isinstance(start_date, datetime)
-            else date.fromisoformat(str(start_date)[:10])
-        )
-        mask &= et_idx.date >= sd
+        if as_of_et is not None:
+            cutoff_et = to_et_timestamp(as_of_et)
+            bar_ends = et_idx + pd.Timedelta(minutes=bar_minutes)
+            mask &= bar_ends <= cutoff_et
 
-    if as_of_et is not None:
-        cutoff_et = to_et_timestamp(as_of_et)
-        bar_ends = et_idx + pd.Timedelta(minutes=bar_minutes)
-        mask &= bar_ends <= cutoff_et
+        sub = cast(pd.DataFrame, bars_df.loc[mask])
+        if sub.empty:
+            return VolumeProfile(
+                buckets=(),
+                volumes=(),
+                poc=0.0,
+                vah=0.0,
+                val=0.0,
+                hvns=(),
+                lvns=(),
+                total_volume=0.0,
+                mean_volume=0.0,
+                std_volume=0.0,
+            )
 
-    sub = cast(pd.DataFrame, bars_df.loc[mask])
-    if sub.empty:
-        return VolumeProfile(
-            buckets=(),
-            volumes=(),
-            poc=0.0,
-            vah=0.0,
-            val=0.0,
-            hvns=(),
-            lvns=(),
-            total_volume=0.0,
-            mean_volume=0.0,
-            std_volume=0.0,
-        )
-
-    highs = sub["high"].to_numpy(dtype=float)
-    lows = sub["low"].to_numpy(dtype=float)
-    closes = sub["close"].to_numpy(dtype=float)
-    vols = sub["volume"].to_numpy(dtype=float)
-
-    min_price = float(np.min(lows))
-    max_price = float(np.max(highs))
-    start_bucket = math.floor(min_price / bucket_size) * bucket_size
-    end_bucket = math.ceil(max_price / bucket_size) * bucket_size
-    n_buckets = max(1, int(round((end_bucket - start_bucket) / bucket_size)) + 1)
-    bucket_prices = np.array(
-        [round(start_bucket + i * bucket_size, 6) for i in range(n_buckets)],
-        dtype=float,
-    )
-    bucket_vols = np.zeros(n_buckets, dtype=float)
-    _fill_volume_buckets(
-        bucket_vols,
+    highs = sub["high"].to_numpy(dtype=np.float64)
+    lows = sub["low"].to_numpy(dtype=np.float64)
+    closes = sub["close"].to_numpy(dtype=np.float64)
+    vols = sub["volume"].to_numpy(dtype=np.float64)
+    return compute_volume_profile_from_arrays(
         highs,
         lows,
         closes,
         vols,
-        start_bucket=start_bucket,
         bucket_size=bucket_size,
-        n_buckets=n_buckets,
-        proportional=proportional,
-    )
-    return _build_volume_profile_from_buckets(
-        bucket_prices,
-        bucket_vols,
         value_area_pct=value_area_pct,
         hvn_std_mult=hvn_std_mult,
         lvn_std_mult=lvn_std_mult,
         lvn_percentile=lvn_percentile,
+        proportional=proportional,
     )
 
 
@@ -342,18 +566,32 @@ def _fill_volume_buckets(
 ) -> None:
     """Distribute bar volumes across fixed price buckets."""
     for hi, lo, cl, v in zip(highs, lows, closes, vols, strict=True):
-        if not math.isfinite(v) or v <= 0.0:
+        hi_f = float(hi)
+        lo_f = float(lo)
+        cl_f = float(cl)
+        v_f = float(v)
+        _validate_vp_bar_ohlc(hi_f, lo_f, cl_f)
+        if not math.isfinite(v_f) or v_f <= 0.0:
             continue
-        if proportional and hi > lo:
-            idx_lo = max(0, int(math.floor((lo - start_bucket) / bucket_size)))
-            idx_hi = min(n_buckets - 1, int(math.floor((hi - start_bucket) / bucket_size)))
+        if proportional and hi_f > lo_f:
+            raw_lo = math.floor((lo_f - start_bucket) / bucket_size)
+            raw_hi = math.floor((hi_f - start_bucket) / bucket_size)
+            if not (math.isfinite(raw_lo) and math.isfinite(raw_hi)):
+                raise ValueError(
+                    f"Volume profile proportional bucket index overflow for [{lo_f}, {hi_f}]"
+                )
+            idx_lo = max(0, int(raw_lo))
+            idx_hi = min(n_buckets - 1, int(raw_hi))
             span = idx_hi - idx_lo + 1
-            share = float(v) / float(span)
+            share = v_f / float(span)
             bucket_vols[idx_lo : idx_hi + 1] += share
         else:
-            tp = (hi + lo + cl) / 3.0
-            idx = min(n_buckets - 1, max(0, int(round((tp - start_bucket) / bucket_size))))
-            bucket_vols[idx] += float(v)
+            tp = (hi_f + lo_f + cl_f) / 3.0
+            raw_idx_f = (tp - start_bucket) / bucket_size
+            if not math.isfinite(raw_idx_f):
+                raise ValueError(f"Volume profile bucket index overflow for typical price {tp}")
+            idx = min(n_buckets - 1, max(0, int(round(raw_idx_f))))
+            bucket_vols[idx] += v_f
 
 
 def _build_volume_profile_from_buckets(
@@ -472,10 +710,9 @@ class IncrementalVolumeProfile:
         lvn_percentile: float = 25.0,
         proportional: bool = True,
     ) -> None:
-        if bucket_size <= 0.0:
-            raise ValueError(f"bucket_size must be positive, got {bucket_size}")
-        if not (0.0 < value_area_pct <= 1.0):
-            raise ValueError(f"value_area_pct must be in (0, 1], got {value_area_pct}")
+        _validate_vp_params(
+            bucket_size, value_area_pct, hvn_std_mult, lvn_std_mult, lvn_percentile
+        )
         self.bucket_size = float(bucket_size)
         self.value_area_pct = float(value_area_pct)
         self.hvn_std_mult = float(hvn_std_mult)
@@ -493,23 +730,21 @@ class IncrementalVolumeProfile:
         self._raw_lows: list[float] = []
         self._raw_closes: list[float] = []
         self._raw_vols: list[float] = []
+        core = get_rust_core()
+        self._rust_vp: RustIncrementalVolumeProfileProtocol | None = (
+            core.RustIncrementalVolumeProfile(
+                self.bucket_size,
+                self.value_area_pct,
+                self.hvn_std_mult,
+                self.lvn_std_mult,
+                self.lvn_percentile,
+                self.proportional,
+            )
+            if core is not None
+            else None
+        )
 
-    def add_bar(self, high: float, low: float, close: float, volume: float) -> None:
-        """Accumulate one closed RTH bar in chronological order."""
-        hi = float(high)
-        lo = float(low)
-        cl = float(close)
-        vol = float(volume)
-        if not self._has_bars:
-            self._has_bars = True
-            self._min_price = lo
-            self._max_price = hi
-        else:
-            if lo < self._min_price:
-                self._min_price = lo
-            if hi > self._max_price:
-                self._max_price = hi
-
+    def _push_validated_bar(self, hi: float, lo: float, cl: float, vol: float) -> None:
         if not self._fast_pow2:
             self._raw_highs.append(hi)
             self._raw_lows.append(lo)
@@ -533,8 +768,72 @@ class IncrementalVolumeProfile:
             tp = (hi + lo + cl) / 3.0
             self._doji_bars.append((tp, vol))
 
+    def add_bar(self, high: float, low: float, close: float, volume: float) -> None:
+        """Accumulate one closed RTH bar in chronological order."""
+        if self._rust_vp is not None:
+            self._rust_vp.add_bar(float(high), float(low), float(close), float(volume))
+            return
+        hi = float(high)
+        lo = float(low)
+        cl = float(close)
+        vol = float(volume)
+        _validate_vp_bar_ohlc(hi, lo, cl)
+        if not self._has_bars:
+            cand_min = lo
+            cand_max = hi
+        else:
+            cand_min = lo if lo < self._min_price else self._min_price
+            cand_max = hi if hi > self._max_price else self._max_price
+        _checked_vp_bucket_grid(cand_min, cand_max, self.bucket_size)
+
+        self._has_bars = True
+        self._min_price = cand_min
+        self._max_price = cand_max
+        self._push_validated_bar(hi, lo, cl, vol)
+
+    def add_bars_slice(
+        self,
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        volumes: np.ndarray,
+    ) -> None:
+        """Accumulate a batch of closed RTH bars from OHLCV arrays atomically."""
+        n = _validate_vp_arrays(highs, lows, closes, volumes)
+        if n == 0:
+            return
+        h_arr = np.ascontiguousarray(highs, dtype=np.float64)
+        l_arr = np.ascontiguousarray(lows, dtype=np.float64)
+        c_arr = np.ascontiguousarray(closes, dtype=np.float64)
+        v_arr = np.ascontiguousarray(volumes, dtype=np.float64)
+        if self._rust_vp is not None:
+            self._rust_vp.add_bars_slice(h_arr, l_arr, c_arr, v_arr)
+            return
+        cand_min = self._min_price if self._has_bars else math.inf
+        cand_max = self._max_price if self._has_bars else -math.inf
+        for i in range(n):
+            hi = float(h_arr[i])
+            lo = float(l_arr[i])
+            cl = float(c_arr[i])
+            _validate_vp_bar_ohlc(hi, lo, cl)
+            if lo < cand_min:
+                cand_min = lo
+            if hi > cand_max:
+                cand_max = hi
+        _checked_vp_bucket_grid(cand_min, cand_max, self.bucket_size)
+
+        self._has_bars = True
+        self._min_price = cand_min
+        self._max_price = cand_max
+        for i in range(n):
+            self._push_validated_bar(
+                float(h_arr[i]), float(l_arr[i]), float(c_arr[i]), float(v_arr[i])
+            )
+
     def snapshot(self) -> VolumeProfile:
         """Return the ``VolumeProfile`` for all bars accumulated so far."""
+        if self._rust_vp is not None:
+            return _volume_profile_from_tuple(self._rust_vp.snapshot())
         if not self._has_bars:
             return VolumeProfile(
                 buckets=(),
@@ -550,9 +849,9 @@ class IncrementalVolumeProfile:
             )
 
         bs = self.bucket_size
-        start_bucket = math.floor(self._min_price / bs) * bs
-        end_bucket = math.ceil(self._max_price / bs) * bs
-        n_buckets = max(1, int(round((end_bucket - start_bucket) / bs)) + 1)
+        start_bucket, _end_bucket, n_buckets = _checked_vp_bucket_grid(
+            self._min_price, self._max_price, bs
+        )
         bucket_prices = np.array(
             [round(start_bucket + i * bs, 6) for i in range(n_buckets)],
             dtype=float,
@@ -565,7 +864,12 @@ class IncrementalVolumeProfile:
                 dtype=float,
             )
             for tp, vol in self._doji_bars:
-                idx = min(n_buckets - 1, max(0, int(round((tp - start_bucket) / bs))))
+                if not math.isfinite(tp):
+                    raise ValueError(f"Doji typical price is not finite: {tp}")
+                raw_idx_f = (tp - start_bucket) / bs
+                if not math.isfinite(raw_idx_f):
+                    raise ValueError(f"Doji bucket index overflow for typical price {tp}")
+                idx = min(n_buckets - 1, max(0, int(round(raw_idx_f))))
                 bucket_vols[idx] += vol
         else:
             bucket_vols = np.zeros(n_buckets, dtype=float)
@@ -592,17 +896,26 @@ class IncrementalVolumeProfile:
 
     def merge_from(self, other: IncrementalVolumeProfile) -> None:
         """Merge accumulated bars/buckets from ``other`` into ``self``."""
+        if self._rust_vp is not None and other._rust_vp is not None:
+            self._rust_vp.merge_from(other._rust_vp)
+            return
+        if self._rust_vp is not None or other._rust_vp is not None:
+            raise RuntimeError(
+                "Cannot merge Rust-backed and Python-backed IncrementalVolumeProfile instances"
+            )
         if not other._has_bars:
             return
         if not self._has_bars:
-            self._has_bars = True
-            self._min_price = other._min_price
-            self._max_price = other._max_price
+            cand_min = other._min_price
+            cand_max = other._max_price
         else:
-            if other._min_price < self._min_price:
-                self._min_price = other._min_price
-            if other._max_price > self._max_price:
-                self._max_price = other._max_price
+            cand_min = other._min_price if other._min_price < self._min_price else self._min_price
+            cand_max = other._max_price if other._max_price > self._max_price else self._max_price
+        _checked_vp_bucket_grid(cand_min, cand_max, self.bucket_size)
+
+        self._has_bars = True
+        self._min_price = cand_min
+        self._max_price = cand_max
         if self._fast_pow2 and other._fast_pow2 and self.bucket_size == other.bucket_size:
             dst = self._bucket_vols
             for k, v in other._bucket_vols.items():
@@ -626,6 +939,7 @@ def merge_incremental_volume_profiles(
     proportional: bool = True,
 ) -> VolumeProfile:
     """Combine multiple ``IncrementalVolumeProfile`` instances into one ``VolumeProfile``."""
+    _validate_vp_params(bucket_size, value_area_pct, hvn_std_mult, lvn_std_mult, lvn_percentile)
     merged = IncrementalVolumeProfile(
         bucket_size=bucket_size,
         value_area_pct=value_area_pct,
@@ -1171,6 +1485,14 @@ def select_option_contract_with_reason(
             if min_allowed_exp is not None and c.expiration < min_allowed_exp:
                 continue
             if c.open_interest < l3.min_option_open_interest:
+                continue
+            if (
+                not math.isfinite(c.bid)
+                or not math.isfinite(c.ask)
+                or not math.isfinite(c.mid)
+                or c.bid < 0.0
+                or c.ask < c.bid
+            ):
                 continue
             if c.mid <= 0.0:
                 continue

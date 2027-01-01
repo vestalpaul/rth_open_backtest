@@ -12,7 +12,7 @@ from typing import Literal, cast
 import numpy as np
 import pandas as pd
 
-from rth_backtest._rust_bridge import is_rust_enabled
+from rth_backtest._rust_bridge import get_rust_core, is_rust_enabled
 from rth_backtest.analytics import (
     PortfolioConfig,
     PortfolioResult,
@@ -55,6 +55,7 @@ from rth_backtest.strategies.institutional_short_dte.profile_and_execution impor
     compute_asymmetric_position_size,
     compute_fib_confluence,
     compute_volume_profile,
+    compute_volume_profile_from_arrays,
     evaluate_80_percent_rule,
     evaluate_free_spread_runner_lock,
     evaluate_profit_scaling,
@@ -65,7 +66,9 @@ from rth_backtest.strategies.institutional_short_dte.profile_and_execution impor
     select_option_contract_with_reason,
 )
 from rth_backtest.strategies.institutional_short_dte.regime import (
+    CalendarGateState,
     GexRegimeState,
+    build_rust_calendar_gate_index,
     compute_causal_daily_trend_regime,
     compute_chain_iv_term_ratio,
     compute_expected_move_envelopes,
@@ -93,6 +96,8 @@ from rth_backtest.strategies.institutional_short_dte.telemetry import (
     compute_vega_theta_efficiency,
     evaluate_call_efficiency_alert,
 )
+
+_ORIG_COMPUTE_VOLUME_PROFILE = compute_volume_profile
 
 
 @dataclass
@@ -195,12 +200,52 @@ def _preindex_session_liquidity(
         return {}
     et_idx = pd.DatetimeIndex(df5.index)
     ts_ns = _to_utc_ns_array(et_idx)
-    dates = et_idx.date
-    times = et_idx.time
     opens = df5["open"].to_numpy(dtype=float)
     highs = df5["high"].to_numpy(dtype=float)
     lows = df5["low"].to_numpy(dtype=float)
     closes = df5["close"].to_numpy(dtype=float)
+
+    core = get_rust_core()
+    if core is not None:
+        raw_rows = core.preindex_session_liquidity_fast(
+            np.ascontiguousarray(ts_ns, dtype=np.int64),
+            np.ascontiguousarray(opens, dtype=np.float64),
+            np.ascontiguousarray(highs, dtype=np.float64),
+            np.ascontiguousarray(lows, dtype=np.float64),
+            np.ascontiguousarray(closes, dtype=np.float64),
+            float(gap_min_pct),
+        )
+        out_rs: dict[date, _SessionLiquidityInvariant] = {}
+        for row in raw_rows:
+            s_ord = row[0]
+            d_cur = date.fromordinal(s_ord)
+            gap_dir_code = row[15]
+            gap_dir_rs: Literal["UP", "DOWN"] | None = (
+                "UP" if gap_dir_code == 1 else ("DOWN" if gap_dir_code == -1 else None)
+            )
+            out_rs[d_cur] = _SessionLiquidityInvariant(
+                session_date=d_cur,
+                session_date_str=d_cur.isoformat(),
+                pdh=row[1],
+                pdl=row[2],
+                pdc=row[3],
+                onh=row[4],
+                onl=row[5],
+                orh_15=row[6],
+                orl_15=row[7],
+                or_mid=row[8],
+                ibh_60=row[9],
+                ibl_60=row[10],
+                session_open=row[11],
+                gap_low=row[12],
+                gap_high=row[13],
+                gap_pct=row[14],
+                gap_direction=gap_dir_rs,
+            )
+        return out_rs
+
+    dates = et_idx.date
+    times = et_idx.time
 
     rth_start = time(9, 30, 0)
     rth_end = time(16, 0, 0)
@@ -217,6 +262,12 @@ def _preindex_session_liquidity(
     ib_high_max: dict[date, float] = {}
     ib_low_min: dict[date, float] = {}
 
+    def _nan_max(a: float, b: float) -> float:
+        return math.nan if (math.isnan(a) or math.isnan(b)) else (a if a >= b else b)
+
+    def _nan_min(a: float, b: float) -> float:
+        return math.nan if (math.isnan(a) or math.isnan(b)) else (a if a <= b else b)
+
     for i in range(len(df5)):
         t_i = times[i]
         if not (rth_start <= t_i < rth_end):
@@ -232,10 +283,8 @@ def _preindex_session_liquidity(
             rth_high_max[d_i] = hi
             rth_low_min[d_i] = lo
         else:
-            if hi > rth_high_max[d_i]:
-                rth_high_max[d_i] = hi
-            if lo < rth_low_min[d_i]:
-                rth_low_min[d_i] = lo
+            rth_high_max[d_i] = _nan_max(rth_high_max[d_i], hi)
+            rth_low_min[d_i] = _nan_min(rth_low_min[d_i], lo)
         rth_close_last[d_i] = cl
 
         if t_i < orb_end:
@@ -243,20 +292,16 @@ def _preindex_session_liquidity(
                 orb_high_max[d_i] = hi
                 orb_low_min[d_i] = lo
             else:
-                if hi > orb_high_max[d_i]:
-                    orb_high_max[d_i] = hi
-                if lo < orb_low_min[d_i]:
-                    orb_low_min[d_i] = lo
+                orb_high_max[d_i] = _nan_max(orb_high_max[d_i], hi)
+                orb_low_min[d_i] = _nan_min(orb_low_min[d_i], lo)
 
         if t_i < ib_end:
             if d_i not in ib_high_max:
                 ib_high_max[d_i] = hi
                 ib_low_min[d_i] = lo
             else:
-                if hi > ib_high_max[d_i]:
-                    ib_high_max[d_i] = hi
-                if lo < ib_low_min[d_i]:
-                    ib_low_min[d_i] = lo
+                ib_high_max[d_i] = _nan_max(ib_high_max[d_i], hi)
+                ib_low_min[d_i] = _nan_min(ib_low_min[d_i], lo)
 
     out: dict[date, _SessionLiquidityInvariant] = {}
     for k, d_cur in enumerate(rth_dates):
@@ -395,10 +440,31 @@ def _index_date_slices(df: pd.DataFrame) -> tuple[list[date], dict[date, tuple[i
     """Index sorted unique dates to half-open row-slice bounds ``(start, end)``."""
     if df.empty:
         return [], {}
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = np.ascontiguousarray(_to_utc_ns_array(pd.DatetimeIndex(df.index)), dtype=np.int64)
+        ords, _secs, _is_rth = core.extract_et_bar_fields(ts_ns)
+        unique_dates: list[date] = []
+        bounds: dict[date, tuple[int, int]] = {}
+        cur_ord: int | None = None
+        cur_d: date | None = None
+        start_i = 0
+        for i, o_i in enumerate(ords):
+            if o_i != cur_ord:
+                if cur_d is not None:
+                    bounds[cur_d] = (start_i, i)
+                cur_ord = o_i
+                cur_d = date.fromordinal(o_i)
+                unique_dates.append(cur_d)
+                start_i = i
+        if cur_d is not None:
+            bounds[cur_d] = (start_i, len(ords))
+        return unique_dates, bounds
+
     dates = pd.DatetimeIndex(df.index).date
-    unique_dates: list[date] = []
-    bounds: dict[date, tuple[int, int]] = {}
-    cur_d: date | None = None
+    unique_dates = []
+    bounds = {}
+    cur_d = None
     start_i = 0
     for i, d_i in enumerate(dates):
         if d_i != cur_d:
@@ -478,6 +544,10 @@ class _Symbol5mArrays:
     vpa_lower_wick: np.ndarray
     vpa_prev_rvol: np.ndarray
     vpa_prev2_rvol: np.ndarray
+    vp_highs: np.ndarray
+    vp_lows: np.ndarray
+    vp_closes: np.ndarray
+    vp_vols: np.ndarray
     vp_session_profiles: dict[date, IncrementalVolumeProfile] = field(default_factory=dict)
     climax_low_b_arr: np.ndarray | None = None
 
@@ -491,6 +561,33 @@ class _Symbol1mArrays:
     lows: np.ndarray
     closes: np.ndarray
     volumes: np.ndarray
+    valid_vp_ohlc: np.ndarray
+
+
+def _is_valid_vp_ohlc(hi: float, lo: float, cl: float) -> bool:
+    """Return True when bar OHLC is finite, ordered, and has a finite typical price."""
+    return (
+        math.isfinite(hi)
+        and math.isfinite(lo)
+        and math.isfinite(cl)
+        and hi >= lo
+        and math.isfinite((hi + lo + cl) / 3.0)
+    )
+
+
+def _valid_vp_ohlc_mask(
+    highs: np.ndarray, lows: np.ndarray, closes: np.ndarray
+) -> np.ndarray:
+    """Vectorized validity mask matching ``_is_valid_vp_ohlc`` for float64 arrays."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        tp = (highs + lows + closes) / 3.0
+    return (
+        np.isfinite(highs)
+        & np.isfinite(lows)
+        & np.isfinite(closes)
+        & (highs >= lows)
+        & np.isfinite(tp)
+    )
 
 
 def _normalize_et_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -1136,6 +1233,25 @@ class InstitutionalShortDteRunner:
             else pd.DataFrame()
         )
 
+        core = get_rust_core()
+        cal_gate_idx = build_rust_calendar_gate_index(self.config)
+        ord_to_date: dict[int, date] = {}
+        ord_to_iso: dict[int, str] = {}
+
+        def _ord_date(o: int) -> date:
+            d_cached = ord_to_date.get(o)
+            if d_cached is None:
+                d_cached = date.fromordinal(o)
+                ord_to_date[o] = d_cached
+            return d_cached
+
+        def _ord_iso(o: int) -> str:
+            s_cached = ord_to_iso.get(o)
+            if s_cached is None:
+                s_cached = _ord_date(o).isoformat()
+                ord_to_iso[o] = s_cached
+            return s_cached
+
         vix_ts_ns = (
             _to_utc_ns_array(pd.DatetimeIndex(vix_df.index))
             if not vix_df.empty
@@ -1147,7 +1263,16 @@ class InstitutionalShortDteRunner:
         vix_vwap_arr = (
             vix_vwap_series.to_numpy(dtype=float) if not vix_df.empty else np.empty(0, dtype=float)
         )
-        vix_dates = list(pd.DatetimeIndex(vix_df.index).date) if not vix_df.empty else []
+        if not vix_df.empty:
+            if core is not None:
+                vix_ords, _vix_secs, _vix_rth = core.extract_et_bar_fields(
+                    np.ascontiguousarray(vix_ts_ns, dtype=np.int64)
+                )
+                vix_dates = [_ord_date(o) for o in vix_ords]
+            else:
+                vix_dates = list(pd.DatetimeIndex(vix_df.index).date)
+        else:
+            vix_dates = []
 
         tick_ts_ns = (
             _to_utc_ns_array(pd.DatetimeIndex(tick_df.index))
@@ -1159,7 +1284,16 @@ class InstitutionalShortDteRunner:
             if not tick_df.empty
             else np.empty(0, dtype=float)
         )
-        tick_dates = list(pd.DatetimeIndex(tick_df.index).date) if not tick_df.empty else []
+        if not tick_df.empty:
+            if core is not None:
+                tick_ords, _tick_secs, _tick_rth = core.extract_et_bar_fields(
+                    np.ascontiguousarray(tick_ts_ns, dtype=np.int64)
+                )
+                tick_dates = [_ord_date(o) for o in tick_ords]
+            else:
+                tick_dates = list(pd.DatetimeIndex(tick_df.index).date)
+        else:
+            tick_dates = []
 
         breadth_df = (
             _truncate_df_end_date(_normalize_et_df(breadth_5m), end_dt)
@@ -1173,12 +1307,19 @@ class InstitutionalShortDteRunner:
             breadth_opens = breadth_df["open"].to_numpy(dtype=float)
             breadth_closes = breadth_df["close"].to_numpy(dtype=float)
             breadth_vwap_arr = breadth_vw_df["intraday_vwap"].to_numpy(dtype=float)
-            breadth_dates = list(breadth_idx.date)
-            breadth_times = breadth_idx.time
-            breadth_is_rth = np.array(
-                [time(9, 30, 0) <= t_i < time(16, 0, 0) for t_i in breadth_times],
-                dtype=bool,
-            )
+            if core is not None:
+                b_ords, _b_secs, b_rth_buf = core.extract_et_bar_fields(
+                    np.ascontiguousarray(breadth_ts_ns, dtype=np.int64)
+                )
+                breadth_dates = [_ord_date(o) for o in b_ords]
+                breadth_is_rth = np.frombuffer(b_rth_buf, dtype=np.bool_).copy()
+            else:
+                breadth_dates = list(breadth_idx.date)
+                breadth_times = breadth_idx.time
+                breadth_is_rth = np.array(
+                    [time(9, 30, 0) <= t_i < time(16, 0, 0) for t_i in breadth_times],
+                    dtype=bool,
+                )
             breadth_session_open: dict[date, float] = {}
             for i_b in range(len(breadth_dates)):
                 if bool(breadth_is_rth[i_b]) and breadth_dates[i_b] not in breadth_session_open:
@@ -1220,6 +1361,27 @@ class InstitutionalShortDteRunner:
             )
             anc = self.config.anchor_pivots.get(sym) or _default_anchors_for(sym, df5)
             anchors_by_sym[sym] = anc
+            df5_idx = pd.DatetimeIndex(df5.index)
+            df5_ts_ns = _to_utc_ns_array(df5_idx)
+            if core is not None:
+                df5_ords, _df5_secs, df5_rth_buf = core.extract_et_bar_fields(
+                    np.ascontiguousarray(df5_ts_ns, dtype=np.int64)
+                )
+                df5_dates = [_ord_date(o) for o in df5_ords]
+                df5_is_rth = np.frombuffer(df5_rth_buf, dtype=np.bool_).copy()
+                rth_date_strs = [
+                    _ord_iso(o) for o, r in zip(df5_ords, df5_is_rth, strict=True) if r
+                ]
+            else:
+                df5_dates = list(df5_idx.date)
+                df5_is_rth = np.array(
+                    [time(9, 30, 0) <= t_i < time(16, 0, 0) for t_i in df5_idx.time],
+                    dtype=bool,
+                )
+                rth_date_strs = [
+                    d.isoformat() for d, r in zip(df5_dates, df5_is_rth, strict=True) if r
+                ]
+
             if self.config.layer2.rolling_anchor_lookback_sessions is not None:
                 av_df = compute_rolling_multi_anchor_avwaps(
                     df5, self.config.layer2.rolling_anchor_lookback_sessions
@@ -1227,25 +1389,17 @@ class InstitutionalShortDteRunner:
                 climax_low_b_arr: np.ndarray | None = av_df["climax_low_B_price"].to_numpy(
                     dtype=float
                 )
-                anchor_start_d = pd.DatetimeIndex(df5.index).date[0]
+                anchor_start_d = df5_dates[0]
             else:
                 av_df = compute_multi_anchor_avwaps(df5, anc)
                 climax_low_b_arr = None
                 anchor_start_d = date.fromisoformat(str(anc.macro_high_A.date)[:10])
             hv_by_sym[sym] = compute_causal_daily_hv(df5)
 
-            rth_df = cast(
-                pd.DataFrame,
-                df5.loc[
-                    (pd.DatetimeIndex(df5.index).time >= time(9, 30, 0))
-                    & (pd.DatetimeIndex(df5.index).time < time(16, 0, 0))
-                ],
-            )
+            rth_df = cast(pd.DataFrame, df5.loc[df5_is_rth])
             daily_closes = cast(
                 pd.Series,
-                rth_df.groupby(pd.DatetimeIndex(rth_df.index).strftime("%Y-%m-%d"))[
-                    "close"
-                ].last(),
+                rth_df.groupby(pd.Index(rth_date_strs))["close"].last(),
             )
             shifted_pc = daily_closes.shift(1)
             for d_str, pc_val in shifted_pc.to_dict().items():
@@ -1253,23 +1407,46 @@ class InstitutionalShortDteRunner:
                     prior_close_by_sym_date[(sym, str(d_str))] = float(pc_val)
 
             src_vp_raw = norm_1m.get(sym, df5)
-            src_vp_times = pd.DatetimeIndex(src_vp_raw.index).time
-            src_vp_rth = cast(
-                pd.DataFrame,
-                src_vp_raw.loc[
-                    (src_vp_times >= time(9, 30, 0)) & (src_vp_times < time(16, 0, 0))
-                ],
-            )
+            if core is not None:
+                vp_raw_ts_ns = np.ascontiguousarray(
+                    _to_utc_ns_array(pd.DatetimeIndex(src_vp_raw.index)), dtype=np.int64
+                )
+                _vp_ords, _vp_secs, vp_rth_buf = core.extract_et_bar_fields(vp_raw_ts_ns)
+                src_vp_rth = cast(
+                    pd.DataFrame,
+                    src_vp_raw.loc[np.frombuffer(vp_rth_buf, dtype=np.bool_).copy()],
+                )
+            else:
+                src_vp_times = pd.DatetimeIndex(src_vp_raw.index).time
+                src_vp_rth = cast(
+                    pd.DataFrame,
+                    src_vp_raw.loc[
+                        (src_vp_times >= time(9, 30, 0)) & (src_vp_times < time(16, 0, 0))
+                    ],
+                )
             src_bm = 1 if sym in norm_1m else 5
-            vp_dates, vp_bounds = _index_date_slices(src_vp_rth)
-            df5_idx = pd.DatetimeIndex(df5.index)
-            df5_dates = list(df5_idx.date)
-            df5_is_rth = np.array(
-                [time(9, 30, 0) <= t_i < time(16, 0, 0) for t_i in df5_idx.time],
-                dtype=bool,
+            vp_highs_arr = np.ascontiguousarray(
+                src_vp_rth["high"].to_numpy(dtype=np.float64), dtype=np.float64
             )
+            vp_lows_arr = np.ascontiguousarray(
+                src_vp_rth["low"].to_numpy(dtype=np.float64), dtype=np.float64
+            )
+            vp_closes_arr = np.ascontiguousarray(
+                src_vp_rth["close"].to_numpy(dtype=np.float64), dtype=np.float64
+            )
+            vp_vols_arr = np.ascontiguousarray(
+                src_vp_rth["volume"].to_numpy(dtype=np.float64), dtype=np.float64
+            )
+            vp_valid_mask = _valid_vp_ohlc_mask(vp_highs_arr, vp_lows_arr, vp_closes_arr)
+            if not bool(vp_valid_mask.all()):
+                src_vp_rth = cast(pd.DataFrame, src_vp_rth.loc[vp_valid_mask])
+                vp_highs_arr = np.ascontiguousarray(vp_highs_arr[vp_valid_mask], dtype=np.float64)
+                vp_lows_arr = np.ascontiguousarray(vp_lows_arr[vp_valid_mask], dtype=np.float64)
+                vp_closes_arr = np.ascontiguousarray(vp_closes_arr[vp_valid_mask], dtype=np.float64)
+                vp_vols_arr = np.ascontiguousarray(vp_vols_arr[vp_valid_mask], dtype=np.float64)
+            vp_dates, vp_bounds = _index_date_slices(src_vp_rth)
             sym_5m_arrays[sym] = _Symbol5mArrays(
-                ts_ns=_to_utc_ns_array(df5_idx),
+                ts_ns=df5_ts_ns,
                 dates=df5_dates,
                 is_rth=df5_is_rth,
                 opens=df5["open"].to_numpy(dtype=float),
@@ -1308,6 +1485,10 @@ class InstitutionalShortDteRunner:
                 vpa_lower_wick=vpa_df["lower_wick_ratio_5m"].to_numpy(dtype=float),
                 vpa_prev_rvol=vpa_df["prev_rvol_5m"].to_numpy(dtype=float),
                 vpa_prev2_rvol=vpa_df["prev2_rvol_5m"].to_numpy(dtype=float),
+                vp_highs=vp_highs_arr,
+                vp_lows=vp_lows_arr,
+                vp_closes=vp_closes_arr,
+                vp_vols=vp_vols_arr,
                 climax_low_b_arr=climax_low_b_arr,
             )
 
@@ -1315,14 +1496,19 @@ class InstitutionalShortDteRunner:
         for sym, df1 in norm_1m.items():
             idx1 = pd.DatetimeIndex(df1.index)
             close_idx1 = idx1 + pd.Timedelta(minutes=1)
+            h1 = df1["high"].to_numpy(dtype=np.float64)
+            l1 = df1["low"].to_numpy(dtype=np.float64)
+            c1 = df1["close"].to_numpy(dtype=np.float64)
+            v1 = df1["volume"].to_numpy(dtype=np.float64)
             sym_1m_arrays[sym] = _Symbol1mArrays(
                 ts_ns=_to_utc_ns_array(idx1),
                 close_ts_ns=_to_utc_ns_array(close_idx1),
                 close_ts_et=list(close_idx1),
-                highs=df1["high"].to_numpy(dtype=float),
-                lows=df1["low"].to_numpy(dtype=float),
-                closes=df1["close"].to_numpy(dtype=float),
-                volumes=df1["volume"].to_numpy(dtype=float),
+                highs=h1,
+                lows=l1,
+                closes=c1,
+                volumes=v1,
+                valid_vp_ohlc=_valid_vp_ohlc_mask(h1, l1, c1),
             )
 
         # Build sorted timeline of closed RTH 5m bars across all primary symbols.
@@ -1338,21 +1524,20 @@ class InstitutionalShortDteRunner:
             close_idx = et_idx + pd.Timedelta(minutes=5)
             ts_ns_arr = arr.ts_ns
             close_ns_arr = _to_utc_ns_array(close_idx)
-            et_dates = et_idx.date
-            et_times = et_idx.time
+            et_dates = arr.dates
+            et_is_rth = arr.is_rth
             for pos_i in range(len(et_idx)):
-                if time(9, 30, 0) <= et_times[pos_i] < time(16, 0, 0):
+                if bool(et_is_rth[pos_i]):
                     d_i = et_dates[pos_i]
                     if start_dt is not None and d_i < start_dt:
                         if d_i >= arr.anchor_start_date:
-                            arr.comp_vp.add_bar(
-                                float(arr.highs[pos_i]),
-                                float(arr.lows[pos_i]),
-                                float(arr.closes[pos_i]),
-                                float(arr.volumes[pos_i]),
-                            )
+                            h_i = float(arr.highs[pos_i])
+                            l_i = float(arr.lows[pos_i])
+                            c_i = float(arr.closes[pos_i])
+                            if _is_valid_vp_ohlc(h_i, l_i, c_i):
+                                arr.comp_vp.add_bar(h_i, l_i, c_i, float(arr.volumes[pos_i]))
                         continue
-                    d_iso = d_i.isoformat()
+                    d_iso = _ord_iso(d_i.toordinal())
                     events.append(
                         (
                             cast(pd.Timestamp, et_idx[pos_i]),
@@ -1393,12 +1578,12 @@ class InstitutionalShortDteRunner:
                 df5_w = norm_5m[s_up]
                 arr_w = sym_5m_arrays[s_up]
                 et_idx_w = pd.DatetimeIndex(df5_w.index)
-                et_dates_w = et_idx_w.date
-                et_times_w = et_idx_w.time
+                et_dates_w = arr_w.dates
+                et_is_rth_w = arr_w.is_rth
                 warmup_last_row: dict[date, int] = {}
                 for pos_w in range(len(et_idx_w)):
                     d_w = et_dates_w[pos_w]
-                    if d_w < start_dt and time(9, 30, 0) <= et_times_w[pos_w] < time(16, 0, 0):
+                    if d_w < start_dt and bool(et_is_rth_w[pos_w]):
                         warmup_last_row[d_w] = pos_w
                 if not warmup_last_row:
                     continue
@@ -1578,18 +1763,26 @@ class InstitutionalShortDteRunner:
                     v_lo = int(np.searchsorted(m1_vp.ts_ns, bar_ts_ns, side="left"))
                     v_hi = int(np.searchsorted(m1_vp.ts_ns, bar_close_ns, side="left"))
                     if v_lo < v_hi:
-                        for j_vp in range(v_lo, v_hi):
-                            today_prof.add_bar(
-                                float(m1_vp.highs[j_vp]),
-                                float(m1_vp.lows[j_vp]),
-                                float(m1_vp.closes[j_vp]),
-                                float(m1_vp.volumes[j_vp]),
+                        v_mask = m1_vp.valid_vp_ohlc[v_lo:v_hi]
+                        if bool(v_mask.all()):
+                            today_prof.add_bars_slice(
+                                m1_vp.highs[v_lo:v_hi],
+                                m1_vp.lows[v_lo:v_hi],
+                                m1_vp.closes[v_lo:v_hi],
+                                m1_vp.volumes[v_lo:v_hi],
                             )
-                    else:
+                        elif bool(v_mask.any()):
+                            today_prof.add_bars_slice(
+                                m1_vp.highs[v_lo:v_hi][v_mask],
+                                m1_vp.lows[v_lo:v_hi][v_mask],
+                                m1_vp.closes[v_lo:v_hi][v_mask],
+                                m1_vp.volumes[v_lo:v_hi][v_mask],
+                            )
+                    elif _is_valid_vp_ohlc(bar_high, bar_low, spot):
                         today_prof.add_bar(bar_high, bar_low, spot, bar_vol)
-                else:
+                elif _is_valid_vp_ohlc(bar_high, bar_low, spot):
                     today_prof.add_bar(bar_high, bar_low, spot, bar_vol)
-            elif bar_date >= arr.anchor_start_date:
+            elif bar_date >= arr.anchor_start_date and _is_valid_vp_ohlc(bar_high, bar_low, spot):
                 arr.comp_vp.add_bar(bar_high, bar_low, spot, bar_vol)
 
             # Lookup causal VIX and TICK up to bar_close_et via searchsorted.
@@ -1624,7 +1817,22 @@ class InstitutionalShortDteRunner:
                     if t_start < t_end:
                         tick_3bar = float(np.mean(tick_closes[t_start:t_end]))
 
-            cal_gate = evaluate_calendar_gates(bar_close_et, self.config)
+            if cal_gate_idx is not None:
+                post_cat_o, prohib_ov_o, opex_pin_o, min_exp_ord_o, reasons_o = (
+                    cal_gate_idx.evaluate_at_ns(bar_close_ns)
+                )
+                cal_gate = CalendarGateState(
+                    as_of_et=bar_close_et,
+                    post_catalyst_observe_only=post_cat_o,
+                    prohibit_overnight_0_2_dte=prohib_ov_o,
+                    opex_pin_gate_active=opex_pin_o,
+                    min_allowed_expiration=(
+                        _ord_date(min_exp_ord_o) if min_exp_ord_o is not None else None
+                    ),
+                    active_reasons=tuple(reasons_o),
+                )
+            else:
+                cal_gate = evaluate_calendar_gates(bar_close_et, self.config)
             raw_hv = hv_by_sym[sym].get(sess_str)
             causal_iv = float(raw_hv) if raw_hv is not None and pd.notna(raw_hv) else 0.25
             if not math.isfinite(causal_iv) or causal_iv <= 0.0:
@@ -2446,20 +2654,42 @@ class InstitutionalShortDteRunner:
                 if prior_pos > 0:
                     p_d = arr.vp_dates[prior_pos - 1]
                     s_lo, s_hi = arr.vp_bounds[p_d]
-                    p_sub = arr.vp_source_df.iloc[s_lo:s_hi]
-                    prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
-                        p_sub,
-                        bucket_size=self.config.layer3.vp_bucket_size,
-                        value_area_pct=self.config.layer3.vp_value_area_pct,
-                        hvn_std_mult=self.config.layer3.vp_hvn_std_mult,
-                        lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
-                        lvn_percentile=self.config.layer3.vp_lvn_percentile,
-                        proportional=self.config.layer3.vp_use_proportional_distribution,
-                        bar_minutes=arr.vp_bar_minutes,
-                    )
-                else:
+                    if compute_volume_profile is not _ORIG_COMPUTE_VOLUME_PROFILE:
+                        prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
+                            arr.vp_source_df.iloc[s_lo:s_hi],
+                            bucket_size=self.config.layer3.vp_bucket_size,
+                            value_area_pct=self.config.layer3.vp_value_area_pct,
+                            hvn_std_mult=self.config.layer3.vp_hvn_std_mult,
+                            lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
+                            lvn_percentile=self.config.layer3.vp_lvn_percentile,
+                            proportional=self.config.layer3.vp_use_proportional_distribution,
+                            bar_minutes=arr.vp_bar_minutes,
+                        )
+                    else:
+                        prior_vp_cache[(sym, sess_str)] = compute_volume_profile_from_arrays(
+                            arr.vp_highs[s_lo:s_hi],
+                            arr.vp_lows[s_lo:s_hi],
+                            arr.vp_closes[s_lo:s_hi],
+                            arr.vp_vols[s_lo:s_hi],
+                            bucket_size=self.config.layer3.vp_bucket_size,
+                            value_area_pct=self.config.layer3.vp_value_area_pct,
+                            hvn_std_mult=self.config.layer3.vp_hvn_std_mult,
+                            lvn_std_mult=self.config.layer3.vp_lvn_std_mult,
+                            lvn_percentile=self.config.layer3.vp_lvn_percentile,
+                            proportional=self.config.layer3.vp_use_proportional_distribution,
+                        )
+                elif compute_volume_profile is not _ORIG_COMPUTE_VOLUME_PROFILE:
                     prior_vp_cache[(sym, sess_str)] = compute_volume_profile(
                         arr.vp_source_df.iloc[0:0],
+                        bucket_size=self.config.layer3.vp_bucket_size,
+                    )
+                else:
+                    empty_f64 = np.empty(0, dtype=np.float64)
+                    prior_vp_cache[(sym, sess_str)] = compute_volume_profile_from_arrays(
+                        empty_f64,
+                        empty_f64,
+                        empty_f64,
+                        empty_f64,
                         bucket_size=self.config.layer3.vp_bucket_size,
                     )
             prior_vp = prior_vp_cache[(sym, sess_str)]
@@ -2727,15 +2957,12 @@ class InstitutionalShortDteRunner:
                                 proportional=self.config.layer3.vp_use_proportional_distribution,
                             )
                             s_lo, s_hi = arr.vp_bounds[p_d]
-                            p_sub = arr.vp_source_df.iloc[s_lo:s_hi]
-                            p_highs = p_sub["high"].to_numpy(dtype=float)
-                            p_lows = p_sub["low"].to_numpy(dtype=float)
-                            p_closes = p_sub["close"].to_numpy(dtype=float)
-                            p_vols = p_sub["volume"].to_numpy(dtype=float)
-                            for h_v, l_v, c_v, v_v in zip(
-                                p_highs, p_lows, p_closes, p_vols, strict=True
-                            ):
-                                p_prof.add_bar(float(h_v), float(l_v), float(c_v), float(v_v))
+                            p_prof.add_bars_slice(
+                                arr.vp_highs[s_lo:s_hi],
+                                arr.vp_lows[s_lo:s_hi],
+                                arr.vp_closes[s_lo:s_hi],
+                                arr.vp_vols[s_lo:s_hi],
+                            )
                             arr.vp_session_profiles[p_d] = p_prof
                         merged_prior.merge_from(p_prof)
                     prior_comp_vp_cache[vp_key] = merged_prior
