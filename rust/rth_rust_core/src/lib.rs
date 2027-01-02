@@ -9,6 +9,10 @@ mod gex;
 mod npy_mmap;
 mod ohlcv_io;
 mod selection;
+mod short_dte_config;
+mod short_dte_exec;
+mod short_dte_runner;
+mod short_dte_signals;
 mod store;
 mod synthetic;
 mod volume_profile;
@@ -33,6 +37,9 @@ use crate::ohlcv_io::{
     parse_and_clean_ohlcv_csv, read_ohlcv_npy_bundle, write_ohlcv_npy_bundle,
 };
 use crate::selection::RustContractSelectionResult;
+use crate::short_dte_runner::{
+    run_short_dte_simulation_fast, run_short_dte_wfa_grid_fast, RustShortDteUniverse,
+};
 use crate::store::RustCsrChainStore;
 use crate::synthetic::{
     format_occ_symbol as format_occ_symbol_impl, round_strike_default as round_strike_default_impl,
@@ -150,6 +157,8 @@ fn rth_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_causal_daily_trend_fast, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_equities_features_fast, m)?)?;
     m.add_function(wrap_pyfunction!(simulate_equities_ticker_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(run_short_dte_simulation_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(run_short_dte_wfa_grid_fast, m)?)?;
     m.add_class::<RustGexResult>()?;
     m.add_class::<RustContractSelectionResult>()?;
     m.add_class::<RustCsrChainStore>()?;
@@ -157,5 +166,6 @@ fn rth_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustSyntheticChainColumns>()?;
     m.add_class::<RustCalendarGateIndex>()?;
     m.add_class::<RustIncrementalVolumeProfile>()?;
+    m.add_class::<RustShortDteUniverse>()?;
     Ok(())
 }

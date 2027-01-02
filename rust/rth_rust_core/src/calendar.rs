@@ -92,10 +92,8 @@ pub struct RustCalendarGateIndex {
     opex_thu_cutoff_ns: i64,
 }
 
-#[pymethods]
 impl RustCalendarGateIndex {
-    #[new]
-    pub fn new(
+    pub(crate) fn new_inner(
         catalysts: Vec<(i64, bool, String)>,
         opex_ords: Vec<i32>,
         pre_cutoff_sec: i32,
@@ -144,7 +142,7 @@ impl RustCalendarGateIndex {
         }
     }
 
-    pub fn evaluate_at_ns(
+    pub(crate) fn evaluate_at_ns_inner(
         &self,
         as_of_utc_ns: i64,
     ) -> (bool, bool, bool, Option<i32>, Vec<String>) {
@@ -199,6 +197,33 @@ impl RustCalendarGateIndex {
             min_allowed_exp,
             reasons,
         )
+    }
+}
+
+#[pymethods]
+impl RustCalendarGateIndex {
+    #[new]
+    pub fn new(
+        catalysts: Vec<(i64, bool, String)>,
+        opex_ords: Vec<i32>,
+        pre_cutoff_sec: i32,
+        post_observe_end_sec: i32,
+        opex_thu_cutoff_sec: i32,
+    ) -> Self {
+        Self::new_inner(
+            catalysts,
+            opex_ords,
+            pre_cutoff_sec,
+            post_observe_end_sec,
+            opex_thu_cutoff_sec,
+        )
+    }
+
+    pub fn evaluate_at_ns(
+        &self,
+        as_of_utc_ns: i64,
+    ) -> (bool, bool, bool, Option<i32>, Vec<String>) {
+        self.evaluate_at_ns_inner(as_of_utc_ns)
     }
 }
 

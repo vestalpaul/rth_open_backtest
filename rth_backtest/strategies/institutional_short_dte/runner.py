@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import bisect
+import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Literal, cast
@@ -12,7 +13,19 @@ from typing import Literal, cast
 import numpy as np
 import pandas as pd
 
-from rth_backtest._rust_bridge import get_rust_core, is_rust_enabled
+from rth_backtest._rust_bridge import (
+    RustCsrChainStoreProtocol,
+    RustShortDteUniverseProtocol,
+    ShortDteBreadthInputTuple,
+    ShortDteOhlcvInputTuple,
+    ShortDteSimOutputTuple,
+    ShortDteTickInputTuple,
+    ShortDteVixInputTuple,
+    build_short_dte_universe_fast,
+    get_rust_core,
+    is_rust_enabled,
+    run_short_dte_simulation_fast,
+)
 from rth_backtest.analytics import (
     PortfolioConfig,
     PortfolioResult,
@@ -44,6 +57,7 @@ from rth_backtest.strategies.institutional_short_dte.config import (
     SymbolAnchors,
 )
 from rth_backtest.strategies.institutional_short_dte.profile_and_execution import (
+    DriverTag,
     IncrementalVolumeProfile,
     OpenOptionPosition,
     SessionRiskTracker,
@@ -80,6 +94,7 @@ from rth_backtest.strategies.institutional_short_dte.signals import (
     SessionLiquidityLevels,
     SetupSignal,
     SetupStateMachine,
+    TradeDirection,
     UnfilledGapZone,
     compute_causal_vpa_5m_features,
     compute_intraday_vwap_bands,
@@ -98,6 +113,393 @@ from rth_backtest.strategies.institutional_short_dte.telemetry import (
 )
 
 _ORIG_COMPUTE_VOLUME_PROFILE = compute_volume_profile
+_ORIG_COMPUTE_VOLUME_PROFILE_FROM_ARRAYS = compute_volume_profile_from_arrays
+_ORIG_SELECT_OPTION_CONTRACT_WITH_REASON = select_option_contract_with_reason
+_ORIG_COMPUTE_ASYMMETRIC_POSITION_SIZE = compute_asymmetric_position_size
+_ORIG_EVALUATE_THREE_LAYER_STOPS = evaluate_three_layer_stops
+_ORIG_EVALUATE_PROFIT_SCALING = evaluate_profit_scaling
+_ORIG_EVALUATE_FREE_SPREAD_RUNNER_LOCK = evaluate_free_spread_runner_lock
+_ORIG_EVALUATE_TIME_GATE = evaluate_time_gate
+_ORIG_CHECK_ANTI_CHASE_CANCEL = check_anti_chase_cancel
+_ORIG_BUILD_TARGET_LADDER = build_target_ladder
+_ORIG_COMPUTE_CAUSAL_DAILY_TREND_REGIME = compute_causal_daily_trend_regime
+_ORIG_COMPUTE_GEX_PROFILE = compute_gex_profile
+_ORIG_EVALUATE_CALENDAR_GATES = evaluate_calendar_gates
+_ORIG_SETUP_STATE_MACHINE = SetupStateMachine
+_ORIG_SETUP_STATE_MACHINE_EVALUATE_BAR = SetupStateMachine.evaluate_bar
+_ORIG_SESSION_RISK_TRACKER = SessionRiskTracker
+_ORIG_SESSION_RISK_TRACKER_RECORD_CLOSE = SessionRiskTracker.record_trade_close
+_ORIG_SESSION_RISK_TRACKER_CAN_OPEN = SessionRiskTracker.can_open_trade
+
+_FAST_PORT_METHODS: tuple[str, ...] = (
+    "mark_position_fast",
+    "mark_position_1m_window_fast",
+    "compute_gex_fast",
+    "compute_iv_term_ratio_fast",
+    "select_option_contract_fast",
+    "extract_em_inputs_fast",
+    "find_runner_lock_short_fast",
+)
+_ORIG_HIST_FAST: dict[str, object] = {
+    name: getattr(HistoricalChainFileAdapter, name) for name in _FAST_PORT_METHODS
+}
+_ORIG_SYNTH_FAST: dict[str, object] = {
+    name: getattr(CausalSyntheticChainAdapter, name) for name in _FAST_PORT_METHODS
+}
+
+
+def _any_runner_hook_monkeypatched() -> bool:
+    return (
+        compute_volume_profile is not _ORIG_COMPUTE_VOLUME_PROFILE
+        or compute_volume_profile_from_arrays is not _ORIG_COMPUTE_VOLUME_PROFILE_FROM_ARRAYS
+        or select_option_contract_with_reason is not _ORIG_SELECT_OPTION_CONTRACT_WITH_REASON
+        or compute_asymmetric_position_size is not _ORIG_COMPUTE_ASYMMETRIC_POSITION_SIZE
+        or evaluate_three_layer_stops is not _ORIG_EVALUATE_THREE_LAYER_STOPS
+        or evaluate_profit_scaling is not _ORIG_EVALUATE_PROFIT_SCALING
+        or evaluate_free_spread_runner_lock is not _ORIG_EVALUATE_FREE_SPREAD_RUNNER_LOCK
+        or evaluate_time_gate is not _ORIG_EVALUATE_TIME_GATE
+        or check_anti_chase_cancel is not _ORIG_CHECK_ANTI_CHASE_CANCEL
+        or build_target_ladder is not _ORIG_BUILD_TARGET_LADDER
+        or compute_causal_daily_trend_regime is not _ORIG_COMPUTE_CAUSAL_DAILY_TREND_REGIME
+        or compute_gex_profile is not _ORIG_COMPUTE_GEX_PROFILE
+        or evaluate_calendar_gates is not _ORIG_EVALUATE_CALENDAR_GATES
+        or SetupStateMachine is not _ORIG_SETUP_STATE_MACHINE
+        or SetupStateMachine.evaluate_bar is not _ORIG_SETUP_STATE_MACHINE_EVALUATE_BAR
+        or SessionRiskTracker is not _ORIG_SESSION_RISK_TRACKER
+        or SessionRiskTracker.record_trade_close is not _ORIG_SESSION_RISK_TRACKER_RECORD_CLOSE
+        or SessionRiskTracker.can_open_trade is not _ORIG_SESSION_RISK_TRACKER_CAN_OPEN
+    )
+
+
+def can_use_rust_short_dte_kernel(
+    chain_port: OptionChainPort | None,
+    symbols_to_check: Iterable[str],
+) -> bool:
+    """Return True iff the full Rust short-DTE kernel can execute without bypassing spies."""
+    if not is_rust_enabled() or _any_runner_hook_monkeypatched():
+        return False
+    if chain_port is None:
+        return True
+    if isinstance(chain_port, HistoricalChainFileAdapter):
+        for name, orig in _ORIG_HIST_FAST.items():
+            if name in chain_port.__dict__ or getattr(type(chain_port), name, None) is not orig:
+                return False
+        for sym in symbols_to_check:
+            sym_u = sym.strip().upper()
+            if not sym_u:
+                continue
+            col_store = chain_port._get_store(sym_u)
+            if len(col_store.ts_ns) > 0:
+                rs = col_store._get_rust_store()
+                if rs is None or not rs.has_delta():
+                    return False
+        return True
+    if isinstance(chain_port, CausalSyntheticChainAdapter):
+        for name, orig in _ORIG_SYNTH_FAST.items():
+            if name in chain_port.__dict__ or getattr(type(chain_port), name, None) is not orig:
+                return False
+        return chain_port._get_rust_gen() is not None
+    return False
+
+
+def _date_to_ymd(d: date) -> int:
+    return d.year * 10000 + d.month * 100 + d.day
+
+
+def _df_to_rust_ohlcv_tuple(sym: str, df_et: pd.DataFrame) -> ShortDteOhlcvInputTuple:
+    idx = pd.DatetimeIndex(df_et.index)
+    ts_ns = np.ascontiguousarray(_to_utc_ns_array(idx), dtype=np.int64)
+    date_ymd = np.ascontiguousarray(
+        (idx.year * 10000 + idx.month * 100 + idx.day).to_numpy(dtype=np.int32),
+        dtype=np.int32,
+    )
+    opens = np.ascontiguousarray(df_et["open"].to_numpy(dtype=np.float64), dtype=np.float64)
+    highs = np.ascontiguousarray(df_et["high"].to_numpy(dtype=np.float64), dtype=np.float64)
+    lows = np.ascontiguousarray(df_et["low"].to_numpy(dtype=np.float64), dtype=np.float64)
+    closes = np.ascontiguousarray(df_et["close"].to_numpy(dtype=np.float64), dtype=np.float64)
+    vols = (
+        np.ascontiguousarray(df_et["volume"].to_numpy(dtype=np.float64), dtype=np.float64)
+        if "volume" in df_et.columns
+        else np.zeros(len(df_et), dtype=np.float64)
+    )
+    return (sym.strip().upper(), ts_ns, date_ymd, opens, highs, lows, closes, vols)
+
+
+def _df_to_rust_vix_tuple(df_et: pd.DataFrame) -> ShortDteVixInputTuple:
+    idx = pd.DatetimeIndex(df_et.index)
+    ts_ns = np.ascontiguousarray(_to_utc_ns_array(idx), dtype=np.int64)
+    date_ymd = np.ascontiguousarray(
+        (idx.year * 10000 + idx.month * 100 + idx.day).to_numpy(dtype=np.int32),
+        dtype=np.int32,
+    )
+    opens = np.ascontiguousarray(df_et["open"].to_numpy(dtype=np.float64), dtype=np.float64)
+    highs = np.ascontiguousarray(df_et["high"].to_numpy(dtype=np.float64), dtype=np.float64)
+    lows = np.ascontiguousarray(df_et["low"].to_numpy(dtype=np.float64), dtype=np.float64)
+    closes = np.ascontiguousarray(df_et["close"].to_numpy(dtype=np.float64), dtype=np.float64)
+    has_volume_col = "volume" in df_et.columns
+    vols = (
+        np.ascontiguousarray(df_et["volume"].to_numpy(dtype=np.float64), dtype=np.float64)
+        if has_volume_col
+        else np.zeros(len(df_et), dtype=np.float64)
+    )
+    return (ts_ns, date_ymd, opens, highs, lows, closes, vols, has_volume_col)
+
+
+def _df_to_rust_tick_tuple(df_et: pd.DataFrame) -> ShortDteTickInputTuple:
+    idx = pd.DatetimeIndex(df_et.index)
+    ts_ns = np.ascontiguousarray(_to_utc_ns_array(idx), dtype=np.int64)
+    date_ymd = np.ascontiguousarray(
+        (idx.year * 10000 + idx.month * 100 + idx.day).to_numpy(dtype=np.int32),
+        dtype=np.int32,
+    )
+    closes = np.ascontiguousarray(df_et["close"].to_numpy(dtype=np.float64), dtype=np.float64)
+    return (ts_ns, date_ymd, closes)
+
+
+def _df_to_rust_breadth_tuple(df_et: pd.DataFrame) -> ShortDteBreadthInputTuple:
+    _, ts_ns, date_ymd, opens, highs, lows, closes, vols = _df_to_rust_ohlcv_tuple(
+        "BREADTH", df_et
+    )
+    return (ts_ns, date_ymd, opens, highs, lows, closes, vols)
+
+
+def _serialize_config_for_rust(cfg: InstitutionalOptionsConfig) -> str:
+    """Validate config invariants (including post-mutation and NaN/Inf) and serialize to JSON."""
+    cfg.__post_init__()
+    cfg.layer1.__post_init__()
+    cfg.layer2.__post_init__()
+    cfg.layer3.__post_init__()
+    for tier in cfg.layer3.contract_tiers.values():
+        tier.__post_init__()
+    cfg.risk.__post_init__()
+    return json.dumps(cfg.to_dict(), allow_nan=False)
+
+
+def _build_rust_short_dte_universe(
+    norm_5m: Mapping[str, pd.DataFrame],
+    norm_1m: Mapping[str, pd.DataFrame] | None,
+    vix_df: pd.DataFrame | None,
+    tick_df: pd.DataFrame | None,
+    breadth_df: pd.DataFrame | None,
+    chain_port: OptionChainPort | None,
+    chain_symbols: Iterable[str],
+) -> RustShortDteUniverseProtocol | None:
+    symbols_5m = [_df_to_rust_ohlcv_tuple(sym, df) for sym, df in norm_5m.items() if not df.empty]
+    symbols_1m = [
+        _df_to_rust_ohlcv_tuple(sym, df) for sym, df in (norm_1m or {}).items() if not df.empty
+    ]
+    vix_tup = (
+        _df_to_rust_vix_tuple(vix_df) if vix_df is not None and not vix_df.empty else None
+    )
+    tick_tup = (
+        _df_to_rust_tick_tuple(tick_df) if tick_df is not None and not tick_df.empty else None
+    )
+    breadth_tup = (
+        _df_to_rust_breadth_tuple(breadth_df)
+        if breadth_df is not None and not breadth_df.empty
+        else None
+    )
+
+    if isinstance(chain_port, HistoricalChainFileAdapter):
+        uniq_syms = list(
+            dict.fromkeys(
+                [
+                    *(s.strip().upper() for s in chain_symbols if s and s.strip()),
+                    *(s.strip().upper() for s in norm_5m if s and s.strip()),
+                ]
+            )
+        )
+        historical_chains: list[tuple[str, RustCsrChainStoreProtocol | None]] = []
+        for sym in uniq_syms:
+            col_store = chain_port._get_store(sym)
+            if len(col_store.ts_ns) > 0:
+                rs = col_store._get_rust_store()
+                if rs is None or not rs.has_delta():
+                    return None
+                historical_chains.append((sym, rs))
+            else:
+                historical_chains.append((sym, None))
+        return build_short_dte_universe_fast(
+            symbols_5m,
+            symbols_1m,
+            vix_5m=vix_tup,
+            tick_1m=tick_tup,
+            breadth_5m=breadth_tup,
+            chain_mode="historical",
+            historical_chains=historical_chains,
+            hist_max_staleness_minutes=chain_port.max_staleness_minutes,
+            hist_min_valid_quote_ratio=chain_port.min_valid_quote_ratio,
+            hist_same_session_only=chain_port.same_session_only,
+        )
+    if isinstance(chain_port, CausalSyntheticChainAdapter):
+        gen = chain_port._get_rust_gen()
+        if gen is None:
+            return None
+        return build_short_dte_universe_fast(
+            symbols_5m,
+            symbols_1m,
+            vix_5m=vix_tup,
+            tick_1m=tick_tup,
+            breadth_5m=breadth_tup,
+            chain_mode="synthetic",
+            synthetic_chain=gen,
+        )
+    if chain_port is None:
+        return build_short_dte_universe_fast(
+            symbols_5m,
+            symbols_1m,
+            vix_5m=vix_tup,
+            tick_1m=tick_tup,
+            breadth_5m=breadth_tup,
+            chain_mode="config_synthetic",
+        )
+    return None
+
+
+def reconstruct_short_dte_result_from_rust(
+    sim_out: ShortDteSimOutputTuple,
+    config: InstitutionalOptionsConfig,
+) -> InstitutionalBacktestResult:
+    """Reconstruct ``InstitutionalBacktestResult`` from raw Rust simulation output tuples."""
+    (
+        raw_trades,
+        raw_rejections,
+        raw_telemetry,
+        _daily_equity,
+        session_date_ords,
+        peak_concurrent,
+        vix_vwap_mode,
+    ) = sim_out
+    ns_to_ts: dict[int, pd.Timestamp] = {}
+
+    def _ns_to_et(ns: int) -> pd.Timestamp:
+        ts = ns_to_ts.get(ns)
+        if ts is None:
+            ts = cast(pd.Timestamp, pd.Timestamp(int(ns), unit="ns", tz="UTC").tz_convert(ET_TZ))
+            ns_to_ts[ns] = ts
+        return ts
+
+    accepted_trades: list[TradeRecord] = [
+        TradeRecord(
+            symbol=r[0],
+            direction=cast(Literal["long", "short"], r[1]),
+            session_date=r[2],
+            trigger_time=_ns_to_et(r[3]),
+            entry_time=_ns_to_et(r[4]),
+            exit_time=_ns_to_et(r[5]),
+            entry_price=r[6],
+            entry_fill_price=r[7],
+            stop_price=r[8],
+            risk_per_share=r[9],
+            atr14=r[10],
+            session_rvol=r[11],
+            bar_rvol=r[12],
+            vwap_dist_atr=r[13],
+            disp_atr=r[14],
+            shares=r[15],
+            risk_shares=r[16],
+            max_vol_shares=r[17],
+            volume_capped=r[18],
+            planned_dollar_risk=r[19],
+            actual_dollar_risk=r[20],
+            gross_pnl=r[21],
+            commission=r[22],
+            net_pnl=r[23],
+            r_multiple=r[24],
+            mfe_r=r[25],
+            mae_r=r[26],
+            bars_held=r[27],
+            scale1_hit=r[28],
+            scale2_hit=r[29],
+            exit_reason=r[30],
+            entry_notional=r[31],
+            instrument=r[32],
+            option_structure=r[33],
+            contracts=r[34],
+            dte=r[35],
+            entry_iv=r[36],
+            entry_delta=r[37],
+            long_strike=r[38],
+            short_strike=r[39],
+            entry_credit_debit=r[40],
+            max_risk=r[41],
+        )
+        for r in raw_trades
+    ]
+    rejected_trades: list[RejectedTradeRecord] = [
+        RejectedTradeRecord(
+            symbol=r[0],
+            direction=cast(Literal["long", "short"], r[1]),
+            session_date=r[2],
+            entry_time=_ns_to_et(r[3]),
+            exit_time=_ns_to_et(r[4]),
+            session_rvol=r[5],
+            vwap_dist_atr=r[6],
+            hypothetical_r=r[7],
+            hypothetical_net_pnl=r[8],
+            entry_notional=r[9],
+            reject_reason=r[10],
+        )
+        for r in raw_rejections
+    ]
+    telemetry_records: list[TradeTelemetryRecord] = [
+        TradeTelemetryRecord(
+            trade_id=r[0],
+            symbol=r[1],
+            vehicle=r[2],
+            direction=cast(TradeDirection, r[3]),
+            setup_type=r[4],
+            driver_tag=cast(DriverTag, r[5]),
+            fib_confluence_flag=r[6],
+            gex_regime=r[7],
+            dte_at_entry=r[8],
+            entry_timestamp_et=r[9],
+            exit_timestamp_et=r[10],
+            spot_entry=r[11],
+            spot_exit=r[12],
+            vix_entry=r[13],
+            vix_exit=r[14],
+            tick_at_entry=r[15],
+            rvol_5m_at_entry=r[16],
+            em_1d_dollars=r[17],
+            target_t1_em_multiple=r[18],
+            entry_delta=r[19],
+            entry_iv=r[20],
+            exit_iv=r[21],
+            entry_fill_mid=r[22],
+            weighted_exit_mid=r[23],
+            contracts=r[24],
+            realized_pnl_usd=r[25],
+            realized_pnl_pct=r[26],
+            risk_budget_usd=r[27],
+            r_multiple=r[28],
+            time_to_t1_minutes=r[29],
+            mae_pct=r[30],
+            mfe_pct=r[31],
+            exit_reason=r[32],
+            vega_theta_efficiency=r[33],
+        )
+        for r in raw_telemetry
+    ]
+    session_dates = [date.fromordinal(o).isoformat() for o in sorted(set(session_date_ords))]
+    p_cfg = PortfolioConfig(initial_capital=config.account_equity)
+    portfolio = compute_portfolio_analytics(
+        accepted_trades,
+        rejected_trades,
+        session_dates,
+        p_cfg,
+        peak_concurrent=peak_concurrent,
+    )
+    return InstitutionalBacktestResult(
+        portfolio=portfolio,
+        telemetry_records=telemetry_records,
+        ab_comparison=build_ab_comparison_table(telemetry_records),
+        direction_audit=build_direction_audit_table(telemetry_records),
+        call_efficiency_alert=evaluate_call_efficiency_alert(
+            telemetry_records, config=config.telemetry
+        ),
+        vix_vwap_mode=vix_vwap_mode,
+    )
 
 
 @dataclass
@@ -1189,6 +1591,7 @@ class InstitutionalShortDteRunner:
             raise ValueError(
                 f"start_date ({start_dt.isoformat()}) must be <= end_date ({end_dt.isoformat()})"
             )
+        cfg_json = _serialize_config_for_rust(self.config)
 
         norm_5m: dict[str, pd.DataFrame] = {}
         for sym, df in bars_5m_by_symbol.items():
@@ -1226,12 +1629,67 @@ class InstitutionalShortDteRunner:
             if vix_5m is not None and not vix_5m.empty
             else pd.DataFrame()
         )
-        vix_vwap_series, vix_mode = compute_vix_intraday_vwap(vix_df)
         tick_df = (
             _truncate_df_end_date(_normalize_et_df(tick_1m), end_dt)
             if tick_1m is not None and not tick_1m.empty
             else pd.DataFrame()
         )
+        breadth_trunc_df = (
+            _truncate_df_end_date(_normalize_et_df(breadth_5m), end_dt)
+            if breadth_5m is not None and not breadth_5m.empty
+            else pd.DataFrame()
+        )
+
+        needed_syms = [
+            s
+            for s in dict.fromkeys(
+                [
+                    *(
+                        sym.strip().upper()
+                        for sym in self.config.primary_symbols
+                        if sym and sym.strip()
+                    ),
+                    self.config.layer2.confirmation_symbol.strip().upper()
+                    if self.config.layer2.confirmation_symbol
+                    else "",
+                    "SPY",
+                    "QQQ",
+                    *norm_5m.keys(),
+                ]
+            )
+            if s
+        ]
+        if can_use_rust_short_dte_kernel(self.chain_port, needed_syms):
+            universe = _build_rust_short_dte_universe(
+                norm_5m,
+                norm_1m,
+                vix_df,
+                tick_df,
+                breadth_trunc_df,
+                self.chain_port,
+                needed_syms,
+            )
+            if universe is not None:
+                try:
+                    sim_out = run_short_dte_simulation_fast(
+                        universe,
+                        start_date_ymd=_date_to_ymd(start_dt) if start_dt is not None else None,
+                        end_date_ymd=_date_to_ymd(end_dt) if end_dt is not None else None,
+                        config_json=cfg_json,
+                    )
+                finally:
+                    del universe
+                res = reconstruct_short_dte_result_from_rust(sim_out, self.config)
+                if show_progress:
+                    n_sess = len(sim_out[4])
+                    print(
+                        f"[short-dte] progress: {n_sess}/{n_sess} sessions complete | "
+                        f"trades={len(res.portfolio.trades)} "
+                        f"rejected={len(res.portfolio.rejected_trades)}"
+                    )
+                return res
+
+        vix_vwap_series, vix_mode = compute_vix_intraday_vwap(vix_df)
 
         core = get_rust_core()
         cal_gate_idx = build_rust_calendar_gate_index(self.config)

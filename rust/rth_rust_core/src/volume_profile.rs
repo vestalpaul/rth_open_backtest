@@ -38,66 +38,66 @@ fn round_6_ties_even(x: f64) -> f64 {
 const MAX_VP_BUCKETS: usize = 10_000_000;
 const MAX_VP_BUCKETS_F64: f64 = 10_000_000.0;
 
-fn validate_profile_params(
+fn validate_profile_params_str(
     bucket_size: f64,
     value_area_pct: f64,
     hvn_std_mult: f64,
     lvn_std_mult: f64,
     lvn_percentile: f64,
-) -> PyResult<()> {
+) -> Result<(), String> {
     if !bucket_size.is_finite() || bucket_size <= 0.0 {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "bucket_size must be positive and finite, got {bucket_size}"
-        )));
+        ));
     }
     if !value_area_pct.is_finite() || value_area_pct <= 0.0 || value_area_pct > 1.0 {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "value_area_pct must be finite and in (0, 1], got {value_area_pct}"
-        )));
+        ));
     }
     if !hvn_std_mult.is_finite() {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "hvn_std_mult must be finite, got {hvn_std_mult}"
-        )));
+        ));
     }
     if !lvn_std_mult.is_finite() {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "lvn_std_mult must be finite, got {lvn_std_mult}"
-        )));
+        ));
     }
     if !lvn_percentile.is_finite() || !(0.0..=100.0).contains(&lvn_percentile) {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "lvn_percentile must be finite and in [0, 100], got {lvn_percentile}"
-        )));
+        ));
     }
     Ok(())
 }
 
 #[inline]
-fn validate_bar_ohlc(high: f64, low: f64, close: f64) -> PyResult<()> {
+fn validate_bar_ohlc_str(high: f64, low: f64, close: f64) -> Result<(), String> {
     if !high.is_finite() || !low.is_finite() || !close.is_finite() || high < low {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "Invalid bar OHLC: high={high}, low={low}, close={close}"
-        )));
+        ));
     }
     let tp = (high + low + close) / 3.0;
     if !tp.is_finite() {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "Bar typical price overflow: high={high}, low={low}, close={close}"
-        )));
+        ));
     }
     Ok(())
 }
 
-fn checked_bucket_grid(
+fn checked_bucket_grid_str(
     min_price: f64,
     max_price: f64,
     bucket_size: f64,
-) -> PyResult<(f64, f64, usize)> {
+) -> Result<(f64, f64, usize), String> {
     if !min_price.is_finite() || !max_price.is_finite() || max_price < min_price {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "Invalid volume profile price range: min_price={min_price}, max_price={max_price}"
-        )));
+        ));
     }
     let q_min = (min_price / bucket_size).floor();
     let q_max = (max_price / bucket_size).ceil();
@@ -108,29 +108,39 @@ fn checked_bucket_grid(
         || !(q_lo_lim..=q_hi_lim).contains(&q_min)
         || !(q_lo_lim..=q_hi_lim).contains(&q_max)
     {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "Volume profile bucket index out of range for [{min_price}, {max_price}] / {bucket_size}"
-        )));
+        ));
     }
     let start_bucket = q_min * bucket_size;
     let end_bucket = q_max * bucket_size;
     if !start_bucket.is_finite() || !end_bucket.is_finite() {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "Volume profile bucket bounds overflow for [{min_price}, {max_price}] / {bucket_size}"
-        )));
+        ));
     }
     let raw_steps = ((end_bucket - start_bucket) / bucket_size).round_ties_even();
     if !raw_steps.is_finite() || raw_steps < 0.0 || raw_steps >= MAX_VP_BUCKETS_F64 {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "Volume profile bucket count exceeds MAX_VP_BUCKETS ({MAX_VP_BUCKETS}) for [{min_price}, {max_price}] / {bucket_size}"
-        )));
+        ));
     }
     let n_buckets = (raw_steps as usize) + 1;
     debug_assert!((1..=MAX_VP_BUCKETS).contains(&n_buckets));
     Ok((start_bucket, end_bucket, n_buckets))
 }
 
-fn fill_volume_buckets(
+#[cfg(test)]
+fn checked_bucket_grid(
+    min_price: f64,
+    max_price: f64,
+    bucket_size: f64,
+) -> PyResult<(f64, f64, usize)> {
+    checked_bucket_grid_str(min_price, max_price, bucket_size).map_err(PyValueError::new_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_volume_buckets_str(
     bucket_vols: &mut [f64],
     highs: &[f64],
     lows: &[f64],
@@ -140,7 +150,7 @@ fn fill_volume_buckets(
     bucket_size: f64,
     n_buckets: usize,
     proportional: bool,
-) -> PyResult<()> {
+) -> Result<(), String> {
     let n = highs.len();
     let max_idx_f64 = n_buckets.saturating_sub(1) as f64;
     for i in 0..n {
@@ -155,9 +165,9 @@ fn fill_volume_buckets(
             let raw_lo = ((lo - start_bucket) / bucket_size).floor();
             let raw_hi = ((hi - start_bucket) / bucket_size).floor();
             if !raw_lo.is_finite() || !raw_hi.is_finite() {
-                return Err(PyValueError::new_err(format!(
+                return Err(format!(
                     "Volume profile proportional bucket index overflow for [{lo}, {hi}]"
-                )));
+                ));
             }
             let idx_lo = raw_lo.max(0.0).min(max_idx_f64) as usize;
             let idx_hi = raw_hi.max(0.0).min(max_idx_f64) as usize;
@@ -171,15 +181,15 @@ fn fill_volume_buckets(
         } else {
             let tp = (hi + lo + cl) / 3.0;
             if !tp.is_finite() {
-                return Err(PyValueError::new_err(format!(
+                return Err(format!(
                     "Bar typical price is not finite: high={hi}, low={lo}, close={cl}"
-                )));
+                ));
             }
             let raw_idx = ((tp - start_bucket) / bucket_size).round_ties_even();
             if !raw_idx.is_finite() {
-                return Err(PyValueError::new_err(format!(
+                return Err(format!(
                     "Volume profile bucket index overflow for typical price {tp}"
-                )));
+                ));
             }
             let idx = raw_idx.max(0.0).min(max_idx_f64) as usize;
             bucket_vols[idx] += v;
@@ -386,6 +396,42 @@ pub struct RustIncrementalVolumeProfile {
 }
 
 impl RustIncrementalVolumeProfile {
+    pub(crate) fn new_inner(
+        bucket_size: f64,
+        value_area_pct: f64,
+        hvn_std_mult: f64,
+        lvn_std_mult: f64,
+        lvn_percentile: f64,
+        proportional: bool,
+    ) -> Result<Self, String> {
+        validate_profile_params_str(
+            bucket_size,
+            value_area_pct,
+            hvn_std_mult,
+            lvn_std_mult,
+            lvn_percentile,
+        )?;
+        let fast_pow2 = proportional && is_exact_pow2(bucket_size);
+        Ok(Self {
+            bucket_size,
+            value_area_pct,
+            hvn_std_mult,
+            lvn_std_mult,
+            lvn_percentile,
+            proportional,
+            fast_pow2,
+            has_bars: false,
+            min_price: f64::INFINITY,
+            max_price: f64::NEG_INFINITY,
+            bucket_vols: HashMap::new(),
+            doji_bars: Vec::new(),
+            raw_highs: Vec::new(),
+            raw_lows: Vec::new(),
+            raw_closes: Vec::new(),
+            raw_vols: Vec::new(),
+        })
+    }
+
     fn push_validated_bar(&mut self, high: f64, low: f64, close: f64, volume: f64) {
         if !self.fast_pow2 {
             self.raw_highs.push(high);
@@ -414,21 +460,43 @@ impl RustIncrementalVolumeProfile {
         }
     }
 
-    fn add_bars_slice_impl(
+    pub(crate) fn add_bar_inner(
+        &mut self,
+        high: f64,
+        low: f64,
+        close: f64,
+        volume: f64,
+    ) -> Result<(), String> {
+        validate_bar_ohlc_str(high, low, close)?;
+        let (cand_min, cand_max) = if self.has_bars {
+            (self.min_price.min(low), self.max_price.max(high))
+        } else {
+            (low, high)
+        };
+        checked_bucket_grid_str(cand_min, cand_max, self.bucket_size)?;
+
+        self.has_bars = true;
+        self.min_price = cand_min;
+        self.max_price = cand_max;
+        self.push_validated_bar(high, low, close, volume);
+        Ok(())
+    }
+
+    pub(crate) fn add_bars_slice_inner(
         &mut self,
         hs: &[f64],
         ls: &[f64],
         cs: &[f64],
         vs: &[f64],
-    ) -> PyResult<()> {
+    ) -> Result<(), String> {
         let n = hs.len();
         if ls.len() != n || cs.len() != n || vs.len() != n {
-            return Err(PyValueError::new_err(format!(
+            return Err(format!(
                 "Buffer length mismatch: highs={n}, lows={}, closes={}, vols={}",
                 ls.len(),
                 cs.len(),
                 vs.len()
-            )));
+            ));
         }
         if n == 0 {
             return Ok(());
@@ -447,7 +515,7 @@ impl RustIncrementalVolumeProfile {
             let hi = hs[i];
             let lo = ls[i];
             let cl = cs[i];
-            validate_bar_ohlc(hi, lo, cl)?;
+            validate_bar_ohlc_str(hi, lo, cl)?;
             if lo < cand_min {
                 cand_min = lo;
             }
@@ -455,7 +523,7 @@ impl RustIncrementalVolumeProfile {
                 cand_max = hi;
             }
         }
-        checked_bucket_grid(cand_min, cand_max, self.bucket_size)?;
+        checked_bucket_grid_str(cand_min, cand_max, self.bucket_size)?;
 
         self.has_bars = true;
         self.min_price = cand_min;
@@ -465,6 +533,180 @@ impl RustIncrementalVolumeProfile {
         }
         Ok(())
     }
+
+    pub(crate) fn merge_from_inner(
+        &mut self,
+        other: &RustIncrementalVolumeProfile,
+    ) -> Result<(), String> {
+        if !other.has_bars {
+            return Ok(());
+        }
+        let (cand_min, cand_max) = if self.has_bars {
+            (
+                self.min_price.min(other.min_price),
+                self.max_price.max(other.max_price),
+            )
+        } else {
+            (other.min_price, other.max_price)
+        };
+        checked_bucket_grid_str(cand_min, cand_max, self.bucket_size)?;
+
+        self.has_bars = true;
+        self.min_price = cand_min;
+        self.max_price = cand_max;
+        if self.fast_pow2 && other.fast_pow2 && self.bucket_size == other.bucket_size {
+            for (&k, &v) in &other.bucket_vols {
+                *self.bucket_vols.entry(k).or_insert(0.0) += v;
+            }
+            self.doji_bars.extend_from_slice(&other.doji_bars);
+        } else {
+            self.raw_highs.extend_from_slice(&other.raw_highs);
+            self.raw_lows.extend_from_slice(&other.raw_lows);
+            self.raw_closes.extend_from_slice(&other.raw_closes);
+            self.raw_vols.extend_from_slice(&other.raw_vols);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_inner(&self) -> Result<VolumeProfileTuple, String> {
+        if !self.has_bars {
+            return Ok(empty_profile_tuple());
+        }
+        let bs = self.bucket_size;
+        let (start_bucket, _end_bucket, n_buckets) =
+            checked_bucket_grid_str(self.min_price, self.max_price, bs)?;
+        let bucket_prices: Vec<f64> = (0..n_buckets)
+            .map(|i| round_6_ties_even(start_bucket + (i as f64) * bs))
+            .collect();
+
+        let mut bucket_vols = vec![0.0_f64; n_buckets];
+        if self.fast_pow2 {
+            let k_min = (self.min_price / bs).floor() as i64;
+            for i in 0..n_buckets {
+                if let Some(&v) = self.bucket_vols.get(&(k_min + i as i64)) {
+                    bucket_vols[i] = v;
+                }
+            }
+            let max_idx_f64 = n_buckets.saturating_sub(1) as f64;
+            for &(tp, vol) in &self.doji_bars {
+                if !tp.is_finite() {
+                    return Err(format!("Doji typical price is not finite: {tp}"));
+                }
+                let raw_idx = ((tp - start_bucket) / bs).round_ties_even();
+                if !raw_idx.is_finite() {
+                    return Err(format!("Doji bucket index overflow for typical price {tp}"));
+                }
+                let idx = raw_idx.max(0.0).min(max_idx_f64) as usize;
+                bucket_vols[idx] += vol;
+            }
+        } else {
+            fill_volume_buckets_str(
+                &mut bucket_vols,
+                &self.raw_highs,
+                &self.raw_lows,
+                &self.raw_closes,
+                &self.raw_vols,
+                start_bucket,
+                bs,
+                n_buckets,
+                self.proportional,
+            )?;
+        }
+
+        Ok(build_volume_profile_from_buckets(
+            bucket_prices,
+            bucket_vols,
+            self.value_area_pct,
+            self.hvn_std_mult,
+            self.lvn_std_mult,
+            self.lvn_percentile,
+        ))
+    }
+
+    #[cfg(test)]
+    fn add_bars_slice_impl(
+        &mut self,
+        hs: &[f64],
+        ls: &[f64],
+        cs: &[f64],
+        vs: &[f64],
+    ) -> PyResult<()> {
+        self.add_bars_slice_inner(hs, ls, cs, vs)
+            .map_err(PyValueError::new_err)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_volume_profile_slice_inner(
+    hs: &[f64],
+    ls: &[f64],
+    cs: &[f64],
+    vs: &[f64],
+    bucket_size: f64,
+    value_area_pct: f64,
+    hvn_std_mult: f64,
+    lvn_std_mult: f64,
+    lvn_percentile: f64,
+    proportional: bool,
+) -> Result<VolumeProfileTuple, String> {
+    validate_profile_params_str(
+        bucket_size,
+        value_area_pct,
+        hvn_std_mult,
+        lvn_std_mult,
+        lvn_percentile,
+    )?;
+    let n = hs.len();
+    if ls.len() != n || cs.len() != n || vs.len() != n {
+        return Err(format!(
+            "Buffer length mismatch: highs={n}, lows={}, closes={}, vols={}",
+            ls.len(),
+            cs.len(),
+            vs.len()
+        ));
+    }
+    if n == 0 {
+        return Ok(empty_profile_tuple());
+    }
+    let mut min_price = f64::INFINITY;
+    let mut max_price = f64::NEG_INFINITY;
+    for i in 0..n {
+        let hi = hs[i];
+        let lo = ls[i];
+        let cl = cs[i];
+        validate_bar_ohlc_str(hi, lo, cl)?;
+        if lo < min_price {
+            min_price = lo;
+        }
+        if hi > max_price {
+            max_price = hi;
+        }
+    }
+    let (start_bucket, _end_bucket, n_buckets) =
+        checked_bucket_grid_str(min_price, max_price, bucket_size)?;
+    let bucket_prices: Vec<f64> = (0..n_buckets)
+        .map(|i| round_6_ties_even(start_bucket + (i as f64) * bucket_size))
+        .collect();
+    let mut bucket_vols = vec![0.0_f64; n_buckets];
+    fill_volume_buckets_str(
+        &mut bucket_vols,
+        hs,
+        ls,
+        cs,
+        vs,
+        start_bucket,
+        bucket_size,
+        n_buckets,
+        proportional,
+    )?;
+    Ok(build_volume_profile_from_buckets(
+        bucket_prices,
+        bucket_vols,
+        value_area_pct,
+        hvn_std_mult,
+        lvn_std_mult,
+        lvn_percentile,
+    ))
 }
 
 #[pymethods]
@@ -486,48 +728,20 @@ impl RustIncrementalVolumeProfile {
         lvn_percentile: f64,
         proportional: bool,
     ) -> PyResult<Self> {
-        validate_profile_params(
-            bucket_size,
-            value_area_pct,
-            hvn_std_mult,
-            lvn_std_mult,
-            lvn_percentile,
-        )?;
-        let fast_pow2 = proportional && is_exact_pow2(bucket_size);
-        Ok(Self {
+        Self::new_inner(
             bucket_size,
             value_area_pct,
             hvn_std_mult,
             lvn_std_mult,
             lvn_percentile,
             proportional,
-            fast_pow2,
-            has_bars: false,
-            min_price: f64::INFINITY,
-            max_price: f64::NEG_INFINITY,
-            bucket_vols: HashMap::new(),
-            doji_bars: Vec::new(),
-            raw_highs: Vec::new(),
-            raw_lows: Vec::new(),
-            raw_closes: Vec::new(),
-            raw_vols: Vec::new(),
-        })
+        )
+        .map_err(PyValueError::new_err)
     }
 
     pub fn add_bar(&mut self, high: f64, low: f64, close: f64, volume: f64) -> PyResult<()> {
-        validate_bar_ohlc(high, low, close)?;
-        let (cand_min, cand_max) = if self.has_bars {
-            (self.min_price.min(low), self.max_price.max(high))
-        } else {
-            (low, high)
-        };
-        checked_bucket_grid(cand_min, cand_max, self.bucket_size)?;
-
-        self.has_bars = true;
-        self.min_price = cand_min;
-        self.max_price = cand_max;
-        self.push_validated_bar(high, low, close, volume);
-        Ok(())
+        self.add_bar_inner(high, low, close, volume)
+            .map_err(PyValueError::new_err)
     }
 
     pub fn add_bars_slice(
@@ -541,43 +755,17 @@ impl RustIncrementalVolumeProfile {
         let lows = load_py_buffer::<f64>(lows_buf, "lows")?;
         let closes = load_py_buffer::<f64>(closes_buf, "closes")?;
         let vols = load_py_buffer::<f64>(vols_buf, "vols")?;
-        self.add_bars_slice_impl(
+        self.add_bars_slice_inner(
             highs.as_slice(),
             lows.as_slice(),
             closes.as_slice(),
             vols.as_slice(),
         )
+        .map_err(PyValueError::new_err)
     }
 
     pub fn merge_from(&mut self, other: &RustIncrementalVolumeProfile) -> PyResult<()> {
-        if !other.has_bars {
-            return Ok(());
-        }
-        let (cand_min, cand_max) = if self.has_bars {
-            (
-                self.min_price.min(other.min_price),
-                self.max_price.max(other.max_price),
-            )
-        } else {
-            (other.min_price, other.max_price)
-        };
-        checked_bucket_grid(cand_min, cand_max, self.bucket_size)?;
-
-        self.has_bars = true;
-        self.min_price = cand_min;
-        self.max_price = cand_max;
-        if self.fast_pow2 && other.fast_pow2 && self.bucket_size == other.bucket_size {
-            for (&k, &v) in &other.bucket_vols {
-                *self.bucket_vols.entry(k).or_insert(0.0) += v;
-            }
-            self.doji_bars.extend_from_slice(&other.doji_bars);
-        } else {
-            self.raw_highs.extend_from_slice(&other.raw_highs);
-            self.raw_lows.extend_from_slice(&other.raw_lows);
-            self.raw_closes.extend_from_slice(&other.raw_closes);
-            self.raw_vols.extend_from_slice(&other.raw_vols);
-        }
-        Ok(())
+        self.merge_from_inner(other).map_err(PyValueError::new_err)
     }
 
     pub fn clone_profile(&self) -> Self {
@@ -585,62 +773,7 @@ impl RustIncrementalVolumeProfile {
     }
 
     pub fn snapshot(&self) -> PyResult<VolumeProfileTuple> {
-        if !self.has_bars {
-            return Ok(empty_profile_tuple());
-        }
-        let bs = self.bucket_size;
-        let (start_bucket, _end_bucket, n_buckets) =
-            checked_bucket_grid(self.min_price, self.max_price, bs)?;
-        let bucket_prices: Vec<f64> = (0..n_buckets)
-            .map(|i| round_6_ties_even(start_bucket + (i as f64) * bs))
-            .collect();
-
-        let mut bucket_vols = vec![0.0_f64; n_buckets];
-        if self.fast_pow2 {
-            let k_min = (self.min_price / bs).floor() as i64;
-            for i in 0..n_buckets {
-                if let Some(&v) = self.bucket_vols.get(&(k_min + i as i64)) {
-                    bucket_vols[i] = v;
-                }
-            }
-            let max_idx_f64 = n_buckets.saturating_sub(1) as f64;
-            for &(tp, vol) in &self.doji_bars {
-                if !tp.is_finite() {
-                    return Err(PyValueError::new_err(format!(
-                        "Doji typical price is not finite: {tp}"
-                    )));
-                }
-                let raw_idx = ((tp - start_bucket) / bs).round_ties_even();
-                if !raw_idx.is_finite() {
-                    return Err(PyValueError::new_err(format!(
-                        "Doji bucket index overflow for typical price {tp}"
-                    )));
-                }
-                let idx = raw_idx.max(0.0).min(max_idx_f64) as usize;
-                bucket_vols[idx] += vol;
-            }
-        } else {
-            fill_volume_buckets(
-                &mut bucket_vols,
-                &self.raw_highs,
-                &self.raw_lows,
-                &self.raw_closes,
-                &self.raw_vols,
-                start_bucket,
-                bs,
-                n_buckets,
-                self.proportional,
-            )?;
-        }
-
-        Ok(build_volume_profile_from_buckets(
-            bucket_prices,
-            bucket_vols,
-            self.value_area_pct,
-            self.hvn_std_mult,
-            self.lvn_std_mult,
-            self.lvn_percentile,
-        ))
+        self.snapshot_inner().map_err(PyValueError::new_err)
     }
 }
 
@@ -670,75 +803,23 @@ pub fn compute_volume_profile_arrays(
     lvn_percentile: f64,
     proportional: bool,
 ) -> PyResult<VolumeProfileTuple> {
-    validate_profile_params(
-        bucket_size,
-        value_area_pct,
-        hvn_std_mult,
-        lvn_std_mult,
-        lvn_percentile,
-    )?;
     let highs = load_py_buffer::<f64>(highs_buf, "highs")?;
     let lows = load_py_buffer::<f64>(lows_buf, "lows")?;
     let closes = load_py_buffer::<f64>(closes_buf, "closes")?;
     let vols = load_py_buffer::<f64>(vols_buf, "vols")?;
-    let n = highs.len();
-    if lows.len() != n || closes.len() != n || vols.len() != n {
-        return Err(PyValueError::new_err(format!(
-            "Buffer length mismatch: highs={n}, lows={}, closes={}, vols={}",
-            lows.len(),
-            closes.len(),
-            vols.len()
-        )));
-    }
-    if n == 0 {
-        return Ok(empty_profile_tuple());
-    }
-
-    let hs = highs.as_slice();
-    let ls = lows.as_slice();
-    let cs = closes.as_slice();
-    let vs = vols.as_slice();
-
-    let mut min_price = f64::INFINITY;
-    let mut max_price = f64::NEG_INFINITY;
-    for i in 0..n {
-        let hi = hs[i];
-        let lo = ls[i];
-        let cl = cs[i];
-        validate_bar_ohlc(hi, lo, cl)?;
-        if lo < min_price {
-            min_price = lo;
-        }
-        if hi > max_price {
-            max_price = hi;
-        }
-    }
-
-    let (start_bucket, _end_bucket, n_buckets) =
-        checked_bucket_grid(min_price, max_price, bucket_size)?;
-    let bucket_prices: Vec<f64> = (0..n_buckets)
-        .map(|i| round_6_ties_even(start_bucket + (i as f64) * bucket_size))
-        .collect();
-    let mut bucket_vols = vec![0.0_f64; n_buckets];
-    fill_volume_buckets(
-        &mut bucket_vols,
-        hs,
-        ls,
-        cs,
-        vs,
-        start_bucket,
+    compute_volume_profile_slice_inner(
+        highs.as_slice(),
+        lows.as_slice(),
+        closes.as_slice(),
+        vols.as_slice(),
         bucket_size,
-        n_buckets,
-        proportional,
-    )?;
-    Ok(build_volume_profile_from_buckets(
-        bucket_prices,
-        bucket_vols,
         value_area_pct,
         hvn_std_mult,
         lvn_std_mult,
         lvn_percentile,
-    ))
+        proportional,
+    )
+    .map_err(PyValueError::new_err)
 }
 
 #[cfg(test)]

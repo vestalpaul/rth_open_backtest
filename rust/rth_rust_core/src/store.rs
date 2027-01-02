@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -9,7 +10,7 @@ use pyo3::prelude::*;
 use crate::bs_math::{bs_price_unchecked, py_isclose, round_4_key};
 use crate::dte::{
     calendar_years_to_expiry_impl, count_weekdays_half_open, trading_days_to_expiry_impl,
-    utc_ns_to_et_date_ord, years_to_expiry_impl,
+    utc_ns_to_et_date_ord,
 };
 use crate::gex::{
     classify_vix_proxy, compute_gex_from_active, compute_iv_term_ratio_from_rows, GexActiveRow,
@@ -175,27 +176,52 @@ fn validate_csr_lengths(
     .map_err(PyValueError::new_err)
 }
 
+pub(crate) struct CsrChainInner {
+    pub(crate) ts_ns: TypedArray<i64>,
+    pub(crate) indptr: TypedArray<i64>,
+    pub(crate) snap_spot: TypedArray<f64>,
+    pub(crate) exp_ord: TypedArray<i32>,
+    pub(crate) is_call: TypedArray<u8>,
+    pub(crate) strike: TypedArray<f64>,
+    pub(crate) bid: TypedArray<f64>,
+    pub(crate) ask: TypedArray<f64>,
+    pub(crate) mid: TypedArray<f64>,
+    pub(crate) iv: TypedArray<f64>,
+    pub(crate) gamma: TypedArray<f64>,
+    pub(crate) open_interest: TypedArray<i32>,
+    pub(crate) custom_dte_calendar: Option<TypedArray<i32>>,
+    pub(crate) custom_dte_trading: Option<TypedArray<f64>>,
+    pub(crate) delta: Option<TypedArray<f64>>,
+    pub(crate) exp_strike_sorted: Vec<bool>,
+}
+
 #[pyclass]
 pub struct RustCsrChainStore {
-    ts_ns: TypedArray<i64>,
-    indptr: TypedArray<i64>,
-    snap_spot: TypedArray<f64>,
-    exp_ord: TypedArray<i32>,
-    is_call: TypedArray<u8>,
-    strike: TypedArray<f64>,
-    bid: TypedArray<f64>,
-    ask: TypedArray<f64>,
-    mid: TypedArray<f64>,
-    iv: TypedArray<f64>,
-    gamma: TypedArray<f64>,
-    open_interest: TypedArray<i32>,
-    custom_dte_calendar: Option<TypedArray<i32>>,
-    custom_dte_trading: Option<TypedArray<f64>>,
-    delta: Option<TypedArray<f64>>,
-    exp_strike_sorted: Vec<bool>,
+    inner: Arc<CsrChainInner>,
 }
 
 impl RustCsrChainStore {
+    pub(crate) fn clone_inner(&self) -> Arc<CsrChainInner> {
+        Arc::clone(&self.inner)
+    }
+}
+
+impl CsrChainInner {
+    pub(crate) fn snapshot_count(&self) -> usize {
+        self.ts_ns.len()
+    }
+
+    pub(crate) fn has_delta(&self) -> bool {
+        self.delta.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn leg_iv_and_half_spread(&self, row_idx: usize) -> (f64, f64) {
+        let iv_val = self.iv.as_slice()[row_idx];
+        let half_sp = 0.5 * 0.0_f64.max(self.ask.as_slice()[row_idx] - self.bid.as_slice()[row_idx]);
+        (iv_val, half_sp)
+    }
+
     fn resolve_snapshot(
         &self,
         query_ns: i64,
@@ -326,7 +352,7 @@ impl RustCsrChainStore {
         None
     }
 
-    fn mark_empty_snap_bs(
+    pub(crate) fn mark_empty_snap_bs(
         query_ns: i64,
         is_call: bool,
         exp_ord: i32,
@@ -341,11 +367,11 @@ impl RustCsrChainStore {
         min_half_spread: f64,
         spread_pct_of_mid: f64,
         use_calendar_time: bool,
-    ) -> PyResult<(f64, f64, f64)> {
+    ) -> Result<(f64, f64, f64), String> {
         let t_rem = if use_calendar_time {
             calendar_years_to_expiry_impl(query_ns, exp_ord)
         } else {
-            years_to_expiry_impl(query_ns, exp_ord, 252.0)?
+            trading_days_to_expiry_impl(query_ns, exp_ord) / 252.0
         };
         let reprice = |strike_px: f64, iv_fb: f64| -> (f64, f64, f64, f64) {
             let iv_use = if iv_fb.is_finite() && iv_fb > 0.0 {
@@ -421,224 +447,9 @@ impl RustCsrChainStore {
         }
         false
     }
-}
 
-#[pymethods]
-impl RustCsrChainStore {
-    #[staticmethod]
-    pub fn from_mmap_dir(cache_dir: &str) -> PyResult<Self> {
-        let dir = Path::new(cache_dir);
-        let (meta, arrays_dir) = read_meta_json(dir)?;
-
-        let ts_ns = load_npy_mmap::<i64>(&arrays_dir.join("ts_ns.npy"), "<i8")?;
-        let indptr = load_npy_mmap::<i64>(&arrays_dir.join("indptr.npy"), "<i8")?;
-        let snap_spot = load_npy_mmap::<f64>(&arrays_dir.join("snap_spot.npy"), "<f8")?;
-        let exp_ord = load_npy_mmap::<i32>(&arrays_dir.join("exp_ord.npy"), "<i4")?;
-        let is_call = load_npy_mmap::<u8>(&arrays_dir.join("is_call.npy"), "|u1")?;
-        let strike = load_npy_mmap::<f64>(&arrays_dir.join("strike.npy"), "<f8")?;
-        let bid = load_npy_mmap::<f64>(&arrays_dir.join("bid.npy"), "<f8")?;
-        let ask = load_npy_mmap::<f64>(&arrays_dir.join("ask.npy"), "<f8")?;
-        let mid = load_npy_mmap::<f64>(&arrays_dir.join("mid.npy"), "<f8")?;
-        let iv = load_npy_mmap::<f64>(&arrays_dir.join("iv.npy"), "<f8")?;
-        let gamma = load_npy_mmap::<f64>(&arrays_dir.join("gamma.npy"), "<f8")?;
-        let open_interest = load_npy_mmap::<i32>(&arrays_dir.join("open_interest.npy"), "<i4")?;
-
-        let custom_dte_calendar = if meta.has_custom_dte_calendar {
-            Some(load_npy_mmap::<i32>(
-                &arrays_dir.join("custom_dte_calendar.npy"),
-                "<i4",
-            )?)
-        } else {
-            None
-        };
-        let custom_dte_trading = if meta.has_custom_dte_trading {
-            Some(load_npy_mmap::<f64>(
-                &arrays_dir.join("custom_dte_trading.npy"),
-                "<f8",
-            )?)
-        } else {
-            None
-        };
-        let delta_path = arrays_dir.join("delta.npy");
-        let delta = if delta_path.is_file() {
-            Some(load_npy_mmap::<f64>(&delta_path, "<f8")?)
-        } else {
-            None
-        };
-
-        let exp_strike_sorted = validate_csr_lengths(
-            ts_ns.as_slice(),
-            indptr.as_slice(),
-            snap_spot.as_slice(),
-            exp_ord.as_slice(),
-            is_call.as_slice(),
-            strike.as_slice(),
-            bid.as_slice(),
-            ask.as_slice(),
-            mid.as_slice(),
-            iv.as_slice(),
-            gamma.as_slice(),
-            open_interest.as_slice(),
-            custom_dte_calendar.as_ref().map(TypedArray::as_slice),
-            custom_dte_trading.as_ref().map(TypedArray::as_slice),
-            delta.as_ref().map(TypedArray::as_slice),
-        )?;
-
-        Ok(Self {
-            ts_ns,
-            indptr,
-            snap_spot,
-            exp_ord,
-            is_call,
-            strike,
-            bid,
-            ask,
-            mid,
-            iv,
-            gamma,
-            open_interest,
-            custom_dte_calendar,
-            custom_dte_trading,
-            delta,
-            exp_strike_sorted,
-        })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (
-        ts_ns,
-        indptr,
-        snap_spot,
-        exp_ord,
-        is_call,
-        strike,
-        bid,
-        ask,
-        mid,
-        iv,
-        gamma,
-        open_interest,
-        custom_dte_calendar=None,
-        custom_dte_trading=None,
-        delta=None,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn from_buffers(
-        ts_ns: &Bound<'_, PyAny>,
-        indptr: &Bound<'_, PyAny>,
-        snap_spot: &Bound<'_, PyAny>,
-        exp_ord: &Bound<'_, PyAny>,
-        is_call: &Bound<'_, PyAny>,
-        strike: &Bound<'_, PyAny>,
-        bid: &Bound<'_, PyAny>,
-        ask: &Bound<'_, PyAny>,
-        mid: &Bound<'_, PyAny>,
-        iv: &Bound<'_, PyAny>,
-        gamma: &Bound<'_, PyAny>,
-        open_interest: &Bound<'_, PyAny>,
-        custom_dte_calendar: Option<&Bound<'_, PyAny>>,
-        custom_dte_trading: Option<&Bound<'_, PyAny>>,
-        delta: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let ts_ns_a = load_py_buffer::<i64>(ts_ns, "ts_ns")?;
-        let indptr_a = load_py_buffer::<i64>(indptr, "indptr")?;
-        let snap_spot_a = load_py_buffer::<f64>(snap_spot, "snap_spot")?;
-        let exp_ord_a = load_py_buffer::<i32>(exp_ord, "exp_ord")?;
-        let is_call_a = load_py_buffer::<u8>(is_call, "is_call")?;
-        let strike_a = load_py_buffer::<f64>(strike, "strike")?;
-        let bid_a = load_py_buffer::<f64>(bid, "bid")?;
-        let ask_a = load_py_buffer::<f64>(ask, "ask")?;
-        let mid_a = load_py_buffer::<f64>(mid, "mid")?;
-        let iv_a = load_py_buffer::<f64>(iv, "iv")?;
-        let gamma_a = load_py_buffer::<f64>(gamma, "gamma")?;
-        let open_interest_a = load_py_buffer::<i32>(open_interest, "open_interest")?;
-        let cust_cal_a = match custom_dte_calendar {
-            Some(obj) => Some(load_py_buffer::<i32>(obj, "custom_dte_calendar")?),
-            None => None,
-        };
-        let cust_trad_a = match custom_dte_trading {
-            Some(obj) => Some(load_py_buffer::<f64>(obj, "custom_dte_trading")?),
-            None => None,
-        };
-        let delta_a = match delta {
-            Some(obj) => Some(load_py_buffer::<f64>(obj, "delta")?),
-            None => None,
-        };
-
-        let exp_strike_sorted = validate_csr_lengths(
-            ts_ns_a.as_slice(),
-            indptr_a.as_slice(),
-            snap_spot_a.as_slice(),
-            exp_ord_a.as_slice(),
-            is_call_a.as_slice(),
-            strike_a.as_slice(),
-            bid_a.as_slice(),
-            ask_a.as_slice(),
-            mid_a.as_slice(),
-            iv_a.as_slice(),
-            gamma_a.as_slice(),
-            open_interest_a.as_slice(),
-            cust_cal_a.as_ref().map(TypedArray::as_slice),
-            cust_trad_a.as_ref().map(TypedArray::as_slice),
-            delta_a.as_ref().map(TypedArray::as_slice),
-        )?;
-
-        Ok(Self {
-            ts_ns: ts_ns_a,
-            indptr: indptr_a,
-            snap_spot: snap_spot_a,
-            exp_ord: exp_ord_a,
-            is_call: is_call_a,
-            strike: strike_a,
-            bid: bid_a,
-            ask: ask_a,
-            mid: mid_a,
-            iv: iv_a,
-            gamma: gamma_a,
-            open_interest: open_interest_a,
-            custom_dte_calendar: cust_cal_a,
-            custom_dte_trading: cust_trad_a,
-            delta: delta_a,
-            exp_strike_sorted,
-        })
-    }
-
-    #[pyo3(signature = ())]
-    pub fn snapshot_count(&self) -> usize {
-        self.ts_ns.len()
-    }
-
-    #[pyo3(signature = ())]
-    pub fn has_delta(&self) -> bool {
-        self.delta.is_some()
-    }
-
-    /// Return ``(mark_mid, mark_bid, mark_iv, long_valid, long_raw_iv, long_half_spread,
-    /// short_valid, short_raw_iv, short_half_spread)``, or ``None`` when
-    /// ``require_exact_snapshot_ts=True`` and no exact non-empty snapshot exists.
-    #[pyo3(signature = (
-        query_ns,
-        same_session_only,
-        max_staleness_minutes,
-        min_dte,
-        max_dte,
-        is_call,
-        exp_ord,
-        long_strike,
-        short_strike,
-        is_credit_spread,
-        spot_price,
-        entry_iv,
-        short_entry_iv,
-        risk_free_rate,
-        dividend_yield,
-        min_half_spread,
-        spread_pct_of_mid,
-        use_calendar_time,
-        require_exact_snapshot_ts,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn mark_position_at_ns(
+    pub(crate) fn mark_position_at_ns_inner(
         &self,
         query_ns: i64,
         same_session_only: bool,
@@ -659,7 +470,7 @@ impl RustCsrChainStore {
         spread_pct_of_mid: f64,
         use_calendar_time: bool,
         require_exact_snapshot_ts: bool,
-    ) -> PyResult<Option<(f64, f64, f64, bool, f64, f64, bool, f64, f64)>> {
+    ) -> Result<Option<(f64, f64, f64, bool, f64, f64, bool, f64, f64)>, String> {
         let resolved = self.resolve_snapshot(query_ns, same_session_only, max_staleness_minutes);
         if require_exact_snapshot_ts {
             match resolved {
@@ -673,7 +484,7 @@ impl RustCsrChainStore {
         let t_rem = if use_calendar_time {
             calendar_years_to_expiry_impl(query_ns, exp_ord)
         } else {
-            years_to_expiry_impl(query_ns, exp_ord, 252.0)?
+            trading_days_to_expiry_impl(query_ns, exp_ord) / 252.0
         };
 
         let reprice_missing_leg = |strike_px: f64, iv_fb: f64| -> (f64, f64, f64, f64) {
@@ -829,18 +640,8 @@ impl RustCsrChainStore {
         }
     }
 
-    /// Return ``(has_filtered_contracts, resolved_iv, straddle_1d_mid_or_none)``.
-    #[pyo3(signature = (
-        query_ns,
-        same_session_only,
-        max_staleness_minutes,
-        min_dte,
-        max_dte,
-        spot,
-        fallback_iv,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn extract_em_inputs_at_ns(
+    pub(crate) fn extract_em_inputs_at_ns(
         &self,
         query_ns: i64,
         same_session_only: bool,
@@ -999,28 +800,8 @@ impl RustCsrChainStore {
         (true, resolved_iv, straddle_mid_opt)
     }
 
-    #[pyo3(signature = (
-        query_ns,
-        same_session_only,
-        max_staleness_minutes,
-        min_dte,
-        max_dte,
-        query_spot,
-        gex_dte_min,
-        gex_dte_max,
-        gex_intraday_dte_max,
-        dealer_sign_convention,
-        gamma_flip_span_pct,
-        gamma_flip_grid_step,
-        risk_free_rate,
-        dividend_yield,
-        positive_gex_sizing_mult,
-        vix_value,
-        vix_negative_gex_threshold,
-        vix_positive_gex_threshold,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn compute_gex_at_ns(
+    pub(crate) fn compute_gex_at_ns(
         &self,
         query_ns: i64,
         same_session_only: bool,
@@ -1106,15 +887,7 @@ impl RustCsrChainStore {
         compute_gex_from_active(matched_ns, snap_et_ord, resolved_spot, &active, &params)
     }
 
-    #[pyo3(signature = (
-        query_ns,
-        same_session_only,
-        max_staleness_minutes,
-        min_dte,
-        max_dte,
-        query_spot,
-    ))]
-    pub fn compute_iv_term_ratio_at_ns(
+    pub(crate) fn compute_iv_term_ratio_at_ns(
         &self,
         query_ns: i64,
         same_session_only: bool,
@@ -1194,34 +967,11 @@ impl RustCsrChainStore {
         compute_iv_term_ratio_from_rows(&rows, resolved_spot)
     }
 
-    /// Batch exact-timestamp marks over a 1m window, optionally falling back to BS reprice.
-    /// Returns ``Vec<(idx, mark_mid, mark_bid_or_ask, mark_iv)>``.
-    #[pyo3(signature = (
-        close_ns_vec,
-        adverse_spots,
-        same_session_only,
-        max_staleness_minutes,
-        min_dte,
-        max_dte,
-        is_call,
-        expiration_ord,
-        long_strike,
-        short_strike,
-        is_credit_spread,
-        entry_iv,
-        short_entry_iv,
-        risk_free_rate,
-        dividend_yield,
-        min_half_spread,
-        spread_pct_of_mid,
-        use_calendar_time,
-        allow_bs_reprice_fallback,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn mark_position_1m_window_at_ns(
+    pub(crate) fn mark_position_1m_window_at_ns_inner(
         &self,
-        close_ns_vec: Vec<i64>,
-        adverse_spots: Vec<f64>,
+        close_ns_vec: &[i64],
+        adverse_spots: &[f64],
         same_session_only: bool,
         max_staleness_minutes: Option<f64>,
         min_dte: i32,
@@ -1239,17 +989,17 @@ impl RustCsrChainStore {
         spread_pct_of_mid: f64,
         use_calendar_time: bool,
         allow_bs_reprice_fallback: bool,
-    ) -> PyResult<Vec<(usize, f64, f64, f64)>> {
+    ) -> Result<Vec<(usize, f64, f64, f64)>, String> {
         if close_ns_vec.len() != adverse_spots.len() {
-            return Err(PyValueError::new_err(format!(
+            return Err(format!(
                 "close_ns_vec length {} != adverse_spots length {}",
                 close_ns_vec.len(),
                 adverse_spots.len()
-            )));
+            ));
         }
         let mut out = Vec::with_capacity(close_ns_vec.len());
         for (k, (&ts_ns, &spot_px)) in close_ns_vec.iter().zip(adverse_spots.iter()).enumerate() {
-            let hit = self.mark_position_at_ns(
+            let hit = self.mark_position_at_ns_inner(
                 ts_ns,
                 same_session_only,
                 max_staleness_minutes,
@@ -1295,56 +1045,8 @@ impl RustCsrChainStore {
         Ok(out)
     }
 
-    #[pyo3(signature = (
-        query_ns,
-        same_session_only,
-        max_staleness_minutes,
-        min_dte,
-        max_dte,
-        query_spot,
-        is_call_direction,
-        use_credit_spread,
-        force_debit_spread,
-        reject_credit_iv_below_min,
-        min_allowed_exp_ord,
-        dte_min,
-        dte_max,
-        delta_min,
-        delta_max,
-        min_option_open_interest,
-        max_option_spread_dollars,
-        max_option_spread_pct_of_mid,
-        credit_spread_max_leg_spread_dollars,
-        credit_spread_max_leg_spread_pct_of_mid,
-        credit_spread_put_short_delta_min,
-        credit_spread_put_short_delta_max,
-        spread_width_min_dollars,
-        spread_width_max_dollars,
-        min_credit_dollars,
-        min_credit_to_width_ratio,
-        option_tick_size,
-        entry_limit_mid_offset,
-        contract_multiplier,
-        high_iv_rank_threshold,
-        high_vix_spread_threshold,
-        high_atm_iv_spread_threshold,
-        allow_high_iv_call_debit_spread,
-        allow_high_iv_put_debit_spread,
-        debit_spread_max_leg_spread_dollars,
-        enforce_debit_spread_delta_band,
-        debit_spread_fallback_to_long_option,
-        debit_spread_long_delta_min,
-        debit_spread_long_delta_max,
-        debit_spread_short_delta_min,
-        debit_spread_short_delta_max,
-        min_contract_iv_put,
-        vix_value,
-        entry_iv_rank,
-        atm_iv,
-        target_t2,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn select_contract_at_ns(
+    pub(crate) fn select_contract_at_ns_inner(
         &self,
         query_ns: i64,
         same_session_only: bool,
@@ -1392,7 +1094,7 @@ impl RustCsrChainStore {
         entry_iv_rank: Option<f64>,
         atm_iv: Option<f64>,
         target_t2: Option<f64>,
-    ) -> PyResult<RustContractSelectionResult> {
+    ) -> Result<RustContractSelectionResult, String> {
         if reject_credit_iv_below_min {
             return Ok(RustContractSelectionResult::rejected(
                 None,
@@ -1401,9 +1103,7 @@ impl RustCsrChainStore {
             ));
         }
         let Some(delta_arr) = self.delta.as_ref().map(TypedArray::as_slice) else {
-            return Err(PyValueError::new_err(
-                "RustCsrChainStore has no delta array loaded",
-            ));
+            return Err("RustCsrChainStore has no delta array loaded".to_string());
         };
         let Some((snap_idx, matched_ns, snap_et_ord)) =
             self.resolve_snapshot(query_ns, same_session_only, max_staleness_minutes)
@@ -1504,24 +1204,8 @@ impl RustCsrChainStore {
         Ok(res)
     }
 
-    #[pyo3(signature = (
-        query_ns,
-        same_session_only,
-        max_staleness_minutes,
-        min_dte,
-        max_dte,
-        target_exp_ord,
-        target_is_call,
-        long_strike,
-        entry_fill_price,
-        min_width,
-        max_width,
-        min_open_interest,
-        max_spread_dollars,
-        max_spread_pct_of_mid,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn find_runner_lock_short_at_ns(
+    pub(crate) fn find_runner_lock_short_at_ns(
         &self,
         query_ns: i64,
         same_session_only: bool,
@@ -1605,6 +1289,669 @@ impl RustCsrChainStore {
     }
 }
 
+#[pymethods]
+impl RustCsrChainStore {
+    #[staticmethod]
+    pub fn from_mmap_dir(cache_dir: &str) -> PyResult<Self> {
+        let dir = Path::new(cache_dir);
+        let (meta, arrays_dir) = read_meta_json(dir)?;
+
+        let ts_ns = load_npy_mmap::<i64>(&arrays_dir.join("ts_ns.npy"), "<i8")?;
+        let indptr = load_npy_mmap::<i64>(&arrays_dir.join("indptr.npy"), "<i8")?;
+        let snap_spot = load_npy_mmap::<f64>(&arrays_dir.join("snap_spot.npy"), "<f8")?;
+        let exp_ord = load_npy_mmap::<i32>(&arrays_dir.join("exp_ord.npy"), "<i4")?;
+        let is_call = load_npy_mmap::<u8>(&arrays_dir.join("is_call.npy"), "|u1")?;
+        let strike = load_npy_mmap::<f64>(&arrays_dir.join("strike.npy"), "<f8")?;
+        let bid = load_npy_mmap::<f64>(&arrays_dir.join("bid.npy"), "<f8")?;
+        let ask = load_npy_mmap::<f64>(&arrays_dir.join("ask.npy"), "<f8")?;
+        let mid = load_npy_mmap::<f64>(&arrays_dir.join("mid.npy"), "<f8")?;
+        let iv = load_npy_mmap::<f64>(&arrays_dir.join("iv.npy"), "<f8")?;
+        let gamma = load_npy_mmap::<f64>(&arrays_dir.join("gamma.npy"), "<f8")?;
+        let open_interest = load_npy_mmap::<i32>(&arrays_dir.join("open_interest.npy"), "<i4")?;
+
+        let custom_dte_calendar = if meta.has_custom_dte_calendar {
+            Some(load_npy_mmap::<i32>(
+                &arrays_dir.join("custom_dte_calendar.npy"),
+                "<i4",
+            )?)
+        } else {
+            None
+        };
+        let custom_dte_trading = if meta.has_custom_dte_trading {
+            Some(load_npy_mmap::<f64>(
+                &arrays_dir.join("custom_dte_trading.npy"),
+                "<f8",
+            )?)
+        } else {
+            None
+        };
+        let delta_path = arrays_dir.join("delta.npy");
+        let delta = if delta_path.is_file() {
+            Some(load_npy_mmap::<f64>(&delta_path, "<f8")?)
+        } else {
+            None
+        };
+
+        let exp_strike_sorted = validate_csr_lengths(
+            ts_ns.as_slice(),
+            indptr.as_slice(),
+            snap_spot.as_slice(),
+            exp_ord.as_slice(),
+            is_call.as_slice(),
+            strike.as_slice(),
+            bid.as_slice(),
+            ask.as_slice(),
+            mid.as_slice(),
+            iv.as_slice(),
+            gamma.as_slice(),
+            open_interest.as_slice(),
+            custom_dte_calendar.as_ref().map(TypedArray::as_slice),
+            custom_dte_trading.as_ref().map(TypedArray::as_slice),
+            delta.as_ref().map(TypedArray::as_slice),
+        )?;
+
+        Ok(Self {
+            inner: Arc::new(CsrChainInner {
+                ts_ns,
+                indptr,
+                snap_spot,
+                exp_ord,
+                is_call,
+                strike,
+                bid,
+                ask,
+                mid,
+                iv,
+                gamma,
+                open_interest,
+                custom_dte_calendar,
+                custom_dte_trading,
+                delta,
+                exp_strike_sorted,
+            }),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        ts_ns,
+        indptr,
+        snap_spot,
+        exp_ord,
+        is_call,
+        strike,
+        bid,
+        ask,
+        mid,
+        iv,
+        gamma,
+        open_interest,
+        custom_dte_calendar=None,
+        custom_dte_trading=None,
+        delta=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_buffers(
+        ts_ns: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        snap_spot: &Bound<'_, PyAny>,
+        exp_ord: &Bound<'_, PyAny>,
+        is_call: &Bound<'_, PyAny>,
+        strike: &Bound<'_, PyAny>,
+        bid: &Bound<'_, PyAny>,
+        ask: &Bound<'_, PyAny>,
+        mid: &Bound<'_, PyAny>,
+        iv: &Bound<'_, PyAny>,
+        gamma: &Bound<'_, PyAny>,
+        open_interest: &Bound<'_, PyAny>,
+        custom_dte_calendar: Option<&Bound<'_, PyAny>>,
+        custom_dte_trading: Option<&Bound<'_, PyAny>>,
+        delta: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let ts_ns_a = load_py_buffer::<i64>(ts_ns, "ts_ns")?;
+        let indptr_a = load_py_buffer::<i64>(indptr, "indptr")?;
+        let snap_spot_a = load_py_buffer::<f64>(snap_spot, "snap_spot")?;
+        let exp_ord_a = load_py_buffer::<i32>(exp_ord, "exp_ord")?;
+        let is_call_a = load_py_buffer::<u8>(is_call, "is_call")?;
+        let strike_a = load_py_buffer::<f64>(strike, "strike")?;
+        let bid_a = load_py_buffer::<f64>(bid, "bid")?;
+        let ask_a = load_py_buffer::<f64>(ask, "ask")?;
+        let mid_a = load_py_buffer::<f64>(mid, "mid")?;
+        let iv_a = load_py_buffer::<f64>(iv, "iv")?;
+        let gamma_a = load_py_buffer::<f64>(gamma, "gamma")?;
+        let open_interest_a = load_py_buffer::<i32>(open_interest, "open_interest")?;
+        let cust_cal_a = match custom_dte_calendar {
+            Some(obj) => Some(load_py_buffer::<i32>(obj, "custom_dte_calendar")?),
+            None => None,
+        };
+        let cust_trad_a = match custom_dte_trading {
+            Some(obj) => Some(load_py_buffer::<f64>(obj, "custom_dte_trading")?),
+            None => None,
+        };
+        let delta_a = match delta {
+            Some(obj) => Some(load_py_buffer::<f64>(obj, "delta")?),
+            None => None,
+        };
+
+        let exp_strike_sorted = validate_csr_lengths(
+            ts_ns_a.as_slice(),
+            indptr_a.as_slice(),
+            snap_spot_a.as_slice(),
+            exp_ord_a.as_slice(),
+            is_call_a.as_slice(),
+            strike_a.as_slice(),
+            bid_a.as_slice(),
+            ask_a.as_slice(),
+            mid_a.as_slice(),
+            iv_a.as_slice(),
+            gamma_a.as_slice(),
+            open_interest_a.as_slice(),
+            cust_cal_a.as_ref().map(TypedArray::as_slice),
+            cust_trad_a.as_ref().map(TypedArray::as_slice),
+            delta_a.as_ref().map(TypedArray::as_slice),
+        )?;
+
+        Ok(Self {
+            inner: Arc::new(CsrChainInner {
+                ts_ns: ts_ns_a,
+                indptr: indptr_a,
+                snap_spot: snap_spot_a,
+                exp_ord: exp_ord_a,
+                is_call: is_call_a,
+                strike: strike_a,
+                bid: bid_a,
+                ask: ask_a,
+                mid: mid_a,
+                iv: iv_a,
+                gamma: gamma_a,
+                open_interest: open_interest_a,
+                custom_dte_calendar: cust_cal_a,
+                custom_dte_trading: cust_trad_a,
+                delta: delta_a,
+                exp_strike_sorted,
+            }),
+        })
+    }
+
+    #[pyo3(signature = ())]
+    pub fn snapshot_count(&self) -> usize {
+        self.inner.snapshot_count()
+    }
+
+    #[pyo3(signature = ())]
+    pub fn has_delta(&self) -> bool {
+        self.inner.has_delta()
+    }
+
+    /// Return ``(mark_mid, mark_bid, mark_iv, long_valid, long_raw_iv, long_half_spread,
+    /// short_valid, short_raw_iv, short_half_spread)``, or ``None`` when
+    /// ``require_exact_snapshot_ts=True`` and no exact non-empty snapshot exists.
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        is_call,
+        exp_ord,
+        long_strike,
+        short_strike,
+        is_credit_spread,
+        spot_price,
+        entry_iv,
+        short_entry_iv,
+        risk_free_rate,
+        dividend_yield,
+        min_half_spread,
+        spread_pct_of_mid,
+        use_calendar_time,
+        require_exact_snapshot_ts,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_position_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        is_call: bool,
+        exp_ord: i32,
+        long_strike: f64,
+        short_strike: Option<f64>,
+        is_credit_spread: bool,
+        spot_price: f64,
+        entry_iv: f64,
+        short_entry_iv: Option<f64>,
+        risk_free_rate: f64,
+        dividend_yield: f64,
+        min_half_spread: f64,
+        spread_pct_of_mid: f64,
+        use_calendar_time: bool,
+        require_exact_snapshot_ts: bool,
+    ) -> PyResult<Option<(f64, f64, f64, bool, f64, f64, bool, f64, f64)>> {
+        self.inner
+            .mark_position_at_ns_inner(
+                query_ns,
+                same_session_only,
+                max_staleness_minutes,
+                min_dte,
+                max_dte,
+                is_call,
+                exp_ord,
+                long_strike,
+                short_strike,
+                is_credit_spread,
+                spot_price,
+                entry_iv,
+                short_entry_iv,
+                risk_free_rate,
+                dividend_yield,
+                min_half_spread,
+                spread_pct_of_mid,
+                use_calendar_time,
+                require_exact_snapshot_ts,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Return ``(has_filtered_contracts, resolved_iv, straddle_1d_mid_or_none)``.
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        spot,
+        fallback_iv,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_em_inputs_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        spot: f64,
+        fallback_iv: f64,
+    ) -> (bool, f64, Option<f64>) {
+        self.inner.extract_em_inputs_at_ns(
+            query_ns,
+            same_session_only,
+            max_staleness_minutes,
+            min_dte,
+            max_dte,
+            spot,
+            fallback_iv,
+        )
+    }
+
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        query_spot,
+        gex_dte_min,
+        gex_dte_max,
+        gex_intraday_dte_max,
+        dealer_sign_convention,
+        gamma_flip_span_pct,
+        gamma_flip_grid_step,
+        risk_free_rate,
+        dividend_yield,
+        positive_gex_sizing_mult,
+        vix_value,
+        vix_negative_gex_threshold,
+        vix_positive_gex_threshold,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_gex_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        query_spot: f64,
+        gex_dte_min: i32,
+        gex_dte_max: i32,
+        gex_intraday_dte_max: i32,
+        dealer_sign_convention: f64,
+        gamma_flip_span_pct: f64,
+        gamma_flip_grid_step: f64,
+        risk_free_rate: f64,
+        dividend_yield: f64,
+        positive_gex_sizing_mult: f64,
+        vix_value: Option<f64>,
+        vix_negative_gex_threshold: f64,
+        vix_positive_gex_threshold: f64,
+    ) -> RustGexResult {
+        self.inner.compute_gex_at_ns(
+            query_ns,
+            same_session_only,
+            max_staleness_minutes,
+            min_dte,
+            max_dte,
+            query_spot,
+            gex_dte_min,
+            gex_dte_max,
+            gex_intraday_dte_max,
+            dealer_sign_convention,
+            gamma_flip_span_pct,
+            gamma_flip_grid_step,
+            risk_free_rate,
+            dividend_yield,
+            positive_gex_sizing_mult,
+            vix_value,
+            vix_negative_gex_threshold,
+            vix_positive_gex_threshold,
+        )
+    }
+
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        query_spot,
+    ))]
+    pub fn compute_iv_term_ratio_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        query_spot: f64,
+    ) -> Option<f64> {
+        self.inner.compute_iv_term_ratio_at_ns(
+            query_ns,
+            same_session_only,
+            max_staleness_minutes,
+            min_dte,
+            max_dte,
+            query_spot,
+        )
+    }
+
+    /// Batch exact-timestamp marks over a 1m window, optionally falling back to BS reprice.
+    /// Returns ``Vec<(idx, mark_mid, mark_bid_or_ask, mark_iv)>``.
+    #[pyo3(signature = (
+        close_ns_vec,
+        adverse_spots,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        is_call,
+        expiration_ord,
+        long_strike,
+        short_strike,
+        is_credit_spread,
+        entry_iv,
+        short_entry_iv,
+        risk_free_rate,
+        dividend_yield,
+        min_half_spread,
+        spread_pct_of_mid,
+        use_calendar_time,
+        allow_bs_reprice_fallback,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_position_1m_window_at_ns(
+        &self,
+        close_ns_vec: Vec<i64>,
+        adverse_spots: Vec<f64>,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        is_call: bool,
+        expiration_ord: i32,
+        long_strike: f64,
+        short_strike: Option<f64>,
+        is_credit_spread: bool,
+        entry_iv: f64,
+        short_entry_iv: Option<f64>,
+        risk_free_rate: f64,
+        dividend_yield: f64,
+        min_half_spread: f64,
+        spread_pct_of_mid: f64,
+        use_calendar_time: bool,
+        allow_bs_reprice_fallback: bool,
+    ) -> PyResult<Vec<(usize, f64, f64, f64)>> {
+        self.inner
+            .mark_position_1m_window_at_ns_inner(
+                &close_ns_vec,
+                &adverse_spots,
+                same_session_only,
+                max_staleness_minutes,
+                min_dte,
+                max_dte,
+                is_call,
+                expiration_ord,
+                long_strike,
+                short_strike,
+                is_credit_spread,
+                entry_iv,
+                short_entry_iv,
+                risk_free_rate,
+                dividend_yield,
+                min_half_spread,
+                spread_pct_of_mid,
+                use_calendar_time,
+                allow_bs_reprice_fallback,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        query_spot,
+        is_call_direction,
+        use_credit_spread,
+        force_debit_spread,
+        reject_credit_iv_below_min,
+        min_allowed_exp_ord,
+        dte_min,
+        dte_max,
+        delta_min,
+        delta_max,
+        min_option_open_interest,
+        max_option_spread_dollars,
+        max_option_spread_pct_of_mid,
+        credit_spread_max_leg_spread_dollars,
+        credit_spread_max_leg_spread_pct_of_mid,
+        credit_spread_put_short_delta_min,
+        credit_spread_put_short_delta_max,
+        spread_width_min_dollars,
+        spread_width_max_dollars,
+        min_credit_dollars,
+        min_credit_to_width_ratio,
+        option_tick_size,
+        entry_limit_mid_offset,
+        contract_multiplier,
+        high_iv_rank_threshold,
+        high_vix_spread_threshold,
+        high_atm_iv_spread_threshold,
+        allow_high_iv_call_debit_spread,
+        allow_high_iv_put_debit_spread,
+        debit_spread_max_leg_spread_dollars,
+        enforce_debit_spread_delta_band,
+        debit_spread_fallback_to_long_option,
+        debit_spread_long_delta_min,
+        debit_spread_long_delta_max,
+        debit_spread_short_delta_min,
+        debit_spread_short_delta_max,
+        min_contract_iv_put,
+        vix_value,
+        entry_iv_rank,
+        atm_iv,
+        target_t2,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_contract_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        query_spot: f64,
+        is_call_direction: bool,
+        use_credit_spread: bool,
+        force_debit_spread: bool,
+        reject_credit_iv_below_min: bool,
+        min_allowed_exp_ord: Option<i32>,
+        dte_min: i32,
+        dte_max: i32,
+        delta_min: f64,
+        delta_max: f64,
+        min_option_open_interest: i32,
+        max_option_spread_dollars: f64,
+        max_option_spread_pct_of_mid: f64,
+        credit_spread_max_leg_spread_dollars: f64,
+        credit_spread_max_leg_spread_pct_of_mid: f64,
+        credit_spread_put_short_delta_min: f64,
+        credit_spread_put_short_delta_max: f64,
+        spread_width_min_dollars: f64,
+        spread_width_max_dollars: f64,
+        min_credit_dollars: f64,
+        min_credit_to_width_ratio: f64,
+        option_tick_size: f64,
+        entry_limit_mid_offset: f64,
+        contract_multiplier: i32,
+        high_iv_rank_threshold: f64,
+        high_vix_spread_threshold: f64,
+        high_atm_iv_spread_threshold: Option<f64>,
+        allow_high_iv_call_debit_spread: bool,
+        allow_high_iv_put_debit_spread: bool,
+        debit_spread_max_leg_spread_dollars: Option<f64>,
+        enforce_debit_spread_delta_band: bool,
+        debit_spread_fallback_to_long_option: bool,
+        debit_spread_long_delta_min: f64,
+        debit_spread_long_delta_max: f64,
+        debit_spread_short_delta_min: f64,
+        debit_spread_short_delta_max: f64,
+        min_contract_iv_put: Option<f64>,
+        vix_value: Option<f64>,
+        entry_iv_rank: Option<f64>,
+        atm_iv: Option<f64>,
+        target_t2: Option<f64>,
+    ) -> PyResult<RustContractSelectionResult> {
+        self.inner
+            .select_contract_at_ns_inner(
+                query_ns,
+                same_session_only,
+                max_staleness_minutes,
+                min_dte,
+                max_dte,
+                query_spot,
+                is_call_direction,
+                use_credit_spread,
+                force_debit_spread,
+                reject_credit_iv_below_min,
+                min_allowed_exp_ord,
+                dte_min,
+                dte_max,
+                delta_min,
+                delta_max,
+                min_option_open_interest,
+                max_option_spread_dollars,
+                max_option_spread_pct_of_mid,
+                credit_spread_max_leg_spread_dollars,
+                credit_spread_max_leg_spread_pct_of_mid,
+                credit_spread_put_short_delta_min,
+                credit_spread_put_short_delta_max,
+                spread_width_min_dollars,
+                spread_width_max_dollars,
+                min_credit_dollars,
+                min_credit_to_width_ratio,
+                option_tick_size,
+                entry_limit_mid_offset,
+                contract_multiplier,
+                high_iv_rank_threshold,
+                high_vix_spread_threshold,
+                high_atm_iv_spread_threshold,
+                allow_high_iv_call_debit_spread,
+                allow_high_iv_put_debit_spread,
+                debit_spread_max_leg_spread_dollars,
+                enforce_debit_spread_delta_band,
+                debit_spread_fallback_to_long_option,
+                debit_spread_long_delta_min,
+                debit_spread_long_delta_max,
+                debit_spread_short_delta_min,
+                debit_spread_short_delta_max,
+                min_contract_iv_put,
+                vix_value,
+                entry_iv_rank,
+                atm_iv,
+                target_t2,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (
+        query_ns,
+        same_session_only,
+        max_staleness_minutes,
+        min_dte,
+        max_dte,
+        target_exp_ord,
+        target_is_call,
+        long_strike,
+        entry_fill_price,
+        min_width,
+        max_width,
+        min_open_interest,
+        max_spread_dollars,
+        max_spread_pct_of_mid,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_runner_lock_short_at_ns(
+        &self,
+        query_ns: i64,
+        same_session_only: bool,
+        max_staleness_minutes: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        target_exp_ord: i32,
+        target_is_call: bool,
+        long_strike: f64,
+        entry_fill_price: f64,
+        min_width: f64,
+        max_width: f64,
+        min_open_interest: i32,
+        max_spread_dollars: f64,
+        max_spread_pct_of_mid: f64,
+    ) -> Option<(f64, f64, f64)> {
+        self.inner.find_runner_lock_short_at_ns(
+            query_ns,
+            same_session_only,
+            max_staleness_minutes,
+            min_dte,
+            max_dte,
+            target_exp_ord,
+            target_is_call,
+            long_strike,
+            entry_fill_price,
+            min_width,
+            max_width,
+            min_open_interest,
+            max_spread_dollars,
+            max_spread_pct_of_mid,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1643,30 +1990,32 @@ mod tests {
         )
         .expect("valid");
         RustCsrChainStore {
-            ts_ns: TypedArray::Owned(vec![ts]),
-            indptr: TypedArray::Owned(vec![0, 3]),
-            snap_spot: TypedArray::Owned(vec![500.0]),
-            exp_ord: TypedArray::Owned(exp_ord),
-            is_call: TypedArray::Owned(is_call),
-            strike: TypedArray::Owned(strike),
-            bid: TypedArray::Owned(bid),
-            ask: TypedArray::Owned(ask),
-            mid: TypedArray::Owned(mid),
-            iv: TypedArray::Owned(iv),
-            gamma: TypedArray::Owned(gamma),
-            open_interest: TypedArray::Owned(oi),
-            custom_dte_calendar: None,
-            custom_dte_trading: None,
-            delta: None,
-            exp_strike_sorted: sorted,
+            inner: Arc::new(CsrChainInner {
+                ts_ns: TypedArray::Owned(vec![ts]),
+                indptr: TypedArray::Owned(vec![0, 3]),
+                snap_spot: TypedArray::Owned(vec![500.0]),
+                exp_ord: TypedArray::Owned(exp_ord),
+                is_call: TypedArray::Owned(is_call),
+                strike: TypedArray::Owned(strike),
+                bid: TypedArray::Owned(bid),
+                ask: TypedArray::Owned(ask),
+                mid: TypedArray::Owned(mid),
+                iv: TypedArray::Owned(iv),
+                gamma: TypedArray::Owned(gamma),
+                open_interest: TypedArray::Owned(oi),
+                custom_dte_calendar: None,
+                custom_dte_trading: None,
+                delta: None,
+                exp_strike_sorted: sorted,
+            }),
         }
     }
 
     #[test]
     fn test_store_mark_em_gex_and_iv_term() {
         let store = make_test_store();
-        let ts = store.ts_ns.as_slice()[0];
-        let exp1 = store.exp_ord.as_slice()[0];
+        let ts = store.inner.ts_ns.as_slice()[0];
+        let exp1 = store.inner.exp_ord.as_slice()[0];
 
         let (has, em_iv, straddle) =
             store.extract_em_inputs_at_ns(ts, true, None, 0, 14, 500.0, 0.30);
@@ -1727,11 +2076,11 @@ mod tests {
     #[test]
     fn test_store_non_finite_and_ulp_stalled_guards() {
         let mut store = make_test_store();
-        let ts = store.ts_ns.as_slice()[0];
+        let ts = store.inner.ts_ns.as_slice()[0];
 
         // Non-finite snap_spot falls back to valid query_spot.
         for bad_snap in [f64::INFINITY, f64::NAN] {
-            store.snap_spot = TypedArray::Owned(vec![bad_snap]);
+            Arc::get_mut(&mut store.inner).unwrap().snap_spot = TypedArray::Owned(vec![bad_snap]);
             let gex = store.compute_gex_at_ns(
                 ts, true, None, 0, 14, 500.0, 0, 7, 1, 1.0, 0.05, 0.5, 0.045, 0.0, 0.5, None,
                 20.0, 16.0,
@@ -1759,7 +2108,7 @@ mod tests {
         }
 
         // Non-finite gamma_flip_grid_step returns VIX proxy cleanly.
-        store.snap_spot = TypedArray::Owned(vec![500.0]);
+        Arc::get_mut(&mut store.inner).unwrap().snap_spot = TypedArray::Owned(vec![500.0]);
         for bad_step in [f64::INFINITY, f64::NAN, 0.0, -0.5] {
             let gex = store.compute_gex_at_ns(
                 ts, true, None, 0, 14, 500.0, 0, 7, 1, 1.0, 0.05, bad_step, 0.045, 0.0, 0.5,
@@ -1770,7 +2119,7 @@ mod tests {
         }
 
         // ULP-stalled spot = 1e18 with step = 0.5 terminates cleanly.
-        store.snap_spot = TypedArray::Owned(vec![1e18]);
+        Arc::get_mut(&mut store.inner).unwrap().snap_spot = TypedArray::Owned(vec![1e18]);
         let gex_huge = store.compute_gex_at_ns(
             ts, true, None, 0, 14, 1e18, 0, 7, 1, 1.0, 0.05, 0.5, 0.045, 0.0, 0.5, None, 20.0,
             16.0,
@@ -1789,8 +2138,8 @@ mod tests {
     #[test]
     fn test_store_window_selection_and_runner_lock() {
         let mut store = make_test_store();
-        let ts = store.ts_ns.as_slice()[0];
-        let exp1 = store.exp_ord.as_slice()[0];
+        let ts = store.inner.ts_ns.as_slice()[0];
+        let exp1 = store.inner.exp_ord.as_slice()[0];
         let ts_miss = ts + 60_000_000_000;
 
         // has_delta false -> select_contract_at_ns errors cleanly
@@ -1804,7 +2153,7 @@ mod tests {
         assert!(err.is_err());
 
         // Populate delta and select long call
-        store.delta = Some(TypedArray::Owned(vec![0.48, -0.52, 0.50]));
+        Arc::get_mut(&mut store.inner).unwrap().delta = Some(TypedArray::Owned(vec![0.48, -0.52, 0.50]));
         assert!(store.has_delta());
         let sel = store
             .select_contract_at_ns(
@@ -1885,7 +2234,7 @@ mod tests {
         assert!((rl.2 - 0.24).abs() < 1e-12);
 
         // reject_credit_iv_below_min short-circuits even without delta
-        store.delta = None;
+        Arc::get_mut(&mut store.inner).unwrap().delta = None;
         let rej = store
             .select_contract_at_ns(
                 ts, true, None, 0, 14, 500.0, true, false, false, true, None, 1, 5, 0.35, 0.55,

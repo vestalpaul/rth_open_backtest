@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from rth_backtest._rust_bridge import run_short_dte_wfa_grid_fast
 from rth_backtest.analytics import (
     PortfolioConfig,
     PortfolioResult,
@@ -31,10 +32,18 @@ from rth_backtest.strategies.institutional_short_dte.config import (
 from rth_backtest.strategies.institutional_short_dte.runner import (
     InstitutionalBacktestResult,
     InstitutionalShortDteRunner,
+    _build_rust_short_dte_universe,
+    _date_to_ymd,
     _normalize_et_df,
+    _serialize_config_for_rust,
     _truncate_df_end_date,
+    can_use_rust_short_dte_kernel,
+    reconstruct_short_dte_result_from_rust,
 )
 from rth_backtest.strategies.institutional_short_dte.telemetry import TradeTelemetryRecord
+
+_ORIG_INSTITUTIONAL_RUNNER = InstitutionalShortDteRunner
+_ORIG_INSTITUTIONAL_RUNNER_RUN = InstitutionalShortDteRunner.run
 
 
 @dataclass(frozen=True)
@@ -2758,6 +2767,7 @@ def evaluate_candidates_by_quarter(
     validated_workers = _validate_workers(workers)
     cand_tuple = validate_unique_candidates(candidates)
     q_tuple = validate_disjoint_quarters(quarters)
+    cand_jsons = [_serialize_config_for_rust(c.config) for c in cand_tuple]
 
     norm_bars_5m = {sym: _normalize_et_df(df) for sym, df in bars_5m_by_symbol.items()}
     norm_bars_1m = (
@@ -2769,17 +2779,114 @@ def evaluate_candidates_by_quarter(
     norm_tick_1m = _normalize_et_df(tick_1m) if tick_1m is not None else None
     norm_breadth_5m = _normalize_et_df(breadth_5m) if breadth_5m is not None else None
 
+    all_syms = tuple(
+        s
+        for s in dict.fromkeys(
+            [
+                *(
+                    sym.strip().upper()
+                    for cand in cand_tuple
+                    for sym in cand.config.primary_symbols
+                    if sym and sym.strip()
+                ),
+                *(
+                    cand.config.layer2.confirmation_symbol.strip().upper()
+                    for cand in cand_tuple
+                    if cand.config.layer2.confirmation_symbol
+                ),
+                "SPY",
+                "QQQ",
+                *(sym.strip().upper() for sym in norm_bars_5m if sym and sym.strip()),
+            ]
+        )
+        if s
+    )
+
+    by_key: dict[tuple[str, str], QuarterCandidateEval] = {}
+    if (
+        InstitutionalShortDteRunner is _ORIG_INSTITUTIONAL_RUNNER
+        and InstitutionalShortDteRunner.run is _ORIG_INSTITUTIONAL_RUNNER_RUN
+    ):
+        temp_hist_port: HistoricalChainFileAdapter | None = None
+        rust_port: OptionChainPort | None = chain_port
+        if chain_port is None and chain_dir is not None:
+            temp_hist_port = HistoricalChainFileAdapter(Path(chain_dir))
+            rust_port = temp_hist_port
+        try:
+            if can_use_rust_short_dte_kernel(rust_port, all_syms):
+                universe = _build_rust_short_dte_universe(
+                    norm_bars_5m,
+                    norm_bars_1m,
+                    norm_vix_5m,
+                    norm_tick_1m,
+                    norm_breadth_5m,
+                    rust_port,
+                    all_syms,
+                )
+                if universe is not None:
+                    quarter_tuples = [
+                        (
+                            q.name,
+                            _date_to_ymd(date.fromisoformat(q.start_date)),
+                            _date_to_ymd(date.fromisoformat(q.end_date)),
+                        )
+                        for q in q_tuple
+                    ]
+                    try:
+                        cells = run_short_dte_wfa_grid_fast(
+                            universe,
+                            quarter_tuples,
+                            cand_jsons,
+                            workers=validated_workers,
+                        )
+                    finally:
+                        del universe
+                    q_by_name = {q.name: q for q in q_tuple}
+                    total_cells = len(cells)
+                    for done_idx, (q_name, cand_idx, sim_out) in enumerate(cells, start=1):
+                        cand = cand_tuple[cand_idx]
+                        q = q_by_name[q_name]
+                        if show_progress:
+                            print(
+                                f"[wfa-short-dte] ({done_idx}/{total_cells}) {cand.candidate_id} | "
+                                f"{q.name} ({q.start_date}..{q.end_date})"
+                            )
+                        res = reconstruct_short_dte_result_from_rust(sim_out, cand.config)
+                        sess_dates = (
+                            [str(d) for d in res.portfolio.equity_curve["session_date"].tolist()]
+                            if not res.portfolio.equity_curve.empty
+                            else []
+                        )
+                        one_lot = compute_one_lot_metrics(
+                            res.portfolio.trades,
+                            sess_dates,
+                            cand.config.account_equity,
+                        )
+                        by_key[(cand.candidate_id, q.name)] = QuarterCandidateEval(
+                            candidate_id=cand.candidate_id,
+                            complexity_rank=cand.complexity_rank,
+                            quarter=q,
+                            result=res,
+                            one_lot_metrics=one_lot,
+                        )
+                    return {
+                        (cand.candidate_id, q.name): by_key[(cand.candidate_id, q.name)]
+                        for cand in cand_tuple
+                        for q in q_tuple
+                    }
+        finally:
+            if isinstance(rust_port, HistoricalChainFileAdapter):
+                rust_port.clear_materialized_cache()
+            if temp_hist_port is not None:
+                for _st in temp_hist_port._store_cache.values():
+                    _st.close_rust_store()
+                temp_hist_port._store_cache.clear()
+                del temp_hist_port
+                gc.collect()
+
     use_parallel = validated_workers > 1 and len(q_tuple) > 1
     chain_spec: tuple[Path, float | None, float, bool, bool] | None = None
     if use_parallel:
-        all_syms = tuple(
-            dict.fromkeys(
-                sym.strip().upper()
-                for cand in cand_tuple
-                for sym in cand.config.primary_symbols
-                if sym and sym.strip()
-            )
-        )
         if isinstance(chain_port, HistoricalChainFileAdapter):
             for sym in all_syms:
                 chain_port._get_store(sym)
@@ -2811,7 +2918,6 @@ def evaluate_candidates_by_quarter(
             # Custom non-file chain_port cannot be pickled across spawned workers.
             use_parallel = False
 
-    by_key: dict[tuple[str, str], QuarterCandidateEval] = {}
     if use_parallel:
         max_w = min(validated_workers, len(q_tuple))
         futures = []

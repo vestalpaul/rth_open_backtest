@@ -8,8 +8,8 @@ use pyo3::prelude::*;
 use crate::bs_math::{bs_price_unchecked, norm_cdf, norm_pdf, py_isclose, round_4_key};
 use crate::dte::{
     add_trading_days_ord, calendar_years_to_expiry_impl, civil_from_unix_days,
-    count_weekdays_half_open, trading_days_to_expiry_impl,
-    utc_ns_to_et_date_ord, years_to_expiry_impl, ORDINAL_EPOCH_OFFSET,
+    count_weekdays_half_open, trading_days_to_expiry_impl, utc_ns_to_et_date_ord,
+    ORDINAL_EPOCH_OFFSET,
 };
 use crate::gex::{
     classify_vix_proxy, compute_gex_from_active, compute_iv_term_ratio_from_rows, GexActiveRow,
@@ -33,13 +33,10 @@ fn has_valid_quote(bid: f64, ask: f64, mid: f64) -> bool {
         && ask >= bid
 }
 
-/// Standard US equity option strike increment ($0.50/$1/$2.50/$5).
 #[inline]
-pub fn strike_increment(spot: f64) -> PyResult<f64> {
+fn strike_increment_inner(spot: f64) -> Result<f64, String> {
     if spot <= 0.0 || !spot.is_finite() {
-        return Err(PyValueError::new_err(format!(
-            "spot must be finite and > 0, got {spot}"
-        )));
+        return Err(format!("spot must be finite and > 0, got {spot}"));
     }
     if spot < 25.0 {
         Ok(0.50)
@@ -50,6 +47,12 @@ pub fn strike_increment(spot: f64) -> PyResult<f64> {
     } else {
         Ok(5.00)
     }
+}
+
+/// Standard US equity option strike increment ($0.50/$1/$2.50/$5).
+#[inline]
+pub fn strike_increment(spot: f64) -> PyResult<f64> {
+    strike_increment_inner(spot).map_err(PyValueError::new_err)
 }
 
 /// Round ``raw_strike`` to the nearest ``step`` increment matching ``pricing.round_strike``.
@@ -149,13 +152,28 @@ fn synth_oi_and_vol(strike: f64, spot_price: f64) -> (i32, i32) {
 }
 
 #[inline]
-fn validate_spot(spot_price: f64) -> PyResult<()> {
+fn validate_spot_inner(spot_price: f64) -> Result<(), String> {
     if spot_price <= 0.0 || !spot_price.is_finite() {
-        return Err(PyValueError::new_err(format!(
+        return Err(format!(
             "spot_price must be finite and > 0, got {spot_price}"
-        )));
+        ));
     }
     Ok(())
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SyntheticChainSpec {
+    pub(crate) iv_rv_multiplier: f64,
+    pub(crate) risk_free_rate: f64,
+    pub(crate) dividend_yield: f64,
+    pub(crate) min_half_spread: f64,
+    pub(crate) spread_pct_of_mid: f64,
+    pub(crate) default_rv: f64,
+    pub(crate) min_iv: f64,
+    pub(crate) max_iv: f64,
+    pub(crate) dte_grid: [i32; 128],
+    pub(crate) dte_grid_len: usize,
+    pub(crate) num_strikes_each_side: i32,
 }
 
 #[pyclass(frozen, get_all)]
@@ -181,19 +199,22 @@ pub struct RustSyntheticChainColumns {
 
 #[pyclass(frozen)]
 pub struct RustSyntheticChainGenerator {
-    iv_rv_multiplier: f64,
-    risk_free_rate: f64,
-    dividend_yield: f64,
-    min_half_spread: f64,
-    spread_pct_of_mid: f64,
-    default_rv: f64,
-    min_iv: f64,
-    max_iv: f64,
-    dte_grid: Vec<i32>,
-    num_strikes_each_side: i32,
+    spec: SyntheticChainSpec,
 }
 
 impl RustSyntheticChainGenerator {
+    #[inline]
+    pub(crate) fn spec(&self) -> SyntheticChainSpec {
+        self.spec
+    }
+}
+
+impl SyntheticChainSpec {
+    #[inline]
+    pub(crate) fn dte_grid_slice(&self) -> &[i32] {
+        &self.dte_grid[..self.dte_grid_len]
+    }
+
     #[inline]
     fn resolve_iv(&self, causal_iv: Option<f64>) -> f64 {
         let rv = match causal_iv {
@@ -206,7 +227,7 @@ impl RustSyntheticChainGenerator {
     fn build_expirations(&self, base_ord: i32, min_dte: i32, max_dte: i32) -> Vec<i32> {
         let mut exps: Vec<i32> = Vec::new();
         let mut seen: HashSet<i32> = HashSet::new();
-        for &td in &self.dte_grid {
+        for &td in self.dte_grid_slice() {
             let exp_ord = add_trading_days_ord(base_ord, td);
             let cal_dte = exp_ord - base_ord;
             if min_dte <= cal_dte && cal_dte <= max_dte && seen.insert(exp_ord) {
@@ -226,8 +247,8 @@ impl RustSyntheticChainGenerator {
         spot_price: f64,
         iv: f64,
         exps: &[i32],
-    ) -> PyResult<(f64, f64, i64)> {
-        let step = strike_increment(spot_price)?;
+    ) -> Result<(f64, f64, i64), String> {
+        let step = strike_increment_inner(spot_price)?;
         let atm = round_strike_default(spot_price, step);
         let mut max_t = 0.0_f64;
         for &exp in exps {
@@ -348,128 +369,8 @@ impl RustSyntheticChainGenerator {
         (m, b, a, iv_use)
     }
 
-    fn build_full_leg_tuple(
-        &self,
-        sym: &str,
-        as_of_utc_ns: i64,
-        base_ord: i32,
-        spot_price: f64,
-        iv: f64,
-        exp_ord: i32,
-        is_call: bool,
-        strike: f64,
-    ) -> SyntheticLegTuple {
-        let dte_cal = exp_ord - base_ord;
-        let dte_trad = trading_days_to_expiry_impl(as_of_utc_ns, exp_ord);
-        let t_years = dte_trad / TRADING_DAYS_PER_YEAR;
-        let mid = bs_price_unchecked(
-            spot_price,
-            strike,
-            t_years,
-            self.risk_free_rate,
-            iv,
-            is_call,
-            self.dividend_yield,
-        );
-        let (delta, gamma, theta, vega) = bs_greeks_unchecked(
-            spot_price,
-            strike,
-            t_years,
-            self.risk_free_rate,
-            iv,
-            is_call,
-            self.dividend_yield,
-        );
-        let half_sp = self.min_half_spread.max(self.spread_pct_of_mid * mid);
-        let bid = 0.0_f64.max(mid - half_sp);
-        let ask = mid + half_sp;
-        let (oi, vol) = synth_oi_and_vol(strike, spot_price);
-        let occ = format_occ_symbol(sym, exp_ord, is_call, strike);
-        SyntheticLegTuple(
-            exp_ord, dte_cal, dte_trad, is_call, strike, bid, ask, mid, iv, delta, gamma, theta,
-            vega, oi, vol, occ,
-        )
-    }
-}
-
-#[pymethods]
-impl RustSyntheticChainGenerator {
-    #[new]
-    #[pyo3(signature = (
-        iv_rv_multiplier,
-        risk_free_rate,
-        dividend_yield,
-        min_half_spread,
-        spread_pct_of_mid,
-        default_rv,
-        min_iv,
-        max_iv,
-        dte_grid,
-        num_strikes_each_side,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        iv_rv_multiplier: f64,
-        risk_free_rate: f64,
-        dividend_yield: f64,
-        min_half_spread: f64,
-        spread_pct_of_mid: f64,
-        default_rv: f64,
-        min_iv: f64,
-        max_iv: f64,
-        dte_grid: Vec<i32>,
-        num_strikes_each_side: i32,
-    ) -> PyResult<Self> {
-        if !iv_rv_multiplier.is_finite() || iv_rv_multiplier <= 0.0 {
-            return Err(PyValueError::new_err("iv_rv_multiplier must be finite and > 0"));
-        }
-        if !min_half_spread.is_finite() || min_half_spread < 0.0 {
-            return Err(PyValueError::new_err("min_half_spread must be finite and >= 0"));
-        }
-        if !spread_pct_of_mid.is_finite() || spread_pct_of_mid < 0.0 {
-            return Err(PyValueError::new_err("spread_pct_of_mid must be finite and >= 0"));
-        }
-        if num_strikes_each_side < 1 {
-            return Err(PyValueError::new_err("num_strikes_each_side must be >= 1"));
-        }
-        let mut grid: Vec<i32> = dte_grid.into_iter().filter(|&d| d >= 0).collect();
-        grid.sort_unstable();
-        grid.dedup();
-        Ok(Self {
-            iv_rv_multiplier,
-            risk_free_rate,
-            dividend_yield,
-            min_half_spread,
-            spread_pct_of_mid,
-            default_rv,
-            min_iv,
-            max_iv,
-            dte_grid: grid,
-            num_strikes_each_side,
-        })
-    }
-
-    #[pyo3(signature = (
-        as_of_utc_ns,
-        spot_price,
-        causal_iv,
-        min_dte,
-        max_dte,
-        gex_dte_min,
-        gex_dte_max,
-        gex_intraday_dte_max,
-        dealer_sign_convention,
-        gamma_flip_span_pct,
-        gamma_flip_grid_step,
-        risk_free_rate,
-        dividend_yield,
-        positive_gex_sizing_mult,
-        vix_value,
-        vix_negative_gex_threshold,
-        vix_positive_gex_threshold,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn compute_gex_at_ns(
+    pub(crate) fn compute_gex_at_ns(
         &self,
         as_of_utc_ns: i64,
         spot_price: f64,
@@ -488,8 +389,8 @@ impl RustSyntheticChainGenerator {
         vix_value: Option<f64>,
         vix_negative_gex_threshold: f64,
         vix_positive_gex_threshold: f64,
-    ) -> PyResult<RustGexResult> {
-        validate_spot(spot_price)?;
+    ) -> Result<RustGexResult, String> {
+        validate_spot_inner(spot_price)?;
         let params = GexParams {
             gex_intraday_dte_max,
             dealer_sign_convention,
@@ -555,8 +456,7 @@ impl RustSyntheticChainGenerator {
         ))
     }
 
-    #[pyo3(signature = (as_of_utc_ns, spot_price, causal_iv, fallback_iv, min_dte, max_dte))]
-    pub fn extract_em_inputs_at_ns(
+    pub(crate) fn extract_em_inputs_at_ns(
         &self,
         as_of_utc_ns: i64,
         spot_price: f64,
@@ -564,8 +464,8 @@ impl RustSyntheticChainGenerator {
         fallback_iv: f64,
         min_dte: i32,
         max_dte: i32,
-    ) -> PyResult<(bool, f64, Option<f64>)> {
-        validate_spot(spot_price)?;
+    ) -> Result<(bool, f64, Option<f64>), String> {
+        validate_spot_inner(spot_price)?;
         let base_ord = utc_ns_to_et_date_ord(as_of_utc_ns);
         let exps = self.build_expirations(base_ord, min_dte, max_dte);
         if exps.is_empty() {
@@ -579,7 +479,7 @@ impl RustSyntheticChainGenerator {
         }
 
         let mut min_one_dte_exp: Option<i32> = None;
-        let mut valid_rows: Vec<(i32, i32, bool, f64, f64)> = Vec::new(); // (exp_ord, t_dte, is_call, strike, mid)
+        let mut valid_rows: Vec<(i32, i32, bool, f64, f64)> = Vec::new();
 
         for &exp_ord in &exps {
             let t_dte = if exp_ord <= base_ord {
@@ -708,16 +608,15 @@ impl RustSyntheticChainGenerator {
         Ok((true, resolved_iv, straddle_mid_opt))
     }
 
-    #[pyo3(signature = (as_of_utc_ns, spot_price, causal_iv, min_dte, max_dte))]
-    pub fn compute_iv_term_ratio_at_ns(
+    pub(crate) fn compute_iv_term_ratio_at_ns(
         &self,
         as_of_utc_ns: i64,
         spot_price: f64,
         causal_iv: Option<f64>,
         min_dte: i32,
         max_dte: i32,
-    ) -> PyResult<Option<f64>> {
-        validate_spot(spot_price)?;
+    ) -> Result<Option<f64>, String> {
+        validate_spot_inner(spot_price)?;
         let base_ord = utc_ns_to_et_date_ord(as_of_utc_ns);
         let exps = self.build_expirations(base_ord, min_dte, max_dte);
         if exps.is_empty() {
@@ -778,20 +677,8 @@ impl RustSyntheticChainGenerator {
         Ok(compute_iv_term_ratio_from_rows(&rows, spot_price))
     }
 
-    /// Direct O(1) synthetic BS mark matching ``_mark_position_at`` with ``chain=None``
-    /// on ``CausalSyntheticChainAdapter``. Returns ``(mark_mid, mark_bid_or_ask, mark_iv)``.
-    #[pyo3(signature = (
-        as_of_utc_ns,
-        is_call,
-        exp_ord,
-        long_strike,
-        short_strike,
-        is_credit_spread,
-        spot_price,
-        causal_iv,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn mark_position_at_ns(
+    pub(crate) fn mark_position_at_ns(
         &self,
         as_of_utc_ns: i64,
         is_call: bool,
@@ -801,9 +688,9 @@ impl RustSyntheticChainGenerator {
         is_credit_spread: bool,
         spot_price: f64,
         causal_iv: Option<f64>,
-    ) -> PyResult<(f64, f64, f64)> {
-        validate_spot(spot_price)?;
-        let t_rem = years_to_expiry_impl(as_of_utc_ns, exp_ord, TRADING_DAYS_PER_YEAR)?;
+    ) -> Result<(f64, f64, f64), String> {
+        validate_spot_inner(spot_price)?;
+        let t_rem = trading_days_to_expiry_impl(as_of_utc_ns, exp_ord) / TRADING_DAYS_PER_YEAR;
         let iv = self.resolve_iv(causal_iv);
         let (long_mid, long_bid, _, long_iv) = Self::reprice_leg_with_params(
             spot_price,
@@ -842,35 +729,24 @@ impl RustSyntheticChainGenerator {
         }
     }
 
-    /// Batch O(1) synthetic BS marks over 1m window timestamps and adverse spots.
-    #[pyo3(signature = (
-        close_ns_vec,
-        adverse_spots,
-        is_call,
-        exp_ord,
-        long_strike,
-        short_strike,
-        is_credit_spread,
-        causal_iv,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn mark_position_1m_window_at_ns(
+    pub(crate) fn mark_position_1m_window_at_ns(
         &self,
-        close_ns_vec: Vec<i64>,
-        adverse_spots: Vec<f64>,
+        close_ns_vec: &[i64],
+        adverse_spots: &[f64],
         is_call: bool,
         exp_ord: i32,
         long_strike: f64,
         short_strike: Option<f64>,
         is_credit_spread: bool,
         causal_iv: Option<f64>,
-    ) -> PyResult<Vec<(usize, f64, f64, f64)>> {
+    ) -> Result<Vec<(usize, f64, f64, f64)>, String> {
         if close_ns_vec.len() != adverse_spots.len() {
-            return Err(PyValueError::new_err(format!(
+            return Err(format!(
                 "close_ns_vec length {} != adverse_spots length {}",
                 close_ns_vec.len(),
                 adverse_spots.len()
-            )));
+            ));
         }
         let mut out = Vec::with_capacity(close_ns_vec.len());
         for (k, (&ts_ns, &spot_px)) in close_ns_vec.iter().zip(adverse_spots.iter()).enumerate() {
@@ -889,31 +765,8 @@ impl RustSyntheticChainGenerator {
         Ok(out)
     }
 
-    /// Direct O(1) parity with ``pos_chain = adapter.get_chain(...)`` +
-    /// ``_mark_position_quotes(pos, pos_chain, ...)``.
-    /// Returns ``(mark_mid, mark_bid_or_ask, mark_iv, long_valid, long_raw_iv,
-    /// long_half_spread, short_valid, short_raw_iv, short_half_spread)``.
-    #[pyo3(signature = (
-        as_of_utc_ns,
-        min_dte,
-        max_dte,
-        is_call,
-        exp_ord,
-        long_strike,
-        short_strike,
-        is_credit_spread,
-        spot_price,
-        causal_iv,
-        entry_iv,
-        short_entry_iv,
-        fallback_risk_free_rate,
-        fallback_dividend_yield,
-        fallback_min_half_spread,
-        fallback_spread_pct_of_mid,
-        use_calendar_time,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn mark_position_chain_at_ns(
+    pub(crate) fn mark_position_chain_at_ns(
         &self,
         as_of_utc_ns: i64,
         min_dte: i32,
@@ -932,12 +785,12 @@ impl RustSyntheticChainGenerator {
         fallback_min_half_spread: f64,
         fallback_spread_pct_of_mid: f64,
         use_calendar_time: bool,
-    ) -> PyResult<(f64, f64, f64, bool, f64, f64, bool, f64, f64)> {
-        validate_spot(spot_price)?;
+    ) -> Result<(f64, f64, f64, bool, f64, f64, bool, f64, f64), String> {
+        validate_spot_inner(spot_price)?;
         let t_rem = if use_calendar_time {
             calendar_years_to_expiry_impl(as_of_utc_ns, exp_ord)
         } else {
-            years_to_expiry_impl(as_of_utc_ns, exp_ord, TRADING_DAYS_PER_YEAR)?
+            trading_days_to_expiry_impl(as_of_utc_ns, exp_ord) / TRADING_DAYS_PER_YEAR
         };
 
         let base_ord = utc_ns_to_et_date_ord(as_of_utc_ns);
@@ -1072,56 +925,8 @@ impl RustSyntheticChainGenerator {
         }
     }
 
-    #[pyo3(signature = (
-        underlying,
-        as_of_utc_ns,
-        spot_price,
-        causal_iv,
-        min_dte,
-        max_dte,
-        is_call_direction,
-        use_credit_spread,
-        force_debit_spread,
-        reject_credit_iv_below_min,
-        min_allowed_exp_ord,
-        dte_min,
-        dte_max,
-        delta_min,
-        delta_max,
-        min_option_open_interest,
-        max_option_spread_dollars,
-        max_option_spread_pct_of_mid,
-        credit_spread_max_leg_spread_dollars,
-        credit_spread_max_leg_spread_pct_of_mid,
-        credit_spread_put_short_delta_min,
-        credit_spread_put_short_delta_max,
-        spread_width_min_dollars,
-        spread_width_max_dollars,
-        min_credit_dollars,
-        min_credit_to_width_ratio,
-        option_tick_size,
-        entry_limit_mid_offset,
-        contract_multiplier,
-        high_iv_rank_threshold,
-        high_vix_spread_threshold,
-        high_atm_iv_spread_threshold,
-        allow_high_iv_call_debit_spread,
-        allow_high_iv_put_debit_spread,
-        debit_spread_max_leg_spread_dollars,
-        enforce_debit_spread_delta_band,
-        debit_spread_fallback_to_long_option,
-        debit_spread_long_delta_min,
-        debit_spread_long_delta_max,
-        debit_spread_short_delta_min,
-        debit_spread_short_delta_max,
-        min_contract_iv_put,
-        vix_value,
-        entry_iv_rank,
-        atm_iv,
-        target_t2,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn select_contract_at_ns(
+    pub(crate) fn select_contract_at_ns(
         &self,
         underlying: &str,
         as_of_utc_ns: i64,
@@ -1169,7 +974,7 @@ impl RustSyntheticChainGenerator {
         entry_iv_rank: Option<f64>,
         atm_iv: Option<f64>,
         target_t2: Option<f64>,
-    ) -> PyResult<RustContractSelectionResult> {
+    ) -> Result<RustContractSelectionResult, String> {
         if reject_credit_iv_below_min {
             return Ok(RustContractSelectionResult::rejected(
                 Some(as_of_utc_ns),
@@ -1177,7 +982,7 @@ impl RustSyntheticChainGenerator {
                 "CREDIT_IV_BELOW_MIN",
             ));
         }
-        validate_spot(spot_price)?;
+        validate_spot_inner(spot_price)?;
         let base_ord = utc_ns_to_et_date_ord(as_of_utc_ns);
         let exps = self.build_expirations(base_ord, min_dte, max_dte);
         if exps.is_empty() {
@@ -1319,24 +1124,8 @@ impl RustSyntheticChainGenerator {
         Ok(res)
     }
 
-    #[pyo3(signature = (
-        as_of_utc_ns,
-        spot_price,
-        causal_iv,
-        min_dte,
-        max_dte,
-        target_exp_ord,
-        target_is_call,
-        long_strike,
-        entry_fill_price,
-        min_width,
-        max_width,
-        min_open_interest,
-        max_spread_dollars,
-        max_spread_pct_of_mid,
-    ))]
     #[allow(clippy::too_many_arguments)]
-    pub fn find_runner_lock_short_at_ns(
+    pub(crate) fn find_runner_lock_short_at_ns(
         &self,
         as_of_utc_ns: i64,
         spot_price: f64,
@@ -1352,8 +1141,8 @@ impl RustSyntheticChainGenerator {
         min_open_interest: i32,
         max_spread_dollars: f64,
         max_spread_pct_of_mid: f64,
-    ) -> PyResult<Option<(f64, f64, f64)>> {
-        validate_spot(spot_price)?;
+    ) -> Result<Option<(f64, f64, f64)>, String> {
+        validate_spot_inner(spot_price)?;
         let base_ord = utc_ns_to_et_date_ord(as_of_utc_ns);
         let exps = self.build_expirations(base_ord, min_dte, max_dte);
         if !exps.contains(&target_exp_ord) {
@@ -1374,7 +1163,7 @@ impl RustSyntheticChainGenerator {
         let off_hi = (((k_hi - atm) / step).ceil() as i64 + 1).min(n_side);
 
         let mut seen_k: Vec<f64> = Vec::new();
-        let mut best: Option<(f64, f64, f64, f64)> = None; // (strike, bid, iv, neg_dist)
+        let mut best: Option<(f64, f64, f64, f64)> = None;
         for offset in off_lo..=off_hi {
             let raw = atm + (offset as f64) * step;
             if raw <= 0.0 {
@@ -1437,8 +1226,7 @@ impl RustSyntheticChainGenerator {
         Ok(best.map(|(s, b, v, _)| (s, b, v)))
     }
 
-    #[pyo3(signature = (underlying, as_of_utc_ns, spot_price, causal_iv, min_dte, max_dte))]
-    pub fn synthesize_columns_at_ns(
+    pub(crate) fn synthesize_columns_at_ns(
         &self,
         underlying: &str,
         as_of_utc_ns: i64,
@@ -1446,8 +1234,8 @@ impl RustSyntheticChainGenerator {
         causal_iv: Option<f64>,
         min_dte: i32,
         max_dte: i32,
-    ) -> PyResult<RustSyntheticChainColumns> {
-        validate_spot(spot_price)?;
+    ) -> Result<RustSyntheticChainColumns, String> {
+        validate_spot_inner(spot_price)?;
         let base_ord = utc_ns_to_et_date_ord(as_of_utc_ns);
         let exps = self.build_expirations(base_ord, min_dte, max_dte);
         if exps.is_empty() {
@@ -1559,6 +1347,579 @@ impl RustSyntheticChainGenerator {
             volume: c_vol,
             option_symbol: c_sym,
         })
+    }
+    fn build_full_leg_tuple(
+        &self,
+        sym: &str,
+        as_of_utc_ns: i64,
+        base_ord: i32,
+        spot_price: f64,
+        iv: f64,
+        exp_ord: i32,
+        is_call: bool,
+        strike: f64,
+    ) -> SyntheticLegTuple {
+        let dte_cal = exp_ord - base_ord;
+        let dte_trad = trading_days_to_expiry_impl(as_of_utc_ns, exp_ord);
+        let t_years = dte_trad / TRADING_DAYS_PER_YEAR;
+        let mid = bs_price_unchecked(
+            spot_price,
+            strike,
+            t_years,
+            self.risk_free_rate,
+            iv,
+            is_call,
+            self.dividend_yield,
+        );
+        let (delta, gamma, theta, vega) = bs_greeks_unchecked(
+            spot_price,
+            strike,
+            t_years,
+            self.risk_free_rate,
+            iv,
+            is_call,
+            self.dividend_yield,
+        );
+        let half_sp = self.min_half_spread.max(self.spread_pct_of_mid * mid);
+        let bid = 0.0_f64.max(mid - half_sp);
+        let ask = mid + half_sp;
+        let (oi, vol) = synth_oi_and_vol(strike, spot_price);
+        let occ = format_occ_symbol(sym, exp_ord, is_call, strike);
+        SyntheticLegTuple(
+            exp_ord, dte_cal, dte_trad, is_call, strike, bid, ask, mid, iv, delta, gamma, theta,
+            vega, oi, vol, occ,
+        )
+    }
+}
+
+#[pymethods]
+impl RustSyntheticChainGenerator {
+    #[new]
+    #[pyo3(signature = (
+        iv_rv_multiplier,
+        risk_free_rate,
+        dividend_yield,
+        min_half_spread,
+        spread_pct_of_mid,
+        default_rv,
+        min_iv,
+        max_iv,
+        dte_grid,
+        num_strikes_each_side,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        iv_rv_multiplier: f64,
+        risk_free_rate: f64,
+        dividend_yield: f64,
+        min_half_spread: f64,
+        spread_pct_of_mid: f64,
+        default_rv: f64,
+        min_iv: f64,
+        max_iv: f64,
+        dte_grid: Vec<i32>,
+        num_strikes_each_side: i32,
+    ) -> PyResult<Self> {
+        if !iv_rv_multiplier.is_finite() || iv_rv_multiplier <= 0.0 {
+            return Err(PyValueError::new_err("iv_rv_multiplier must be finite and > 0"));
+        }
+        if !min_half_spread.is_finite() || min_half_spread < 0.0 {
+            return Err(PyValueError::new_err("min_half_spread must be finite and >= 0"));
+        }
+        if !spread_pct_of_mid.is_finite() || spread_pct_of_mid < 0.0 {
+            return Err(PyValueError::new_err("spread_pct_of_mid must be finite and >= 0"));
+        }
+        if num_strikes_each_side < 1 {
+            return Err(PyValueError::new_err("num_strikes_each_side must be >= 1"));
+        }
+        let mut grid: Vec<i32> = dte_grid.into_iter().filter(|&d| d >= 0).collect();
+        grid.sort_unstable();
+        grid.dedup();
+        if grid.len() > 128 {
+            return Err(PyValueError::new_err(format!(
+                "dte_grid length {} exceeds maximum supported size 128",
+                grid.len()
+            )));
+        }
+        let mut dte_grid_arr = [0i32; 128];
+        for (idx, &v) in grid.iter().enumerate() {
+            dte_grid_arr[idx] = v;
+        }
+        Ok(Self {
+            spec: SyntheticChainSpec {
+                iv_rv_multiplier,
+                risk_free_rate,
+                dividend_yield,
+                min_half_spread,
+                spread_pct_of_mid,
+                default_rv,
+                min_iv,
+                max_iv,
+                dte_grid: dte_grid_arr,
+                dte_grid_len: grid.len(),
+                num_strikes_each_side,
+            },
+        })
+    }
+
+    #[pyo3(signature = (
+        as_of_utc_ns,
+        spot_price,
+        causal_iv,
+        min_dte,
+        max_dte,
+        gex_dte_min,
+        gex_dte_max,
+        gex_intraday_dte_max,
+        dealer_sign_convention,
+        gamma_flip_span_pct,
+        gamma_flip_grid_step,
+        risk_free_rate,
+        dividend_yield,
+        positive_gex_sizing_mult,
+        vix_value,
+        vix_negative_gex_threshold,
+        vix_positive_gex_threshold,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_gex_at_ns(
+        &self,
+        as_of_utc_ns: i64,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        gex_dte_min: i32,
+        gex_dte_max: i32,
+        gex_intraday_dte_max: i32,
+        dealer_sign_convention: f64,
+        gamma_flip_span_pct: f64,
+        gamma_flip_grid_step: f64,
+        risk_free_rate: f64,
+        dividend_yield: f64,
+        positive_gex_sizing_mult: f64,
+        vix_value: Option<f64>,
+        vix_negative_gex_threshold: f64,
+        vix_positive_gex_threshold: f64,
+    ) -> PyResult<RustGexResult> {
+        self.spec
+            .compute_gex_at_ns(
+                as_of_utc_ns,
+                spot_price,
+                causal_iv,
+                min_dte,
+                max_dte,
+                gex_dte_min,
+                gex_dte_max,
+                gex_intraday_dte_max,
+                dealer_sign_convention,
+                gamma_flip_span_pct,
+                gamma_flip_grid_step,
+                risk_free_rate,
+                dividend_yield,
+                positive_gex_sizing_mult,
+                vix_value,
+                vix_negative_gex_threshold,
+                vix_positive_gex_threshold,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (as_of_utc_ns, spot_price, causal_iv, fallback_iv, min_dte, max_dte))]
+    pub fn extract_em_inputs_at_ns(
+        &self,
+        as_of_utc_ns: i64,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+        fallback_iv: f64,
+        min_dte: i32,
+        max_dte: i32,
+    ) -> PyResult<(bool, f64, Option<f64>)> {
+        self.spec
+            .extract_em_inputs_at_ns(
+                as_of_utc_ns,
+                spot_price,
+                causal_iv,
+                fallback_iv,
+                min_dte,
+                max_dte,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (as_of_utc_ns, spot_price, causal_iv, min_dte, max_dte))]
+    pub fn compute_iv_term_ratio_at_ns(
+        &self,
+        as_of_utc_ns: i64,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+    ) -> PyResult<Option<f64>> {
+        self.spec
+            .compute_iv_term_ratio_at_ns(as_of_utc_ns, spot_price, causal_iv, min_dte, max_dte)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Direct O(1) synthetic BS mark matching ``_mark_position_at`` with ``chain=None``
+    /// on ``CausalSyntheticChainAdapter``. Returns ``(mark_mid, mark_bid_or_ask, mark_iv)``.
+    #[pyo3(signature = (
+        as_of_utc_ns,
+        is_call,
+        exp_ord,
+        long_strike,
+        short_strike,
+        is_credit_spread,
+        spot_price,
+        causal_iv,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_position_at_ns(
+        &self,
+        as_of_utc_ns: i64,
+        is_call: bool,
+        exp_ord: i32,
+        long_strike: f64,
+        short_strike: Option<f64>,
+        is_credit_spread: bool,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+    ) -> PyResult<(f64, f64, f64)> {
+        self.spec
+            .mark_position_at_ns(
+                as_of_utc_ns,
+                is_call,
+                exp_ord,
+                long_strike,
+                short_strike,
+                is_credit_spread,
+                spot_price,
+                causal_iv,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Batch O(1) synthetic BS marks over 1m window timestamps and adverse spots.
+    #[pyo3(signature = (
+        close_ns_vec,
+        adverse_spots,
+        is_call,
+        exp_ord,
+        long_strike,
+        short_strike,
+        is_credit_spread,
+        causal_iv,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_position_1m_window_at_ns(
+        &self,
+        close_ns_vec: Vec<i64>,
+        adverse_spots: Vec<f64>,
+        is_call: bool,
+        exp_ord: i32,
+        long_strike: f64,
+        short_strike: Option<f64>,
+        is_credit_spread: bool,
+        causal_iv: Option<f64>,
+    ) -> PyResult<Vec<(usize, f64, f64, f64)>> {
+        self.spec
+            .mark_position_1m_window_at_ns(
+                &close_ns_vec,
+                &adverse_spots,
+                is_call,
+                exp_ord,
+                long_strike,
+                short_strike,
+                is_credit_spread,
+                causal_iv,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Direct O(1) parity with ``pos_chain = adapter.get_chain(...)`` +
+    /// ``_mark_position_quotes(pos, pos_chain, ...)``.
+    /// Returns ``(mark_mid, mark_bid_or_ask, mark_iv, long_valid, long_raw_iv,
+    /// long_half_spread, short_valid, short_raw_iv, short_half_spread)``.
+    #[pyo3(signature = (
+        as_of_utc_ns,
+        min_dte,
+        max_dte,
+        is_call,
+        exp_ord,
+        long_strike,
+        short_strike,
+        is_credit_spread,
+        spot_price,
+        causal_iv,
+        entry_iv,
+        short_entry_iv,
+        fallback_risk_free_rate,
+        fallback_dividend_yield,
+        fallback_min_half_spread,
+        fallback_spread_pct_of_mid,
+        use_calendar_time,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_position_chain_at_ns(
+        &self,
+        as_of_utc_ns: i64,
+        min_dte: i32,
+        max_dte: i32,
+        is_call: bool,
+        exp_ord: i32,
+        long_strike: f64,
+        short_strike: Option<f64>,
+        is_credit_spread: bool,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+        entry_iv: f64,
+        short_entry_iv: Option<f64>,
+        fallback_risk_free_rate: f64,
+        fallback_dividend_yield: f64,
+        fallback_min_half_spread: f64,
+        fallback_spread_pct_of_mid: f64,
+        use_calendar_time: bool,
+    ) -> PyResult<(f64, f64, f64, bool, f64, f64, bool, f64, f64)> {
+        self.spec
+            .mark_position_chain_at_ns(
+                as_of_utc_ns,
+                min_dte,
+                max_dte,
+                is_call,
+                exp_ord,
+                long_strike,
+                short_strike,
+                is_credit_spread,
+                spot_price,
+                causal_iv,
+                entry_iv,
+                short_entry_iv,
+                fallback_risk_free_rate,
+                fallback_dividend_yield,
+                fallback_min_half_spread,
+                fallback_spread_pct_of_mid,
+                use_calendar_time,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (
+        underlying,
+        as_of_utc_ns,
+        spot_price,
+        causal_iv,
+        min_dte,
+        max_dte,
+        is_call_direction,
+        use_credit_spread,
+        force_debit_spread,
+        reject_credit_iv_below_min,
+        min_allowed_exp_ord,
+        dte_min,
+        dte_max,
+        delta_min,
+        delta_max,
+        min_option_open_interest,
+        max_option_spread_dollars,
+        max_option_spread_pct_of_mid,
+        credit_spread_max_leg_spread_dollars,
+        credit_spread_max_leg_spread_pct_of_mid,
+        credit_spread_put_short_delta_min,
+        credit_spread_put_short_delta_max,
+        spread_width_min_dollars,
+        spread_width_max_dollars,
+        min_credit_dollars,
+        min_credit_to_width_ratio,
+        option_tick_size,
+        entry_limit_mid_offset,
+        contract_multiplier,
+        high_iv_rank_threshold,
+        high_vix_spread_threshold,
+        high_atm_iv_spread_threshold,
+        allow_high_iv_call_debit_spread,
+        allow_high_iv_put_debit_spread,
+        debit_spread_max_leg_spread_dollars,
+        enforce_debit_spread_delta_band,
+        debit_spread_fallback_to_long_option,
+        debit_spread_long_delta_min,
+        debit_spread_long_delta_max,
+        debit_spread_short_delta_min,
+        debit_spread_short_delta_max,
+        min_contract_iv_put,
+        vix_value,
+        entry_iv_rank,
+        atm_iv,
+        target_t2,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_contract_at_ns(
+        &self,
+        underlying: &str,
+        as_of_utc_ns: i64,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        is_call_direction: bool,
+        use_credit_spread: bool,
+        force_debit_spread: bool,
+        reject_credit_iv_below_min: bool,
+        min_allowed_exp_ord: Option<i32>,
+        dte_min: i32,
+        dte_max: i32,
+        delta_min: f64,
+        delta_max: f64,
+        min_option_open_interest: i32,
+        max_option_spread_dollars: f64,
+        max_option_spread_pct_of_mid: f64,
+        credit_spread_max_leg_spread_dollars: f64,
+        credit_spread_max_leg_spread_pct_of_mid: f64,
+        credit_spread_put_short_delta_min: f64,
+        credit_spread_put_short_delta_max: f64,
+        spread_width_min_dollars: f64,
+        spread_width_max_dollars: f64,
+        min_credit_dollars: f64,
+        min_credit_to_width_ratio: f64,
+        option_tick_size: f64,
+        entry_limit_mid_offset: f64,
+        contract_multiplier: i32,
+        high_iv_rank_threshold: f64,
+        high_vix_spread_threshold: f64,
+        high_atm_iv_spread_threshold: Option<f64>,
+        allow_high_iv_call_debit_spread: bool,
+        allow_high_iv_put_debit_spread: bool,
+        debit_spread_max_leg_spread_dollars: Option<f64>,
+        enforce_debit_spread_delta_band: bool,
+        debit_spread_fallback_to_long_option: bool,
+        debit_spread_long_delta_min: f64,
+        debit_spread_long_delta_max: f64,
+        debit_spread_short_delta_min: f64,
+        debit_spread_short_delta_max: f64,
+        min_contract_iv_put: Option<f64>,
+        vix_value: Option<f64>,
+        entry_iv_rank: Option<f64>,
+        atm_iv: Option<f64>,
+        target_t2: Option<f64>,
+    ) -> PyResult<RustContractSelectionResult> {
+        self.spec
+            .select_contract_at_ns(
+                underlying,
+                as_of_utc_ns,
+                spot_price,
+                causal_iv,
+                min_dte,
+                max_dte,
+                is_call_direction,
+                use_credit_spread,
+                force_debit_spread,
+                reject_credit_iv_below_min,
+                min_allowed_exp_ord,
+                dte_min,
+                dte_max,
+                delta_min,
+                delta_max,
+                min_option_open_interest,
+                max_option_spread_dollars,
+                max_option_spread_pct_of_mid,
+                credit_spread_max_leg_spread_dollars,
+                credit_spread_max_leg_spread_pct_of_mid,
+                credit_spread_put_short_delta_min,
+                credit_spread_put_short_delta_max,
+                spread_width_min_dollars,
+                spread_width_max_dollars,
+                min_credit_dollars,
+                min_credit_to_width_ratio,
+                option_tick_size,
+                entry_limit_mid_offset,
+                contract_multiplier,
+                high_iv_rank_threshold,
+                high_vix_spread_threshold,
+                high_atm_iv_spread_threshold,
+                allow_high_iv_call_debit_spread,
+                allow_high_iv_put_debit_spread,
+                debit_spread_max_leg_spread_dollars,
+                enforce_debit_spread_delta_band,
+                debit_spread_fallback_to_long_option,
+                debit_spread_long_delta_min,
+                debit_spread_long_delta_max,
+                debit_spread_short_delta_min,
+                debit_spread_short_delta_max,
+                min_contract_iv_put,
+                vix_value,
+                entry_iv_rank,
+                atm_iv,
+                target_t2,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (
+        as_of_utc_ns,
+        spot_price,
+        causal_iv,
+        min_dte,
+        max_dte,
+        target_exp_ord,
+        target_is_call,
+        long_strike,
+        entry_fill_price,
+        min_width,
+        max_width,
+        min_open_interest,
+        max_spread_dollars,
+        max_spread_pct_of_mid,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_runner_lock_short_at_ns(
+        &self,
+        as_of_utc_ns: i64,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+        target_exp_ord: i32,
+        target_is_call: bool,
+        long_strike: f64,
+        entry_fill_price: f64,
+        min_width: f64,
+        max_width: f64,
+        min_open_interest: i32,
+        max_spread_dollars: f64,
+        max_spread_pct_of_mid: f64,
+    ) -> PyResult<Option<(f64, f64, f64)>> {
+        self.spec
+            .find_runner_lock_short_at_ns(
+                as_of_utc_ns,
+                spot_price,
+                causal_iv,
+                min_dte,
+                max_dte,
+                target_exp_ord,
+                target_is_call,
+                long_strike,
+                entry_fill_price,
+                min_width,
+                max_width,
+                min_open_interest,
+                max_spread_dollars,
+                max_spread_pct_of_mid,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (underlying, as_of_utc_ns, spot_price, causal_iv, min_dte, max_dte))]
+    pub fn synthesize_columns_at_ns(
+        &self,
+        underlying: &str,
+        as_of_utc_ns: i64,
+        spot_price: f64,
+        causal_iv: Option<f64>,
+        min_dte: i32,
+        max_dte: i32,
+    ) -> PyResult<RustSyntheticChainColumns> {
+        self.spec
+            .synthesize_columns_at_ns(underlying, as_of_utc_ns, spot_price, causal_iv, min_dte, max_dte)
+            .map_err(PyValueError::new_err)
     }
 }
 

@@ -137,6 +137,137 @@ EquitiesSimTradeTuple = tuple[
     str,
     float,
 ]
+ShortDteTradeTuple = tuple[
+    str,
+    str,
+    str,
+    int,
+    int,
+    int,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    int,
+    int,
+    int,
+    bool,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    int,
+    bool,
+    bool,
+    str,
+    float,
+    str,
+    str,
+    int,
+    int,
+    float,
+    float,
+    float,
+    float | None,
+    float,
+    float,
+    int,
+]
+ShortDteRejectedTuple = tuple[
+    str,
+    str,
+    str,
+    int,
+    int,
+    float,
+    float,
+    float,
+    float,
+    float,
+    str,
+]
+ShortDteTelemetryTuple = tuple[
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    bool,
+    str,
+    int,
+    str,
+    str,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    int,
+    float,
+    float,
+    float,
+    float,
+    float | None,
+    float,
+    float,
+    str,
+    float | None,
+]
+ShortDteSimOutputTuple = tuple[
+    list[ShortDteTradeTuple],
+    list[ShortDteRejectedTuple],
+    list[ShortDteTelemetryTuple],
+    list[tuple[int, float]],
+    list[int],
+    int,
+    str,
+]
+ShortDteWfaCellTuple = tuple[str, int, ShortDteSimOutputTuple]
+ShortDteOhlcvInputTuple = tuple[str, object, object, object, object, object, object, object]
+ShortDteVixInputTuple = tuple[object, object, object, object, object, object, object, bool]
+ShortDteTickInputTuple = tuple[object, object, object]
+ShortDteBreadthInputTuple = tuple[object, object, object, object, object, object, object]
+
+
+class RustShortDteUniverseProtocol(Protocol):
+    """Opaque typed handle for an immutable ``rth_rust_core.RustShortDteUniverse``."""
+
+
+class RustShortDteUniverseClassProtocol(Protocol):
+    """Typed constructor surface for ``rth_rust_core.RustShortDteUniverse``."""
+
+    def __call__(
+        self,
+        symbols_5m: list[ShortDteOhlcvInputTuple],
+        symbols_1m: list[ShortDteOhlcvInputTuple],
+        vix_5m: ShortDteVixInputTuple | None = None,
+        tick_1m: ShortDteTickInputTuple | None = None,
+        breadth_5m: ShortDteBreadthInputTuple | None = None,
+        chain_mode: str = "config_synthetic",
+        historical_chains: list[tuple[str, RustCsrChainStoreProtocol | None]] | None = None,
+        hist_max_staleness_minutes: float | None = None,
+        hist_min_valid_quote_ratio: float = 0.0,
+        hist_same_session_only: bool = True,
+        synthetic_chain: RustSyntheticChainGeneratorProtocol | None = None,
+    ) -> RustShortDteUniverseProtocol: ...
 
 
 class RustCalendarGateIndexProtocol(Protocol):
@@ -741,6 +872,25 @@ class RustCoreModuleProtocol(Protocol):
     @property
     def RustIncrementalVolumeProfile(self) -> RustIncrementalVolumeProfileClassProtocol: ...
 
+    @property
+    def RustShortDteUniverse(self) -> RustShortDteUniverseClassProtocol: ...
+
+    def run_short_dte_simulation_fast(
+        self,
+        universe: RustShortDteUniverseProtocol,
+        start_date_ymd: int | None = None,
+        end_date_ymd: int | None = None,
+        config_json: str = "{}",
+    ) -> ShortDteSimOutputTuple: ...
+
+    def run_short_dte_wfa_grid_fast(
+        self,
+        universe: RustShortDteUniverseProtocol,
+        quarters: list[tuple[str, int, int]],
+        candidate_configs_json: list[str],
+        workers: int | None = None,
+    ) -> list[ShortDteWfaCellTuple]: ...
+
     def compute_volume_profile_arrays(
         self,
         highs_buf: object,
@@ -1148,3 +1298,96 @@ def calendar_years_to_expiry(as_of_utc_ns: int, exp_ord: int) -> float:
 
     ts = cast(pd.Timestamp, pd.Timestamp(int(as_of_utc_ns), unit="ns", tz="UTC").tz_convert(ET_TZ))
     return py_calendar_years_to_expiry(ts, date.fromordinal(exp_ord))
+
+
+def build_short_dte_universe_fast(
+    symbols_5m: list[ShortDteOhlcvInputTuple],
+    symbols_1m: list[ShortDteOhlcvInputTuple],
+    *,
+    vix_5m: ShortDteVixInputTuple | None = None,
+    tick_1m: ShortDteTickInputTuple | None = None,
+    breadth_5m: ShortDteBreadthInputTuple | None = None,
+    chain_mode: Literal["historical", "synthetic", "config_synthetic"] = "config_synthetic",
+    historical_chains: list[tuple[str, RustCsrChainStoreProtocol | None]] | None = None,
+    hist_max_staleness_minutes: float | None = None,
+    hist_min_valid_quote_ratio: float = 0.0,
+    hist_same_session_only: bool = True,
+    synthetic_chain: RustSyntheticChainGeneratorProtocol | None = None,
+) -> RustShortDteUniverseProtocol | None:
+    """Construct an immutable Rust short-DTE universe when enabled, else return ``None``."""
+    core = get_rust_core()
+    if core is None:
+        return None
+    return core.RustShortDteUniverse(
+        symbols_5m,
+        symbols_1m,
+        vix_5m=vix_5m,
+        tick_1m=tick_1m,
+        breadth_5m=breadth_5m,
+        chain_mode=chain_mode,
+        historical_chains=historical_chains,
+        hist_max_staleness_minutes=hist_max_staleness_minutes,
+        hist_min_valid_quote_ratio=hist_min_valid_quote_ratio,
+        hist_same_session_only=hist_same_session_only,
+        synthetic_chain=synthetic_chain,
+    )
+
+
+def run_short_dte_simulation_fast(
+    universe: RustShortDteUniverseProtocol,
+    *,
+    start_date_ymd: int | None = None,
+    end_date_ymd: int | None = None,
+    config_json: str = "{}",
+) -> ShortDteSimOutputTuple:
+    """Execute the full Rust short-DTE simulation kernel against ``universe``."""
+    if start_date_ymd is not None and (
+        isinstance(start_date_ymd, bool) or not isinstance(start_date_ymd, int)
+    ):
+        raise ValueError(f"start_date_ymd must be an int or None, got {start_date_ymd!r}")
+    if end_date_ymd is not None and (
+        isinstance(end_date_ymd, bool) or not isinstance(end_date_ymd, int)
+    ):
+        raise ValueError(f"end_date_ymd must be an int or None, got {end_date_ymd!r}")
+    core = get_rust_core()
+    if core is None:
+        raise RuntimeError("rth_rust_core is disabled or unavailable")
+    return core.run_short_dte_simulation_fast(
+        universe,
+        start_date_ymd=start_date_ymd,
+        end_date_ymd=end_date_ymd,
+        config_json=config_json,
+    )
+
+
+def run_short_dte_wfa_grid_fast(
+    universe: RustShortDteUniverseProtocol,
+    quarters: list[tuple[str, int, int]],
+    candidate_configs_json: list[str],
+    *,
+    workers: int = 1,
+) -> list[ShortDteWfaCellTuple]:
+    """Execute a GIL-free Rayon WFA grid over ``(quarter, candidate)`` pairs."""
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"workers must be an int >= 1, got {workers!r}")
+    validated_quarters: list[tuple[str, int, int]] = []
+    for idx, item in enumerate(quarters):
+        if len(item) != 3:
+            raise ValueError(f"quarters[{idx}] must be a 3-tuple (name, start_ymd, end_ymd)")
+        q_name, s_ymd, e_ymd = item
+        if not isinstance(q_name, str):
+            raise ValueError(f"quarters[{idx}][0] must be a str, got {q_name!r}")
+        if isinstance(s_ymd, bool) or not isinstance(s_ymd, int):
+            raise ValueError(f"quarters[{idx}][1] must be an int, got {s_ymd!r}")
+        if isinstance(e_ymd, bool) or not isinstance(e_ymd, int):
+            raise ValueError(f"quarters[{idx}][2] must be an int, got {e_ymd!r}")
+        validated_quarters.append((q_name, s_ymd, e_ymd))
+    core = get_rust_core()
+    if core is None:
+        raise RuntimeError("rth_rust_core is disabled or unavailable")
+    return core.run_short_dte_wfa_grid_fast(
+        universe,
+        validated_quarters,
+        candidate_configs_json,
+        workers,
+    )

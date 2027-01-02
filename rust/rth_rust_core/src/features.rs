@@ -44,7 +44,7 @@ fn check_same_len(expected: usize, got: usize, name: &str) -> PyResult<()> {
     Ok(())
 }
 
-fn extract_et_bar_fields_impl(ts_ns: &[i64]) -> (Vec<i32>, Vec<i32>, Vec<u8>) {
+pub(crate) fn extract_et_bar_fields_impl(ts_ns: &[i64]) -> (Vec<i32>, Vec<i32>, Vec<u8>) {
     let n = ts_ns.len();
     let mut date_ords = Vec::with_capacity(n);
     let mut sec_of_day = Vec::with_capacity(n);
@@ -65,7 +65,7 @@ pub fn extract_et_bar_fields(ts_ns_buf: &Bound<'_, PyAny>) -> PyResult<(Vec<i32>
     Ok(extract_et_bar_fields_impl(ts.as_slice()))
 }
 
-fn compute_intraday_vwap_bands_impl(
+pub(crate) fn compute_intraday_vwap_bands_impl(
     ts_ns: &[i64],
     highs: &[f64],
     lows: &[f64],
@@ -148,7 +148,7 @@ pub fn compute_intraday_vwap_bands_fast(
     ))
 }
 
-fn compute_vix_intraday_vwap_impl(
+pub(crate) fn compute_vix_intraday_vwap_impl(
     ts_ns: &[i64],
     highs: &[f64],
     lows: &[f64],
@@ -242,7 +242,7 @@ pub fn compute_vix_intraday_vwap_fast(
     ))
 }
 
-fn compute_rvol_5m_impl(
+pub(crate) fn compute_rvol_5m_impl(
     ts_ns: &[i64],
     vols: &[f64],
     lookback_sessions: usize,
@@ -321,7 +321,7 @@ pub fn compute_rvol_5m_fast(
     ))
 }
 
-fn compute_causal_vpa_5m_impl(
+pub(crate) fn compute_causal_vpa_5m_impl(
     ts_ns: &[i64],
     opens: &[f64],
     highs: &[f64],
@@ -468,7 +468,7 @@ pub fn compute_causal_vpa_5m_fast(
     ))
 }
 
-fn compute_anchored_vwap_impl(
+pub(crate) fn compute_anchored_vwap_impl(
     ts_ns: &[i64],
     highs: &[f64],
     lows: &[f64],
@@ -528,7 +528,7 @@ pub fn compute_anchored_vwap_fast(
     ))
 }
 
-fn compute_rolling_multi_anchor_avwaps_impl(
+pub(crate) fn compute_rolling_multi_anchor_avwaps_impl(
     ts_ns: &[i64],
     opens: &[f64],
     highs: &[f64],
@@ -723,7 +723,7 @@ fn nan_min(a: f64, b: f64) -> f64 {
     }
 }
 
-fn preindex_session_liquidity_impl(
+pub(crate) fn preindex_session_liquidity_impl(
     ts_ns: &[i64],
     opens: &[f64],
     highs: &[f64],
@@ -1192,7 +1192,7 @@ pub fn compute_causal_daily_hv_fast(
     ))
 }
 
-fn compute_causal_daily_trend_impl(
+pub(crate) fn compute_causal_daily_trend_impl(
     ts_ns: &[i64],
     closes: &[f64],
     fast_sessions: usize,
