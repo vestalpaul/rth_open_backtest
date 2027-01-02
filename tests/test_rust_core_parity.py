@@ -4991,3 +4991,1144 @@ def test_p2b_low_01_session_liquidity_nan_propagation_parity(
             assert onl_v is not None and math.isnan(onl_v)
             assert orh_v is not None and not math.isnan(orh_v)
             assert orl_v is not None and not math.isnan(orl_v)
+
+
+# =============================================================================
+# M12: ohlcv_io.rs & .ohlcv_mmap_cache parity, lock-safety & guardrails
+# =============================================================================
+
+
+def _make_sample_ohlcv_df(
+    timestamps_utc: list[str],
+    closes: list[float],
+    *,
+    spread: float = 0.5,
+    volume: float = 1000.0,
+) -> pd.DataFrame:
+    idx = pd.DatetimeIndex(pd.to_datetime(timestamps_utc, utc=True), name="timestamp")
+    c_arr = np.asarray(closes, dtype=np.float64)
+    return pd.DataFrame(
+        {
+            "open": c_arr - 0.1,
+            "high": c_arr + spread,
+            "low": c_arr - spread,
+            "close": c_arr,
+            "volume": np.full(len(c_arr), volume, dtype=np.float64),
+        },
+        index=idx,
+    )
+
+
+def test_m12_ohlcv_cache_roundtrip_invalidation_and_self_heal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    from rth_backtest.bar_store import RthBarStore
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    store_rs = RthBarStore(tmp_path, timeframe="5m", rth_only=True, enable_mmap_cache=True)
+    store_py = RthBarStore(tmp_path, timeframe="5m", rth_only=True, enable_mmap_cache=False)
+
+    ts_list = [
+        "2025-05-01T13:30:00Z",
+        "2025-05-01T13:35:00Z",
+        "2025-05-01T13:40:00Z",
+    ]
+    df_init = _make_sample_ohlcv_df(ts_list, [100.0, 100.5, 101.0])
+    csv_path = store_rs.save_symbol("SPY", df_init)
+    meta_path = tmp_path / ".ohlcv_mmap_cache" / "SPY_5m" / "meta.json"
+    assert meta_path.is_file()
+
+    # Cold/warm Rust vs pure-Python exact equality (UTC and ET).
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    py_df = store_py.load_symbol("SPY")
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    warm_rs = store_rs.load_symbol("SPY")
+    pd.testing.assert_frame_equal(warm_rs, py_df, check_exact=True)
+
+    # Clear meta.json -> force cold CSV parse via Rust.
+    meta_path.unlink()
+    cold_rs = store_rs.load_symbol("SPY")
+    pd.testing.assert_frame_equal(cold_rs, py_df, check_exact=True)
+    assert meta_path.is_file()
+
+    # Corrupt .npy sidecar -> self-healing rebuild from CSV.
+    open_npy = tmp_path / ".ohlcv_mmap_cache" / "SPY_5m" / "open.npy"
+    open_npy.write_bytes(b"CORRUPT_NPY_DATA")
+    healed_rs = store_rs.load_symbol("SPY")
+    pd.testing.assert_frame_equal(healed_rs, py_df, check_exact=True)
+
+    # Mutate CSV content + mtime_ns -> cache invalidates automatically.
+    import os
+
+    old_stat = csv_path.stat()
+    df_new = _make_sample_ohlcv_df(ts_list, [200.0, 201.0, 202.0])
+    out_csv = df_new.copy()
+    out_csv.insert(
+        0,
+        "timestamp",
+        pd.DatetimeIndex(out_csv.index).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+    )
+    out_csv[["timestamp", "open", "high", "low", "close", "volume"]].to_csv(csv_path, index=False)
+    os.utime(csv_path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 5_000_000))
+    updated_rs = store_rs.load_symbol("SPY")
+    assert np.allclose(updated_rs["close"].to_numpy(), [200.0, 201.0, 202.0])
+
+
+def test_m12_windows_rev_rotation_and_clear_under_active_mmap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    import mmap
+
+    from rth_backtest.bar_store import RthBarStore
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    store = RthBarStore(tmp_path, timeframe="5m", rth_only=True, enable_mmap_cache=True)
+    ts_list = ["2025-05-01T13:30:00Z", "2025-05-01T13:35:00Z"]
+    store.save_symbol("QQQ", _make_sample_ohlcv_df(ts_list, [400.0, 401.0]))
+
+    cache_dir = tmp_path / ".ohlcv_mmap_cache" / "QQQ_5m"
+    open_npy = cache_dir / "open.npy"
+    assert open_npy.is_file()
+
+    # Hold an active OS mmap handle on open.npy during save_symbol + load_symbol + clear_mmap_cache.
+    with open_npy.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert len(mm) > 0
+        store.save_symbol("QQQ", _make_sample_ohlcv_df(ts_list, [410.0, 412.0]))
+        meta = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
+        if mm is not None:
+            loaded = store.load_symbol("QQQ")
+            assert np.allclose(loaded["close"].to_numpy(), [410.0, 412.0])
+            assert meta["arrays_subdir"] == "" or meta["arrays_subdir"].startswith("rev_")
+            # On Windows the locked open.npy forces rev_* rotation.
+            import sys
+
+            if sys.platform == "win32":
+                assert meta["arrays_subdir"].startswith("rev_")
+                assert (cache_dir / meta["arrays_subdir"] / "open.npy").is_file()
+
+            # clear_mmap_cache invalidates meta.json immediately even while mapped.
+            store.clear_mmap_cache()
+            assert not (cache_dir / "meta.json").exists()
+
+    # After releasing the mmap handle, cleanup completes cleanly.
+    store.clear_mmap_cache()
+    assert not (tmp_path / ".ohlcv_mmap_cache").exists()
+
+
+def test_m12_path_traversal_csv_edge_cases_and_rust_disable_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    from rth_backtest.bar_store import RthBarStore
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    store = RthBarStore(tmp_path, timeframe="5m", rth_only=True, enable_mmap_cache=True)
+
+    for bad_sym in ("../evil", "..\\evil", "sub/sym", "..", ".", "a..b", ""):
+        with pytest.raises(ValueError):
+            store.symbol_path(bad_sym)
+        with pytest.raises(ValueError):
+            store.load_symbol(bad_sym)
+
+    for good_sym in ("$VIX.X", "$TICK_BC", "BRK.B", "BF-B", "NYSE_TICK"):
+        p = store.symbol_path(good_sym)
+        assert p.name == f"{good_sym}_5m.csv"
+
+    # Invalid timeframe raises BEFORE file existence check.
+    with pytest.raises(ValueError, match="Unsupported timeframe"):
+        store.load_symbol("NONEXISTENT", timeframe=cast(Any, "2m"))
+
+    # UTF-8 BOM, corrupt/NaN/Inf/inverted-HL/negative-vol rows, duplicate keep="last",
+    # DST spring-forward (2025-03-09 -> EDT -04:00) & fall-back (2025-11-02 -> EST -05:00),
+    # 1h 15:30 stub bar, and 1d unfiltered handling.
+    raw_csv = (
+        "\ufefftimestamp,open,high,low,close,volume\r\n"
+        "2025-03-07T14:30:00Z,100,102,99,101,100\r\n"   # EST 09:30 ET (kept)
+        "2025-03-07T14:30:00Z,100,103,99,102,250\r\n"   # duplicate keep="last"
+        "2025-03-07T14:30:00Z,100,98,99,100,50\r\n"     # inverted HL (dropped)
+        "2025-03-07T14:35:00Z,nan,102,99,101,100\r\n"   # NaN (dropped)
+        "2025-03-07T14:35:00Z,inf,102,99,101,100\r\n"   # Inf (dropped)
+        "2025-03-07T14:35:00Z,100,102,99,101,-5\r\n"    # neg vol (dropped)
+        "2025-03-07T14:35:00Z,0,102,0,101,10\r\n"       # non-pos equity price (dropped)
+        "2025-03-10T13:30:00Z,102,104,101,103,300\r\n"  # EDT 09:30 ET (kept)
+        "2025-03-10T19:30:00Z,103,105,102,104,400\r\n"  # EDT 15:30 ET (1h stub kept)
+        "2025-03-10T19:55:00Z,104,106,103,105,500\r\n"  # EDT 15:55 ET (5m kept, 1h dropped)
+        "2025-10-31T13:30:00Z,105,107,104,106,600\r\n"  # EDT 09:30 ET (kept)
+        "2025-11-03T14:30:00Z,106,108,105,107,700\r\n"  # EST 09:30 ET (kept)
+        "2025-11-03T13:30:00Z,106,108,105,107,700\r\n"  # EST 08:30 premarket (dropped if rth)
+    )
+    (tmp_path / "EDGE_5m.csv").write_bytes(raw_csv.encode("utf-8"))
+    (tmp_path / "EDGE_1h.csv").write_bytes(raw_csv.encode("utf-8"))
+    (tmp_path / "EDGE_1m.csv").write_bytes(raw_csv.encode("utf-8"))
+    (tmp_path / "EDGE_1d.csv").write_text(raw_csv, encoding="utf-8")
+
+    for tf_val in ("1m", "5m", "1h", "1d"):
+        for rth in (True, False):
+            s_rs = RthBarStore(tmp_path, timeframe=tf_val, rth_only=rth, enable_mmap_cache=True)
+            s_py = RthBarStore(tmp_path, timeframe=tf_val, rth_only=rth, enable_mmap_cache=False)
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+            df_rs = s_rs.load_symbol("EDGE")
+            monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+            df_py = s_py.load_symbol("EDGE")
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+            pd.testing.assert_frame_equal(df_rs, df_py, check_exact=True)
+            if tf_val == "1h" and rth:
+                et_times = pd.DatetimeIndex(df_rs.index).tz_convert(ET_TZ).strftime("%H:%M")
+                assert "15:30" in set(et_times)
+                assert "15:55" not in set(et_times)
+            if tf_val == "5m" and rth:
+                assert float(df_rs["close"].iloc[0]) == 102.0
+
+    # Signed internal $TICK preserves negative/zero prices; equity drops them.
+    tick_csv = (
+        "timestamp,open,high,low,close,volume\n"
+        "2025-05-01T13:30:00Z,-500,0,-800,-200,0\n"
+        "2025-05-01T13:35:00Z,0,200,-100,150,0\n"
+    )
+    (tmp_path / "$TICK_5m.csv").write_text(tick_csv, encoding="utf-8")
+    (tmp_path / "EQZERO_5m.csv").write_text(tick_csv, encoding="utf-8")
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    df_tick_rs = store.load_symbol("$TICK")
+    df_eqz_rs = store.load_symbol("EQZERO")
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    df_tick_py = store.load_symbol("$TICK")
+    df_eqz_py = store.load_symbol("EQZERO")
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    pd.testing.assert_frame_equal(df_tick_rs, df_tick_py, check_exact=True)
+    pd.testing.assert_frame_equal(df_eqz_rs, df_eqz_py, check_exact=True)
+    assert len(df_tick_rs) == 2
+    assert df_eqz_rs.empty
+
+    # Exotic quoted non-ISO timestamps trigger pandas fallback and cache the cleaned bundle.
+    exotic_csv = (
+        'timestamp,open,high,low,close,volume\n'
+        '"May 1, 2025 13:30:00Z",100,101,99,100.5,1000\n'
+        '"May 1, 2025 13:35:00Z",100.5,102,100,101.5,1200\n'
+    )
+    (tmp_path / "EXOTIC_5m.csv").write_text(exotic_csv, encoding="utf-8")
+    df_ex_rs = store.load_symbol("EXOTIC")
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    df_ex_py = store.load_symbol("EXOTIC")
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    pd.testing.assert_frame_equal(df_ex_rs, df_ex_py, check_exact=True)
+    assert (tmp_path / ".ohlcv_mmap_cache" / "EXOTIC_5m" / "meta.json").is_file()
+
+    # RTH_DISABLE_RUST=1 bypasses .ohlcv_mmap_cache completely (zero dir created).
+    bypass_dir = tmp_path / "bypass"
+    bypass_dir.mkdir()
+    store_b = RthBarStore(bypass_dir, timeframe="5m", rth_only=True, enable_mmap_cache=True)
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    store_b.save_symbol("AAA", _make_sample_ohlcv_df(["2025-05-01T13:30:00Z"], [50.0]))
+    df_b = store_b.load_symbol("AAA")
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    assert len(df_b) == 1
+    assert not (bypass_dir / ".ohlcv_mmap_cache").exists()
+
+
+def test_m12_push_to_github_blocks_ohlcv_mmap_cache(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    src_script = repo_root / "push_to_github.ps1"
+    if not src_script.is_file():
+        pytest.skip("push_to_github.ps1 not found")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shutil.copy2(src_script, repo / "push_to_github.ps1")
+    cache_dir = repo / ".ohlcv_mmap_cache"
+    cache_dir.mkdir()
+    leak_file = cache_dir / "leak.npy"
+    leak_file.write_bytes(b"\x93NUMPY")
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "README.md", "push_to_github.ps1"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # 1. Blocked via -IncludePaths
+    res_inc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(repo / "push_to_github.ps1"),
+            "-Message",
+            "should fail",
+            "-IncludePaths",
+            ".ohlcv_mmap_cache/leak.npy",
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res_inc.returncode != 0
+    assert "Refusing to stage blocked IncludePath" in (res_inc.stdout + res_inc.stderr)
+
+    # 2. Blocked when force-staged with git add -f
+    subprocess.run(["git", "add", "-f", ".ohlcv_mmap_cache/leak.npy"], cwd=repo, check=True)
+    res_staged = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(repo / "push_to_github.ps1"),
+            "-Message",
+            "should fail staged",
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res_staged.returncode != 0
+    assert "Refusing to commit blocked staged path" in (res_staged.stdout + res_staged.stderr)
+
+
+# =============================================================================
+# M13: compute_causal_daily_hv_fast & compute_causal_daily_trend_fast
+# =============================================================================
+
+
+def _make_multiday_bars(
+    n_sessions: int = 35,
+    bars_per_day: int = 4,
+    *,
+    flat_intraday: bool = False,
+    seed: int = 42,
+) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    ts_list: list[pd.Timestamp] = []
+    opens: list[float] = []
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    vols: list[float] = []
+
+    d = date(2025, 1, 2)
+    px = 100.0
+    sessions_added = 0
+    while sessions_added < n_sessions:
+        if d.weekday() >= 5:
+            d += timedelta(days=1)
+            continue
+        px *= float(np.exp(rng.normal(0.001, 0.015)))
+        for b in range(bars_per_day):
+            t_et = to_et_timestamp(datetime.combine(d, time(9, 30, 0)) + timedelta(minutes=5 * b))
+            ts_list.append(t_et)
+            if flat_intraday:
+                opens.append(px)
+                highs.append(px)
+                lows.append(px)
+                closes.append(px)
+            else:
+                o_b = px * (1.0 + float(rng.normal(0.0, 0.003)))
+                c_b = o_b * (1.0 + float(rng.normal(0.0, 0.004)))
+                h_b = max(o_b, c_b) * (1.0 + abs(float(rng.normal(0.0, 0.003))))
+                l_b = min(o_b, c_b) * (1.0 - abs(float(rng.normal(0.0, 0.003))))
+                opens.append(o_b)
+                highs.append(h_b)
+                lows.append(l_b)
+                closes.append(c_b)
+                px = c_b
+            vols.append(float(rng.integers(10_000, 50_000)))
+        sessions_added += 1
+        d += timedelta(days=1)
+
+    return pd.DataFrame(
+        {
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": vols,
+        },
+        index=pd.DatetimeIndex(ts_list, name="timestamp"),
+    )
+
+
+def test_m13_compute_causal_daily_hv_parity_bounds_and_causality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    from rth_backtest.options.pricing import compute_causal_daily_hv
+
+    empty_df = pd.DataFrame(
+        columns=["open", "high", "low", "close"],
+        index=pd.DatetimeIndex([], tz=ET_TZ, name="timestamp"),
+    )
+    bad_kwargs: list[dict[str, Any]] = [
+        {"window": 1},
+        {"window": -5},
+        {"window": True},
+        {"min_periods": 0},
+        {"min_periods": -1},
+        {"annualization_days": 0},
+        {"annualization_days": -252},
+        {"min_vol": float("nan")},
+        {"max_vol": float("inf")},
+        {"min_vol": 0.5, "max_vol": 0.1},
+    ]
+    for kw in bad_kwargs:
+        with pytest.raises(ValueError):
+            compute_causal_daily_hv(empty_df, **kw)
+
+    # Normal + unsorted timestamp parity + clipping at both bounds.
+    df = _make_multiday_bars(30, 4, seed=11)
+    df_shuffled = df.sample(frac=1.0, random_state=7)
+    for sample in (df, df_shuffled):
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        hv_rs = compute_causal_daily_hv(sample, window=10, min_periods=4, min_vol=0.05, max_vol=3.0)
+        monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        hv_py = compute_causal_daily_hv(sample, window=10, min_periods=4, min_vol=0.05, max_vol=3.0)
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        pd.testing.assert_series_equal(hv_rs, hv_py, check_exact=False, rtol=1e-13, atol=1e-13)
+
+    # Clipping at both min_vol and max_vol.
+    df_flat = _make_multiday_bars(20, 4, flat_intraday=True, seed=3)
+    hv_flat_rs = compute_causal_daily_hv(
+        df_flat, window=8, min_periods=4, min_vol=0.18, max_vol=0.20
+    )
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    hv_flat_py = compute_causal_daily_hv(
+        df_flat, window=8, min_periods=4, min_vol=0.18, max_vol=0.20
+    )
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    pd.testing.assert_series_equal(
+        hv_flat_rs, hv_flat_py, check_exact=False, rtol=1e-13, atol=1e-13
+    )
+    finite_vals = hv_flat_rs.dropna()
+    assert not finite_vals.empty
+    assert float(finite_vals.min()) >= 0.18
+    assert float(finite_vals.max()) <= 0.20
+
+    # Zero-lookahead shift(1) 0-ULP invariance under +50% same-day shock on cutoff session T.
+    dates_all = sorted({ts.date().isoformat() for ts in pd.DatetimeIndex(df.index)})
+    cutoff_d = dates_all[20]
+    shocked = df.copy()
+    mask_shock = pd.DatetimeIndex(shocked.index).strftime("%Y-%m-%d") >= cutoff_d
+    shocked.loc[mask_shock, ["open", "high", "low", "close"]] *= 1.5
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    hv_base = compute_causal_daily_hv(df, window=10, min_periods=4)
+    hv_shock = compute_causal_daily_hv(shocked, window=10, min_periods=4)
+    keep_idx = hv_base.index <= cutoff_d
+    assert np.array_equal(
+        hv_base.loc[keep_idx].to_numpy(dtype=np.float64),
+        hv_shock.loc[keep_idx].to_numpy(dtype=np.float64),
+        equal_nan=True,
+    )
+
+
+def test_m13_compute_causal_daily_trend_regime_parity_and_causality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    from rth_backtest.strategies.institutional_short_dte.regime import (
+        compute_causal_daily_trend_regime,
+    )
+
+    empty_df = pd.DataFrame(
+        columns=["close"],
+        index=pd.DatetimeIndex([], tz=ET_TZ, name="timestamp"),
+    )
+    bad_trend_kwargs: list[dict[str, Any]] = [
+        {"fast_sessions": 4},
+        {"fast_sessions": True},
+        {"fast_sessions": 10, "slow_sessions": 5},
+        {"fallback_bias": "INVALID"},
+    ]
+    for bad_kw in bad_trend_kwargs:
+        with pytest.raises(ValueError):
+            compute_causal_daily_trend_regime(empty_df, **bad_kw)
+
+    # Construct 60 sessions: rising -> flat/chop -> sharp drop, plus pre/post-market noise.
+    ts_list: list[pd.Timestamp] = []
+    closes: list[float] = []
+    d = date(2025, 1, 2)
+    sess_i = 0
+    while sess_i < 60:
+        if d.weekday() >= 5:
+            d += timedelta(days=1)
+            continue
+        if sess_i < 25:
+            c_val = 100.0 + sess_i * 1.5
+        elif sess_i < 35:
+            c_val = 136.0 + ((-1) ** sess_i) * 4.0
+        else:
+            c_val = 135.0 - (sess_i - 35) * 3.0
+        # Premarket/afterhours spikes that MUST be excluded.
+        ts_list.append(to_et_timestamp(datetime.combine(d, time(8, 30, 0))))
+        closes.append(999.0)
+        ts_list.append(to_et_timestamp(datetime.combine(d, time(9, 30, 0))))
+        closes.append(c_val - 0.5)
+        ts_list.append(to_et_timestamp(datetime.combine(d, time(15, 55, 0))))
+        closes.append(c_val)
+        ts_list.append(to_et_timestamp(datetime.combine(d, time(16, 0, 0))))
+        closes.append(1.0)
+        sess_i += 1
+        d += timedelta(days=1)
+
+    df = pd.DataFrame({"close": closes}, index=pd.DatetimeIndex(ts_list, name="timestamp"))
+    for fb in ("BEARISH", "BULLISH", "NEUTRAL"):
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        res_rs = compute_causal_daily_trend_regime(
+            df, fast_sessions=10, slow_sessions=20, fallback_bias=fb
+        )
+        monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+        res_py = compute_causal_daily_trend_regime(
+            df, fast_sessions=10, slow_sessions=20, fallback_bias=fb
+        )
+        monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+        assert res_rs == res_py
+        assert next(iter(res_rs.values())) == fb
+    seen_vals = set(res_rs.values())
+    assert "BULLISH" in seen_vals
+    assert "BEARISH" in seen_vals
+
+    # shift(1) invariance under -25% afternoon crash on session T.
+    all_dates = sorted(res_rs.keys())
+    cutoff_d = all_dates[30]
+    shocked = df.copy()
+    et_idx = pd.DatetimeIndex(shocked.index)
+    mask_t = (et_idx.strftime("%Y-%m-%d") == cutoff_d) & (et_idx.time >= time(12, 0))
+    shocked.loc[mask_t, "close"] *= 0.75
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    res_shock = compute_causal_daily_trend_regime(
+        shocked, fast_sessions=10, slow_sessions=20, fallback_bias="BEARISH"
+    )
+    assert res_shock[cutoff_d] == res_rs[cutoff_d]
+
+
+# =============================================================================
+# M14: equities.rs prepare_features & run_ticker_backtest / portfolio parity
+# =============================================================================
+
+
+def _make_reversal_session(
+    sess_date: date,
+    *,
+    bar_minutes: int = 5,
+    base_price: float = 100.0,
+    is_long: bool = True,
+    vol: float = 500_000.0,
+) -> pd.DataFrame:
+    """Build a synthetic RTH session with warmup-like bars and an engineered reversal."""
+    n_bars = 390 // bar_minutes
+    ts_list = [
+        to_et_timestamp(
+            datetime.combine(sess_date, time(9, 30, 0)) + timedelta(minutes=bar_minutes * k)
+        )
+        for k in range(n_bars)
+    ]
+    opens = np.full(n_bars, base_price, dtype=np.float64)
+    highs = np.full(n_bars, base_price + 0.3, dtype=np.float64)
+    lows = np.full(n_bars, base_price - 0.3, dtype=np.float64)
+    closes = np.full(n_bars, base_price, dtype=np.float64)
+    vols = np.full(n_bars, vol, dtype=np.float64)
+
+    if is_long:
+        # Bar 0 dips below rth_open; bar 1 reclaims above rth_open.
+        lows[0] = base_price - 1.0
+        highs[0] = base_price + 0.1
+        closes[0] = base_price - 0.6
+        opens[1] = base_price - 0.5
+        lows[1] = base_price - 0.55
+        highs[1] = base_price + 0.5
+        closes[1] = base_price + 0.4
+        vols[1] = vol * 2.5
+        for k in range(2, n_bars):
+            drift = 0.08 * (k - 1)
+            opens[k] = base_price + 0.3 + drift
+            lows[k] = opens[k] - 0.1
+            highs[k] = opens[k] + 0.4
+            closes[k] = opens[k] + 0.2
+    else:
+        highs[0] = base_price + 1.0
+        lows[0] = base_price - 0.1
+        closes[0] = base_price + 0.6
+        opens[1] = base_price + 0.5
+        highs[1] = base_price + 0.55
+        lows[1] = base_price - 0.5
+        closes[1] = base_price - 0.4
+        vols[1] = vol * 2.5
+        for k in range(2, n_bars):
+            drift = 0.08 * (k - 1)
+            opens[k] = base_price - 0.3 - drift
+            highs[k] = opens[k] + 0.1
+            lows[k] = opens[k] - 0.4
+            closes[k] = opens[k] - 0.2
+
+    return pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows, "close": closes, "volume": vols},
+        index=pd.DatetimeIndex(ts_list, name="timestamp"),
+    )
+
+
+def _build_synthetic_equity_universe(
+    n_sessions: int = 140,
+    *,
+    bar_minutes: int = 5,
+    symbols: tuple[str, ...] = ("AAA", "BBB"),
+) -> dict[str, pd.DataFrame]:
+    rng = np.random.default_rng(12345)
+    out: dict[str, pd.DataFrame] = {}
+    for s_idx, sym in enumerate(symbols):
+        frames: list[pd.DataFrame] = []
+        d = date(2024, 6, 3)
+        px = 100.0 + s_idx * 40.0
+        count = 0
+        while count < n_sessions:
+            if d.weekday() >= 5:
+                d += timedelta(days=1)
+                continue
+            is_long = (count + s_idx) % 2 == 0
+            vol = float(rng.integers(200_000, 600_000))
+            sess = _make_reversal_session(
+                d, bar_minutes=bar_minutes, base_price=px, is_long=is_long, vol=vol
+            )
+            # Inject realistic intraday whipsaw on some sessions.
+            if count % 5 == 0 and len(sess) > 12:
+                sess.iloc[5, sess.columns.get_loc("low")] -= 2.0
+                sess.iloc[5, sess.columns.get_loc("high")] += 2.0
+            frames.append(sess)
+            px = max(20.0, px + float(rng.normal(0.0, 1.5)))
+            count += 1
+            d += timedelta(days=1)
+        out[sym] = pd.concat(frames).sort_index()
+    return out
+
+
+def test_m14_multiticker_140_session_parity_across_vwap_and_timeframes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    from rth_backtest.engine import (
+        EngineTimeframe,
+        StrategyConfig,
+        prepare_features,
+        run_portfolio_backtest,
+    )
+
+    tf_cases: tuple[tuple[EngineTimeframe, int], ...] = (("5m", 5), ("15m", 15))
+    for tf_val, bar_m in tf_cases:
+        universe = _build_synthetic_equity_universe(140, bar_minutes=bar_m, symbols=("AAA", "BBB"))
+        for vwap_mode in ("off", "avoid_opposing", "strict_confluence"):
+            cfg = StrategyConfig(
+                timeframe=tf_val,
+                vwap_mode=vwap_mode,
+                min_disp_atr=0.05,
+                max_disp_atr=5.0,
+                min_session_rvol=0.5,
+                min_bar_rvol=0.5,
+                max_stop_atr=5.0,
+            )
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+            feat_rs = prepare_features(universe["AAA"], cfg)
+            res_rs = run_portfolio_backtest(universe, cfg)
+
+            monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+            feat_py = prepare_features(universe["AAA"], cfg)
+            res_py = run_portfolio_backtest(universe, cfg)
+            monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+            pd.testing.assert_frame_equal(
+                feat_rs, feat_py, check_exact=False, rtol=1e-13, atol=1e-13
+            )
+            assert len(res_rs.trades) > 0
+            assert len(res_rs.trades) == len(res_py.trades)
+            for t_rs, t_py in zip(res_rs.trades, res_py.trades, strict=True):
+                assert t_rs.symbol == t_py.symbol
+                assert t_rs.direction == t_py.direction
+                assert t_rs.session_date == t_py.session_date
+                assert t_rs.exit_reason == t_py.exit_reason
+                assert t_rs.shares == t_py.shares
+                assert t_rs.bars_held == t_py.bars_held
+                assert math.isclose(t_rs.net_pnl, t_py.net_pnl, rel_tol=1e-12, abs_tol=1e-11)
+            assert math.isclose(
+                res_rs.summary.net_pnl,
+                res_py.summary.net_pnl,
+                rel_tol=1e-12,
+                abs_tol=1e-11,
+            )
+
+    # Also test 1m timeframe parity on a shorter 40-session universe (390 bars/session).
+    u_1m = _build_synthetic_equity_universe(40, bar_minutes=1, symbols=("AAA",))
+    cfg_1m = StrategyConfig(
+        timeframe="1m",
+        trigger_start_time="09:30",
+        vwap_mode="off",
+        min_disp_atr=0.01,
+        max_disp_atr=5.0,
+        min_session_rvol=0.5,
+        min_bar_rvol=0.5,
+        max_stop_atr=5.0,
+    )
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    res_1m_rs = run_portfolio_backtest(u_1m, cfg_1m)
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    res_1m_py = run_portfolio_backtest(u_1m, cfg_1m)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    assert len(res_1m_rs.trades) == len(res_1m_py.trades)
+    assert len(res_1m_rs.trades) > 0
+    assert math.isclose(
+        res_1m_rs.summary.net_pnl,
+        res_1m_py.summary.net_pnl,
+        rel_tol=1e-12,
+        abs_tol=1e-11,
+    )
+
+
+def _make_single_session_feat(
+    *,
+    opens: list[float],
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    vols: list[float] | None = None,
+    atr14: float = 2.0,
+    rth_open: float = 100.0,
+    ema_vals: list[float] | None = None,
+) -> pd.DataFrame:
+    n = len(opens)
+    ts_list = [
+        to_et_timestamp(datetime(2025, 5, 1, 9, 30, 0) + timedelta(minutes=5 * k))
+        for k in range(n)
+    ]
+    v_arr = vols if vols is not None else [500_000.0] * n
+    e_arr = ema_vals if ema_vals is not None else [100.0] * n
+    return pd.DataFrame(
+        {
+            "open": np.asarray(opens, dtype=np.float64),
+            "high": np.asarray(highs, dtype=np.float64),
+            "low": np.asarray(lows, dtype=np.float64),
+            "close": np.asarray(closes, dtype=np.float64),
+            "volume": np.asarray(v_arr, dtype=np.float64),
+            "session_date": ["2025-05-01"] * n,
+            "bar_time": [ts.strftime("%H:%M") for ts in ts_list],
+            "atr14": np.full(n, atr14, dtype=np.float64),
+            "rth_open": np.full(n, rth_open, dtype=np.float64),
+            "cum_vol": np.cumsum(v_arr),
+            "vwap": np.full(n, rth_open, dtype=np.float64),
+            "avg_cum_vol_tod": np.full(n, 200_000.0, dtype=np.float64),
+            "session_rvol": np.full(n, 2.0, dtype=np.float64),
+            "avg_bar_vol_tod": np.full(n, 500_000.0, dtype=np.float64),
+            "bar_rvol": np.full(n, 2.0, dtype=np.float64),
+            "ema_runner": np.asarray(e_arr, dtype=np.float64),
+            "causal_hv": np.full(n, 0.25, dtype=np.float64),
+            "valid_session": np.ones(n, dtype=bool),
+        },
+        index=pd.DatetimeIndex(ts_list, name="timestamp"),
+    )
+
+
+def _assert_trades_identical(
+    feat: pd.DataFrame,
+    cfg: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[Any]:
+    from rth_backtest.engine import run_ticker_backtest
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    t_rs = run_ticker_backtest("TST", pd.DataFrame(), cfg, precomputed_df=feat)
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    t_py = run_ticker_backtest("TST", pd.DataFrame(), cfg, precomputed_df=feat)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    assert len(t_rs) == len(t_py)
+    assert len(t_rs) >= 1
+    for a, b in zip(t_rs, t_py, strict=True):
+        assert a.direction == b.direction
+        assert a.shares == b.shares
+        assert a.risk_shares == b.risk_shares
+        assert a.exit_reason == b.exit_reason
+        assert a.scale1_hit == b.scale1_hit
+        assert a.scale2_hit == b.scale2_hit
+        assert a.bars_held == b.bars_held
+        assert a.trigger_time == b.trigger_time
+        assert a.entry_time == b.entry_time
+        assert a.exit_time == b.exit_time
+        assert math.isclose(a.entry_fill_price, b.entry_fill_price, rel_tol=1e-13, abs_tol=1e-13)
+        assert math.isclose(a.gross_pnl, b.gross_pnl, rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(a.net_pnl, b.net_pnl, rel_tol=1e-12, abs_tol=1e-12)
+    return t_rs
+
+
+def test_m14_execution_edge_cases_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    from rth_backtest.engine import StrategyConfig
+
+    base_kw: dict[str, Any] = {
+        "timeframe": "5m",
+        "trigger_start_time": "09:30",
+        "trigger_end_time": "11:00",
+        "eod_flatten_time": "15:50",
+        "vwap_mode": "off",
+        "min_disp_atr": 0.1,
+        "max_disp_atr": 5.0,
+        "min_session_rvol": 1.0,
+        "min_bar_rvol": 1.0,
+        "stop_buffer_atr": 0.0,
+        "max_stop_atr": 5.0,
+        "scale1_r": 1.5,
+        "scale1_pct": 0.5,
+        "scale2_r": 2.5,
+        "scale2_pct": 0.25,
+        "time_stop_bars": 3,
+        "time_stop_min_mfe_r": 0.5,
+        "max_bar_vol_pct": 0.01,
+        "slippage_bps": 3.0,
+        "slippage_atr_mult": 0.005,
+        "stop_slippage_mult": 1.5,
+        "commission_per_share": 0.005,
+        "limit_trade_through": 0.01,
+        "conservative_same_bar_be": True,
+    }
+
+    # 1. round_ties_even scaling across shares in {1,2,3,4,5,7} + scale1_full & scale2_full.
+    for target_shares in (1, 2, 3, 4, 5, 7):
+        feat_s = _make_single_session_feat(
+            opens=[100.0, 99.5, 100.0, 101.6, 102.6],
+            highs=[100.2, 100.6, 101.7, 102.8, 102.7],
+            lows=[99.0, 99.5, 100.0, 101.5, 102.4],
+            closes=[99.5, 100.5, 101.6, 102.6, 102.5],
+        )
+        cfg_s = StrategyConfig(**{**base_kw, "dollar_risk": float(target_shares)})
+        ts = _assert_trades_identical(feat_s, cfg_s, monkeypatch)
+        assert ts[0].shares == target_shares
+        if target_shares == 1:
+            assert ts[0].exit_reason == "scale1_full"
+        elif target_shares == 2:
+            assert ts[0].exit_reason == "scale2_full"
+
+    # 2. IEEE-754 boundary: 100.0 // 0.20 == 499 shares.
+    feat_ieee = _make_single_session_feat(
+        opens=[100.0, 99.9, 100.0, 100.0],
+        highs=[100.05, 100.1, 100.1, 100.05],
+        lows=[99.8, 99.9, 99.95, 99.95],
+        closes=[99.9, 100.05, 100.05, 100.0],
+        vols=[100_000.0] * 4,
+    )
+    cfg_ieee = StrategyConfig(**{**base_kw, "dollar_risk": 100.0})
+    ts_ieee = _assert_trades_identical(feat_ieee, cfg_ieee, monkeypatch)
+    assert ts_ieee[0].risk_shares == 499
+
+    # 3. Gap-through initial_stop & be_stop with 1.5x stop slippage.
+    feat_gap_init = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 98.0],
+        highs=[100.2, 100.6, 100.2, 98.5],
+        lows=[99.0, 99.5, 99.8, 97.5],
+        closes=[99.5, 100.5, 100.1, 98.0],
+    )
+    ts_gi = _assert_trades_identical(feat_gap_init, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_gi[0].exit_reason == "initial_stop"
+
+    feat_gap_be = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 99.2],
+        highs=[100.2, 100.6, 101.8, 99.5],
+        lows=[99.0, 99.5, 100.0, 99.0],
+        closes=[99.5, 100.5, 101.6, 99.3],
+    )
+    ts_gbe = _assert_trades_identical(feat_gap_be, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_gbe[0].exit_reason == "be_stop"
+
+    # 4. limit_trade_through: exact touch rejected vs +$0.01 fill.
+    feat_touch = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 101.0],
+        highs=[100.2, 100.6, 101.50, 101.2],
+        lows=[99.0, 99.5, 100.0, 100.5],
+        closes=[99.5, 100.5, 101.1, 101.0],
+    )
+    ts_touch = _assert_trades_identical(feat_touch, StrategyConfig(**base_kw), monkeypatch)
+    assert not ts_touch[0].scale1_hit
+
+    feat_through = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 101.0],
+        highs=[100.2, 100.6, 101.51, 101.2],
+        lows=[99.0, 99.5, 100.0, 100.5],
+        closes=[99.5, 100.5, 101.1, 101.0],
+    )
+    ts_through = _assert_trades_identical(feat_through, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_through[0].scale1_hit
+
+    # 5. conservative_same_bar_be: marubozu survives vs k==entry wick vs k>entry touch.
+    feat_maru = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 101.0],
+        highs=[100.2, 100.6, 102.0, 101.5],
+        lows=[99.0, 99.5, 100.0, 100.5],
+        closes=[99.5, 100.5, 101.6, 101.0],
+    )
+    ts_m = _assert_trades_identical(feat_maru, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_m[0].exit_reason == "eod_flatten"
+
+    feat_wick = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 101.0],
+        highs=[100.2, 100.6, 102.0, 101.5],
+        lows=[99.0, 99.5, 99.9, 100.5],
+        closes=[99.5, 100.5, 101.6, 101.0],
+    )
+    ts_w = _assert_trades_identical(feat_wick, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_w[0].exit_reason == "same_bar_be_stop"
+
+    feat_later_touch = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 100.5],
+        highs=[100.2, 100.6, 100.4, 102.0],
+        lows=[99.0, 99.5, 99.8, 100.0],
+        closes=[99.5, 100.5, 100.3, 101.6],
+    )
+    ts_lt = _assert_trades_identical(feat_later_touch, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_lt[0].exit_reason == "same_bar_be_stop"
+
+    # 6. time_stop and ema_trail.
+    feat_tstop = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 100.1, 100.2, 100.1],
+        highs=[100.2, 100.6, 100.3, 100.3, 100.3, 100.3],
+        lows=[99.0, 99.5, 99.9, 99.9, 99.9, 99.9],
+        closes=[99.5, 100.5, 100.1, 100.2, 100.1, 100.1],
+    )
+    ts_t = _assert_trades_identical(feat_tstop, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_t[0].exit_reason == "time_stop"
+
+    feat_ema = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 102.0, 102.2],
+        highs=[100.2, 100.6, 102.8, 102.5, 102.4],
+        lows=[99.0, 99.5, 100.0, 101.5, 101.0],
+        closes=[99.5, 100.5, 102.6, 101.8, 101.2],
+        ema_vals=[100.0, 100.0, 101.0, 102.0, 102.0],
+    )
+    ts_e = _assert_trades_identical(feat_ema, StrategyConfig(**base_kw), monkeypatch)
+    assert ts_e[0].exit_reason == "ema_trail"
+
+    # 7. volume_capped=True (causal bar i volume != bar i + 1 volume).
+    feat_vol_cap = _make_single_session_feat(
+        opens=[100.0, 99.5, 100.0, 101.0],
+        highs=[100.2, 100.6, 101.2, 101.2],
+        lows=[99.0, 99.5, 99.9, 100.5],
+        closes=[99.5, 100.5, 101.0, 101.0],
+        vols=[100_000.0, 5_000.0, 50_000.0, 100_000.0],
+    )
+    cfg_vc = StrategyConfig(**{**base_kw, "dollar_risk": 100.0, "max_bar_vol_pct": 0.01})
+    ts_vc = _assert_trades_identical(feat_vol_cap, cfg_vc, monkeypatch)
+    assert ts_vc[0].volume_capped is True
+    assert ts_vc[0].risk_shares == 100
+    assert ts_vc[0].max_vol_shares == 50
+    assert ts_vc[0].shares == 50
+
+    # 8. CARR-ratio float_divmod regression (100.0 // 0.8528734319041646 == 117 shares).
+    carr_risk = 0.8528734319041646
+    feat_carr = _make_single_session_feat(
+        opens=[carr_risk, carr_risk * 0.5, carr_risk, carr_risk * 1.1],
+        highs=[carr_risk * 1.2, carr_risk * 1.4, carr_risk * 1.5, carr_risk * 1.3],
+        lows=[0.0, carr_risk * 0.5, carr_risk * 0.9, carr_risk * 1.05],
+        closes=[carr_risk * 0.5, carr_risk * 1.2, carr_risk * 1.3, carr_risk * 1.2],
+        vols=[100_000.0] * 4,
+        atr14=2.0,
+        rth_open=carr_risk,
+    )
+    cfg_carr = StrategyConfig(
+        **{**base_kw, "dollar_risk": 100.0, "min_disp_atr": 0.0, "max_stop_atr": 5.0}
+    )
+    ts_carr = _assert_trades_identical(feat_carr, cfg_carr, monkeypatch)
+    assert ts_carr[0].risk_per_share == carr_risk
+    assert ts_carr[0].risk_shares == 117
+    assert ts_carr[0].shares == 117
+
+    # 9. Brute-force 5,000-pair (v, w) float // float fuzz parity against CPython.
+    import random as _random
+
+    core = get_rust_core()
+    assert core is not None
+    rng = _random.Random(20260101)
+    pairs: list[tuple[float, float]] = [
+        (100.0, 0.8528734319041646),
+        (100.0, 0.2),
+        (100.0, 0.25),
+    ]
+    for _ in range(4997):
+        pairs.append((rng.uniform(0.01, 10_000.0), rng.uniform(0.01, 100.0)))
+
+    # Reuse pre-allocated 4-bar buffers so all 5,000 pairs run in milliseconds.
+    idx_fz = pd.DatetimeIndex(
+        [
+            "2025-06-02T13:30:00Z",
+            "2025-06-02T13:35:00Z",
+            "2025-06-02T13:40:00Z",
+            "2025-06-02T13:45:00Z",
+        ]
+    )
+    ts_ns_fz = np.asarray(idx_fz.as_unit("ns").asi8, dtype=np.int64)
+    vols_fz = np.full(4, 1e12, dtype=np.float64)
+    atr_fz = np.full(4, 200.0, dtype=np.float64)
+    vwap_fz = np.full(4, 1.0, dtype=np.float64)
+    rvol_fz = np.full(4, 2.0, dtype=np.float64)
+    ema_fz = np.full(4, 1.0, dtype=np.float64)
+    valid_fz = np.full(4, 1, dtype=np.uint8)
+    for v_val, w_val in pairs:
+        expected = int(v_val // w_val)
+        opens_fz = np.array([w_val, w_val * 0.5, w_val, w_val * 1.1], dtype=np.float64)
+        highs_fz = np.array([w_val * 1.2, w_val * 1.4, w_val * 1.5, w_val * 1.3], dtype=np.float64)
+        lows_fz = np.array([0.0, w_val * 0.5, w_val * 0.9, w_val * 1.05], dtype=np.float64)
+        closes_fz = np.array([w_val * 0.5, w_val * 1.2, w_val * 1.3, w_val * 1.2], dtype=np.float64)
+        rth_open_fz = np.full(4, w_val, dtype=np.float64)
+        res_fz = core.simulate_equities_ticker_fast(
+            ts_ns_fz,
+            opens_fz,
+            highs_fz,
+            lows_fz,
+            closes_fz,
+            vols_fz,
+            atr_fz,
+            rth_open_fz,
+            vwap_fz,
+            vols_fz,
+            rvol_fz,
+            rvol_fz,
+            ema_fz,
+            valid_fz,
+            5,
+            "09:30",
+            "11:00",
+            "15:50",
+            0.0,
+            5.0,
+            1.0,
+            1.0,
+            "off",
+            0.0,
+            0.0,
+            5.0,
+            1.5,
+            0.5,
+            2.5,
+            0.25,
+            3,
+            0.5,
+            v_val,
+            0.01,
+            0.0,
+            0.0,
+            1.5,
+            0.0,
+            0.01,
+            True,
+        )
+        if expected > 0:
+            assert len(res_fz) == 1, f"Missing trade for ({v_val!r}, {w_val!r})"
+            assert res_fz[0][15] == expected, (
+                f"Mismatch for ({v_val!r}, {w_val!r}): {res_fz[0][15]} != {expected}"
+            )
+        else:
+            assert len(res_fz) == 0, f"Unexpected trade for ({v_val!r}, {w_val!r})"
+
+    # 10. P2C-LOW-01: StrategyConfig.__post_init__ rejects invalid/bool/non-finite fields.
+    with pytest.raises(ValueError, match="vwap_mode"):
+        StrategyConfig(**{**base_kw, "vwap_mode": "invalid"})
+    with pytest.raises(ValueError, match="rvol_min_periods"):
+        StrategyConfig(**{**base_kw, "rvol_lookback_days": 5, "rvol_min_periods": 6})
+    with pytest.raises(ValueError, match="positive integer"):
+        StrategyConfig(**{**base_kw, "atr_period": True})
+    with pytest.raises(ValueError, match="finite"):
+        StrategyConfig(**{**base_kw, "dollar_risk": float("nan")})
+    with pytest.raises(ValueError, match=">= 0"):
+        StrategyConfig(**{**base_kw, "slippage_bps": -1.0})
+    with pytest.raises(ValueError, match="> 0"):
+        StrategyConfig(**{**base_kw, "scale1_r": 0.0})
+    with pytest.raises(ValueError, match="min_disp_atr"):
+        StrategyConfig(**{**base_kw, "min_disp_atr": 1.0, "max_disp_atr": 0.5})
+
+
+def test_m14_prepared_universe_slice_and_hide_the_future_corruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not is_rust_available():
+        pytest.skip("rth_rust_core not installed")
+
+    from rth_backtest.engine import PreparedBacktestUniverse, StrategyConfig
+
+    base_u = _build_synthetic_equity_universe(60, bar_minutes=5, symbols=("AAA", "BBB"))
+    all_dates = sorted(
+        {ts.date().isoformat() for df in base_u.values() for ts in pd.DatetimeIndex(df.index)}
+    )
+    start_d = all_dates[25]
+    cutoff_d = all_dates[45]
+
+    corrupted_u: dict[str, pd.DataFrame] = {}
+    for sym, df in base_u.items():
+        c = df.copy()
+        after_mask = pd.DatetimeIndex(c.index).strftime("%Y-%m-%d") > cutoff_d
+        c.loc[after_mask, ["open", "high", "low", "close"]] *= 10.0
+        c.loc[after_mask, "volume"] *= 100.0
+        corrupted_u[sym] = c
+
+    cfg = StrategyConfig(
+        timeframe="5m",
+        vwap_mode="strict_confluence",
+        min_disp_atr=0.05,
+        max_disp_atr=5.0,
+        min_session_rvol=0.5,
+        min_bar_rvol=0.5,
+        max_stop_atr=5.0,
+    )
+
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+    prep_base_rs = PreparedBacktestUniverse(base_u, timeframe="5m")
+    prep_corr_rs = PreparedBacktestUniverse(corrupted_u, timeframe="5m")
+    res_base_rs = prep_base_rs.run(cfg, start_date=start_d, end_date=cutoff_d)
+    res_corr_rs = prep_corr_rs.run(cfg, start_date=start_d, end_date=cutoff_d)
+
+    monkeypatch.setenv("RTH_DISABLE_RUST", "1")
+    prep_base_py = PreparedBacktestUniverse(base_u, timeframe="5m")
+    res_base_py = prep_base_py.run(cfg, start_date=start_d, end_date=cutoff_d)
+    monkeypatch.delenv("RTH_DISABLE_RUST", raising=False)
+
+    # 0-ULP feature bit-identity for all bars <= cutoff_d.
+    for sym in ("AAA", "BBB"):
+        f_base = prep_base_rs.get_features(cfg)[sym]
+        f_corr = prep_corr_rs.get_features(cfg)[sym]
+        m = f_base["session_date"] <= cutoff_d
+        for col in (
+            "atr14",
+            "rth_open",
+            "cum_vol",
+            "vwap",
+            "avg_cum_vol_tod",
+            "session_rvol",
+            "avg_bar_vol_tod",
+            "bar_rvol",
+            "ema_runner",
+            "causal_hv",
+        ):
+            assert np.array_equal(
+                f_base.loc[m, col].to_numpy(dtype=np.float64),
+                f_corr.loc[m, col].to_numpy(dtype=np.float64),
+                equal_nan=True,
+            )
+
+    assert len(res_base_rs.trades) > 0
+    assert len(res_base_rs.trades) == len(res_corr_rs.trades) == len(res_base_py.trades)
+    for t_b, t_c, t_p in zip(
+        res_base_rs.trades, res_corr_rs.trades, res_base_py.trades, strict=True
+    ):
+        assert t_b.net_pnl == t_c.net_pnl
+        assert t_b.exit_reason == t_c.exit_reason == t_p.exit_reason
+        assert math.isclose(t_b.net_pnl, t_p.net_pnl, rel_tol=1e-12, abs_tol=1e-11)

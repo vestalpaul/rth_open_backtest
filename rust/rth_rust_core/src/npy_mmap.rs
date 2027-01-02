@@ -235,6 +235,39 @@ fn copy_bytes_to_vec<T: Copy + Send + Sync + 'static>(
     Ok(out)
 }
 
+/// Validate and decode a 1-D C-contiguous `.npy` payload from raw bytes (shared by both
+/// `memmap2::Mmap` and `std::fs::read` paths).
+pub(crate) fn validate_and_load_npy_bytes<T: Copy + Send + Sync + 'static>(
+    bytes: &[u8],
+    expected_descr: &str,
+    label: &str,
+) -> PyResult<Vec<T>> {
+    let (data_offset, elem_count) = parse_npy_header(bytes, expected_descr, label)?;
+    let elem_size = std::mem::size_of::<T>();
+    let expected_bytes = elem_count
+        .checked_mul(elem_size)
+        .ok_or_else(|| PyValueError::new_err(format!("Size overflow in '{label}'")))?;
+    let actual_bytes = bytes.len().saturating_sub(data_offset);
+    if actual_bytes != expected_bytes {
+        return Err(PyValueError::new_err(format!(
+            "Byte length mismatch in '{label}': payload={actual_bytes}, expected={expected_bytes}"
+        )));
+    }
+    copy_bytes_to_vec::<T>(&bytes[data_offset..data_offset + expected_bytes], elem_count)
+}
+
+pub fn load_npy_bytes<T: Copy + Send + Sync + 'static>(
+    path: &Path,
+    expected_descr: &str,
+) -> PyResult<TypedArray<T>> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        PyValueError::new_err(format!("Failed to read '{}': {e}", path.display()))
+    })?;
+    let label = path.to_string_lossy();
+    let vec = validate_and_load_npy_bytes::<T>(&bytes, expected_descr, &label)?;
+    Ok(TypedArray::Owned(vec))
+}
+
 pub fn load_npy_mmap<T: Copy + Send + Sync + 'static>(
     path: &Path,
     expected_descr: &str,

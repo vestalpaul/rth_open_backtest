@@ -14,7 +14,9 @@ from typing import Any, Literal, cast
 import numpy as np
 import pandas as pd
 
+from rth_backtest._rust_bridge import get_rust_core
 from rth_backtest.analytics import (
+    VWAP_MODES,
     PortfolioConfig,
     PortfolioResult,
     RejectedTradeRecord,
@@ -38,6 +40,18 @@ from rth_backtest.options.pricing import compute_causal_daily_hv
 EngineTimeframe = Literal["1m", "5m", "15m"]
 ENGINE_TIMEFRAMES: tuple[EngineTimeframe, ...] = ("1m", "5m", "15m")
 FeatureKey = tuple[int, int, int, int, EngineTimeframe, int, int]
+
+_HHMM_TABLE: tuple[str, ...] = tuple(f"{m // 60:02d}:{m % 60:02d}" for m in range(1440))
+_ORD_ISO_CACHE: dict[int, str] = {}
+
+
+def _ord_to_iso(ord_val: int) -> str:
+    cached = _ORD_ISO_CACHE.get(ord_val)
+    if cached is not None:
+        return cached
+    iso = date.fromordinal(ord_val).isoformat()
+    _ORD_ISO_CACHE[ord_val] = iso
+    return iso
 
 
 @dataclass(frozen=True)
@@ -82,14 +96,75 @@ class StrategyConfig:
             raise ValueError(
                 f"Engine timeframe must be one of {ENGINE_TIMEFRAMES}, got '{self.timeframe}'"
             )
-        if self.atr_period <= 0 or self.rvol_lookback_days <= 0 or self.rvol_min_periods <= 0:
-            raise ValueError("Feature lookback/period settings must be positive integers")
-        if self.ema_period <= 0:
-            raise ValueError("ema_period must be positive")
-        if self.time_stop_minutes <= 0:
-            raise ValueError("time_stop_minutes must be positive")
-        if self.time_stop_bars is not None and self.time_stop_bars <= 0:
-            raise ValueError("time_stop_bars must be positive when provided")
+        if self.vwap_mode not in VWAP_MODES:
+            raise ValueError(
+                f"vwap_mode must be one of {VWAP_MODES}, got '{self.vwap_mode}'"
+            )
+        for name, val in (
+            ("atr_period", self.atr_period),
+            ("rvol_lookback_days", self.rvol_lookback_days),
+            ("rvol_min_periods", self.rvol_min_periods),
+            ("ema_period", self.ema_period),
+            ("time_stop_minutes", self.time_stop_minutes),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+        if self.rvol_min_periods > self.rvol_lookback_days:
+            raise ValueError(
+                f"rvol_min_periods ({self.rvol_min_periods}) must be <= "
+                f"rvol_lookback_days ({self.rvol_lookback_days})"
+            )
+        if self.time_stop_bars is not None and (
+            isinstance(self.time_stop_bars, bool)
+            or not isinstance(self.time_stop_bars, int)
+            or self.time_stop_bars <= 0
+        ):
+            raise ValueError("time_stop_bars must be a positive integer when provided")
+        for name, fval in (
+            ("min_disp_atr", self.min_disp_atr),
+            ("max_disp_atr", self.max_disp_atr),
+            ("min_session_rvol", self.min_session_rvol),
+            ("min_bar_rvol", self.min_bar_rvol),
+            ("min_vwap_clearance_atr", self.min_vwap_clearance_atr),
+            ("stop_buffer_atr", self.stop_buffer_atr),
+            ("max_stop_atr", self.max_stop_atr),
+            ("scale1_r", self.scale1_r),
+            ("scale1_pct", self.scale1_pct),
+            ("scale2_r", self.scale2_r),
+            ("scale2_pct", self.scale2_pct),
+            ("time_stop_min_mfe_r", self.time_stop_min_mfe_r),
+            ("dollar_risk", self.dollar_risk),
+            ("max_bar_vol_pct", self.max_bar_vol_pct),
+            ("slippage_bps", self.slippage_bps),
+            ("slippage_atr_mult", self.slippage_atr_mult),
+            ("stop_slippage_mult", self.stop_slippage_mult),
+            ("commission_per_share", self.commission_per_share),
+            ("limit_trade_through", self.limit_trade_through),
+        ):
+            if (
+                isinstance(fval, bool)
+                or not isinstance(fval, (int, float))
+                or not math.isfinite(fval)
+            ):
+                raise ValueError(f"{name} must be finite, got {fval!r}")
+        if (
+            self.dollar_risk < 0.0
+            or self.max_bar_vol_pct < 0.0
+            or self.slippage_bps < 0.0
+            or self.slippage_atr_mult < 0.0
+            or self.stop_slippage_mult < 0.0
+            or self.commission_per_share < 0.0
+            or self.limit_trade_through < 0.0
+            or self.scale1_pct < 0.0
+            or self.scale2_pct < 0.0
+        ):
+            raise ValueError("risk/sizing/cost/scale_pct parameters must be >= 0")
+        if self.scale1_r <= 0.0 or self.scale2_r <= 0.0 or self.max_stop_atr <= 0.0:
+            raise ValueError("scale1_r, scale2_r, and max_stop_atr must be > 0")
+        if self.min_disp_atr > self.max_disp_atr:
+            raise ValueError(
+                f"min_disp_atr ({self.min_disp_atr}) must be <= max_disp_atr ({self.max_disp_atr})"
+            )
 
     @property
     def bar_minutes(self) -> int:
@@ -213,6 +288,60 @@ def prepare_features(df: pd.DataFrame, cfg: StrategyConfig | None = None) -> pd.
         return feat
 
     et_idx = pd.DatetimeIndex(feat.index)
+    core = get_rust_core()
+    if core is not None:
+        ts_ns = np.ascontiguousarray(et_idx.tz_convert("UTC").as_unit("ns").asi8, dtype=np.int64)
+        opens = np.ascontiguousarray(feat["open"].to_numpy(dtype=np.float64))
+        highs = np.ascontiguousarray(feat["high"].to_numpy(dtype=np.float64))
+        lows = np.ascontiguousarray(feat["low"].to_numpy(dtype=np.float64))
+        closes = np.ascontiguousarray(feat["close"].to_numpy(dtype=np.float64))
+        vols = np.ascontiguousarray(feat["volume"].to_numpy(dtype=np.float64))
+        (
+            date_ords,
+            bar_mins,
+            atr14_l,
+            rth_open_l,
+            cum_vol_l,
+            vwap_l,
+            avg_cum_l,
+            sess_rvol_l,
+            avg_bar_l,
+            bar_rvol_l,
+            ema_l,
+            hv_l,
+            valid_u8,
+        ) = core.prepare_equities_features_fast(
+            ts_ns,
+            opens,
+            highs,
+            lows,
+            closes,
+            vols,
+            cfg.atr_period,
+            cfg.rvol_lookback_days,
+            cfg.rvol_min_periods,
+            cfg.ema_period,
+            cfg.options.hv_window_days,
+            cfg.options.hv_min_periods,
+            252,
+            0.05,
+            3.00,
+        )
+        feat["session_date"] = [_ord_to_iso(d) for d in date_ords]
+        feat["bar_time"] = [_HHMM_TABLE[m] for m in bar_mins]
+        feat["atr14"] = np.asarray(atr14_l, dtype=np.float64)
+        feat["rth_open"] = np.asarray(rth_open_l, dtype=np.float64)
+        feat["cum_vol"] = np.asarray(cum_vol_l, dtype=np.float64)
+        feat["vwap"] = np.asarray(vwap_l, dtype=np.float64)
+        feat["avg_cum_vol_tod"] = np.asarray(avg_cum_l, dtype=np.float64)
+        feat["session_rvol"] = np.asarray(sess_rvol_l, dtype=np.float64)
+        feat["avg_bar_vol_tod"] = np.asarray(avg_bar_l, dtype=np.float64)
+        feat["bar_rvol"] = np.asarray(bar_rvol_l, dtype=np.float64)
+        feat["ema_runner"] = np.asarray(ema_l, dtype=np.float64)
+        feat["causal_hv"] = np.asarray(hv_l, dtype=np.float64)
+        feat["valid_session"] = np.frombuffer(valid_u8, dtype=np.uint8).astype(bool)
+        return feat
+
     feat["session_date"] = et_idx.strftime("%Y-%m-%d")
     feat["bar_time"] = et_idx.strftime("%H:%M")
 
@@ -593,6 +722,116 @@ def run_ticker_backtest(
     feat = precomputed_df if precomputed_df is not None else prepare_features(df, cfg)
     if feat.empty:
         return []
+
+    core = get_rust_core() if cfg.options.instrument == "equity" else None
+    if core is not None:
+        raw_idx = pd.DatetimeIndex(feat.index)
+        et_idx = raw_idx.tz_localize(ET_TZ) if raw_idx.tz is None else raw_idx.tz_convert(ET_TZ)
+        idx_unit = cast(Literal["s", "ms", "us", "ns"], et_idx.unit)
+        ts_ns = np.ascontiguousarray(et_idx.tz_convert("UTC").as_unit("ns").asi8, dtype=np.int64)
+        opens = np.ascontiguousarray(feat["open"].to_numpy(dtype=np.float64))
+        highs = np.ascontiguousarray(feat["high"].to_numpy(dtype=np.float64))
+        lows = np.ascontiguousarray(feat["low"].to_numpy(dtype=np.float64))
+        closes = np.ascontiguousarray(feat["close"].to_numpy(dtype=np.float64))
+        vols = np.ascontiguousarray(feat["volume"].to_numpy(dtype=np.float64))
+        atr14_arr = np.ascontiguousarray(feat["atr14"].to_numpy(dtype=np.float64))
+        rth_open_arr = np.ascontiguousarray(feat["rth_open"].to_numpy(dtype=np.float64))
+        vwaps = np.ascontiguousarray(feat["vwap"].to_numpy(dtype=np.float64))
+        avg_bar_vols_tod = np.ascontiguousarray(feat["avg_bar_vol_tod"].to_numpy(dtype=np.float64))
+        sess_rvols = np.ascontiguousarray(feat["session_rvol"].to_numpy(dtype=np.float64))
+        bar_rvols = np.ascontiguousarray(feat["bar_rvol"].to_numpy(dtype=np.float64))
+        emas = np.ascontiguousarray(feat["ema_runner"].to_numpy(dtype=np.float64))
+        valid_u8 = np.ascontiguousarray(
+            feat["valid_session"].to_numpy(dtype=np.uint8), dtype=np.uint8
+        )
+        raw_trades = core.simulate_equities_ticker_fast(
+            ts_ns,
+            opens,
+            highs,
+            lows,
+            closes,
+            vols,
+            atr14_arr,
+            rth_open_arr,
+            vwaps,
+            avg_bar_vols_tod,
+            sess_rvols,
+            bar_rvols,
+            emas,
+            valid_u8,
+            cfg.bar_minutes,
+            cfg.trigger_start_time,
+            cfg.trigger_end_time,
+            cfg.eod_flatten_time,
+            cfg.min_disp_atr,
+            cfg.max_disp_atr,
+            cfg.min_session_rvol,
+            cfg.min_bar_rvol,
+            cfg.vwap_mode,
+            cfg.min_vwap_clearance_atr,
+            cfg.stop_buffer_atr,
+            cfg.max_stop_atr,
+            cfg.scale1_r,
+            cfg.scale1_pct,
+            cfg.scale2_r,
+            cfg.scale2_pct,
+            cfg.effective_time_stop_bars,
+            cfg.time_stop_min_mfe_r,
+            cfg.dollar_risk,
+            cfg.max_bar_vol_pct,
+            cfg.slippage_bps,
+            cfg.slippage_atr_mult,
+            cfg.stop_slippage_mult,
+            cfg.commission_per_share,
+            cfg.limit_trade_through,
+            cfg.conservative_same_bar_be,
+        )
+        return [
+            TradeRecord(
+                symbol=symbol,
+                direction="long" if r[0] else "short",
+                session_date=_ord_to_iso(r[1]),
+                trigger_time=cast(
+                    pd.Timestamp,
+                    pd.Timestamp(r[2], unit="ns", tz="UTC").tz_convert(ET_TZ).as_unit(idx_unit),
+                ),
+                entry_time=cast(
+                    pd.Timestamp,
+                    pd.Timestamp(r[3], unit="ns", tz="UTC").tz_convert(ET_TZ).as_unit(idx_unit),
+                ),
+                exit_time=cast(
+                    pd.Timestamp,
+                    pd.Timestamp(r[4], unit="ns", tz="UTC").tz_convert(ET_TZ).as_unit(idx_unit),
+                ),
+                entry_price=r[5],
+                entry_fill_price=r[6],
+                stop_price=r[7],
+                risk_per_share=r[8],
+                atr14=r[9],
+                session_rvol=r[10],
+                bar_rvol=r[11],
+                vwap_dist_atr=r[12],
+                disp_atr=r[13],
+                shares=r[14],
+                risk_shares=r[15],
+                max_vol_shares=r[16],
+                volume_capped=r[17],
+                planned_dollar_risk=r[18],
+                actual_dollar_risk=r[19],
+                gross_pnl=r[20],
+                commission=r[21],
+                net_pnl=r[22],
+                r_multiple=r[23],
+                mfe_r=r[24],
+                mae_r=r[25],
+                bars_held=r[26],
+                scale1_hit=r[27],
+                scale2_hit=r[28],
+                exit_reason=r[29],
+                entry_notional=r[30],
+            )
+            for r in raw_trades
+        ]
 
     resolved_chain_port: OptionChainPort | None = (
         chain_port

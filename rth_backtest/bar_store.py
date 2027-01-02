@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import shutil
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
@@ -10,6 +15,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+
+from rth_backtest._rust_bridge import RustCoreModuleProtocol, get_rust_core
 
 ET_TZ = ZoneInfo("America/New_York")
 
@@ -48,6 +55,76 @@ CSV_COLUMNS: list[str] = ["timestamp", "open", "high", "low", "close", "volume"]
 SIGNED_INTERNAL_SYMBOLS: frozenset[str] = frozenset(
     {"$TICK", "$TICK_BC", "$ADD", "$VOLD", "NYSE_TICK"}
 )
+_OHLCV_MMAP_SCHEMA_VERSION = 1
+
+
+def _validate_safe_symbol(symbol: str) -> str:
+    """Validate and normalize a ticker symbol, rejecting path-traversal sequences."""
+    clean_sym = symbol.strip().upper()
+    if (
+        not clean_sym
+        or clean_sym in {".", ".."}
+        or ".." in clean_sym
+        or any(ch in {"/", "\\", ":", "\x00"} for ch in clean_sym)
+        or Path(clean_sym).name != clean_sym
+    ):
+        raise ValueError(f"Invalid ticker symbol '{symbol}'")
+    return clean_sym
+
+
+def _reconstruct_ohlcv_df(
+    ts_arr: np.ndarray,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    vols: np.ndarray,
+    *,
+    tz: tzinfo,
+) -> pd.DataFrame:
+    """Build a canonical OHLCV DataFrame matching Pandas 3.1.2 timestamp resolution."""
+    if len(ts_arr) == 0:
+        return empty_ohlcv_df(tz=tz)
+    if bool(np.all(ts_arr % 1000 == 0)):
+        idx = pd.DatetimeIndex(
+            pd.to_datetime(ts_arr // 1000, unit="us", utc=True),
+            name="timestamp",
+        ).tz_convert(tz)
+    else:
+        idx = pd.DatetimeIndex(
+            pd.to_datetime(ts_arr, unit="ns", utc=True),
+            name="timestamp",
+        ).tz_convert(tz)
+    return pd.DataFrame(
+        {
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": vols,
+        },
+        index=idx,
+    )
+
+
+def _df_to_ohlcv_arrays(
+    cleaned_utc: pd.DataFrame,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract contiguous UTC int64-ns and float64 OHLCV arrays from a cleaned DataFrame."""
+    if cleaned_utc.empty:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_f = np.empty(0, dtype=np.float64)
+        return empty_i, empty_f, empty_f, empty_f, empty_f, empty_f
+    ts_arr = np.ascontiguousarray(
+        pd.DatetimeIndex(cleaned_utc.index).tz_convert(UTC).as_unit("ns").asi8,
+        dtype=np.int64,
+    )
+    opens = np.ascontiguousarray(cleaned_utc["open"].to_numpy(dtype=np.float64))
+    highs = np.ascontiguousarray(cleaned_utc["high"].to_numpy(dtype=np.float64))
+    lows = np.ascontiguousarray(cleaned_utc["low"].to_numpy(dtype=np.float64))
+    closes = np.ascontiguousarray(cleaned_utc["close"].to_numpy(dtype=np.float64))
+    vols = np.ascontiguousarray(cleaned_utc["volume"].to_numpy(dtype=np.float64))
+    return ts_arr, opens, highs, lows, closes, vols
 
 
 def is_signed_internal_symbol(symbol: str) -> bool:
@@ -353,18 +430,127 @@ class RthBarStore:
         timeframe: Timeframe = "5m",
         *,
         rth_only: bool = True,
+        enable_mmap_cache: bool = True,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.timeframe: Timeframe = validate_timeframe(timeframe)
         self.rth_only = rth_only
+        self.enable_mmap_cache = bool(enable_mmap_cache)
 
     def symbol_path(self, symbol: str, *, timeframe: Timeframe | None = None) -> Path:
         """Return canonical ``<SYMBOL>_<TF>.csv`` path inside ``data_dir``."""
         tf = validate_timeframe(timeframe) if timeframe is not None else self.timeframe
-        clean_sym = symbol.strip().upper()
-        if not clean_sym:
-            raise ValueError("Ticker symbol must be non-empty")
+        clean_sym = _validate_safe_symbol(symbol)
         return self.data_dir / f"{clean_sym}_{tf}.csv"
+
+    def _mmap_cache_root(self) -> Path:
+        return self.data_dir / ".ohlcv_mmap_cache"
+
+    def _mmap_cache_dir(self, symbol: str, timeframe: Timeframe) -> Path:
+        safe_sym = _validate_safe_symbol(symbol)
+        tf = validate_timeframe(timeframe)
+        root = self._mmap_cache_root().resolve()
+        cache_dir = (root / f"{safe_sym}_{tf}").resolve()
+        try:
+            cache_dir.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Resolved cache directory escapes cache root for '{symbol}'"
+            ) from exc
+        return cache_dir
+
+    def _write_mmap_bundle(
+        self,
+        core: RustCoreModuleProtocol,
+        cache_dir: Path,
+        csv_stat: os.stat_result,
+        tf: Timeframe,
+        allow_non_positive: bool,
+        ts_arr: np.ndarray,
+        opens: np.ndarray,
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        vols: np.ndarray,
+    ) -> None:
+        """Atomically write an OHLCV `.npy` sidecar bundle, rotating on Windows mmap locks."""
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        use_rev_subdir = False
+        existing_entries = list(cache_dir.iterdir())
+        if existing_entries:
+            for entry in existing_entries:
+                if entry.is_file() and entry.suffix == ".npy":
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        use_rev_subdir = True
+                elif entry.is_dir() and entry.name.startswith("rev_"):
+                    try:
+                        shutil.rmtree(entry)
+                    except OSError:
+                        use_rev_subdir = True
+
+        arrays_subdir = ""
+        if use_rev_subdir:
+            arrays_subdir = f"rev_{os.getpid()}_{time.time_ns()}"
+            core.write_ohlcv_npy_bundle(
+                str(cache_dir / arrays_subdir),
+                ts_arr,
+                opens,
+                highs,
+                lows,
+                closes,
+                vols,
+            )
+        else:
+            try:
+                core.write_ohlcv_npy_bundle(
+                    str(cache_dir),
+                    ts_arr,
+                    opens,
+                    highs,
+                    lows,
+                    closes,
+                    vols,
+                )
+            except OSError:
+                arrays_subdir = f"rev_{os.getpid()}_{time.time_ns()}"
+                core.write_ohlcv_npy_bundle(
+                    str(cache_dir / arrays_subdir),
+                    ts_arr,
+                    opens,
+                    highs,
+                    lows,
+                    closes,
+                    vols,
+                )
+
+        meta = {
+            "schema_version": _OHLCV_MMAP_SCHEMA_VERSION,
+            "size": int(csv_stat.st_size),
+            "mtime_ns": int(csv_stat.st_mtime_ns),
+            "tf": tf,
+            "rth_only": bool(self.rth_only),
+            "allow_non_positive": bool(allow_non_positive),
+            "arrays_subdir": arrays_subdir,
+        }
+        meta_path = cache_dir / "meta.json"
+        tmp_meta = cache_dir / f"meta.json.tmp.{os.getpid()}_{time.time_ns()}"
+        tmp_meta.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+        tmp_meta.replace(meta_path)
+
+    def clear_mmap_cache(self) -> None:
+        """Invalidate and best-effort remove all `.ohlcv_mmap_cache` sidecar artifacts."""
+        cache_root = self._mmap_cache_root()
+        if not cache_root.exists():
+            return
+        for meta_path in list(cache_root.rglob("meta.json")):
+            with contextlib.suppress(OSError):
+                meta_path.unlink(missing_ok=True)
+        for npy_path in list(cache_root.rglob("*.npy")):
+            with contextlib.suppress(OSError):
+                npy_path.unlink(missing_ok=True)
+        shutil.rmtree(cache_root, ignore_errors=True)
 
     def file_mtime_utc(self, symbol: str) -> datetime | None:
         """Return the UTC modification timestamp of ``symbol``'s CSV if present."""
@@ -372,6 +558,28 @@ class RthBarStore:
         if not path.exists():
             return None
         return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+
+    def _load_symbol_pandas(
+        self,
+        csv_path: Path,
+        tf: Timeframe,
+        tz: tzinfo,
+        allow_non_positive: bool,
+    ) -> pd.DataFrame | None:
+        """Read and clean a CSV via pandas; return ``None`` on parse/IO failure."""
+        try:
+            raw = pd.read_csv(csv_path)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, OSError):
+            return None
+        if raw.empty or not set(CSV_COLUMNS).issubset(raw.columns):
+            return empty_ohlcv_df(tz=tz)
+        return clean_ohlcv_bars(
+            raw,
+            timeframe=tf,
+            rth_only=self.rth_only,
+            tz=tz,
+            allow_non_positive_prices=allow_non_positive,
+        )
 
     def load_symbol(
         self,
@@ -383,35 +591,129 @@ class RthBarStore:
         """Load and clean one symbol CSV; return empty DataFrame when absent or corrupt."""
         tf = validate_timeframe(timeframe) if timeframe is not None else self.timeframe
         csv_path = self.symbol_path(symbol, timeframe=tf)
-        if not csv_path.exists() or csv_path.stat().st_size == 0:
+        if not csv_path.exists():
+            return empty_ohlcv_df(tz=tz)
+        csv_stat = csv_path.stat()
+        if csv_stat.st_size == 0:
             return empty_ohlcv_df(tz=tz)
 
-        try:
-            raw = pd.read_csv(csv_path)
-        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, OSError):
-            return empty_ohlcv_df(tz=tz)
+        allow_non_pos = is_signed_internal_symbol(symbol)
+        core = get_rust_core() if self.enable_mmap_cache else None
+        if core is not None:
+            cache_dir = self._mmap_cache_dir(symbol, tf)
+            meta_path = cache_dir / "meta.json"
+            if meta_path.is_file():
+                try:
+                    raw_meta = cast(object, json.loads(meta_path.read_text(encoding="utf-8")))
+                    if isinstance(raw_meta, dict):
+                        meta = cast(dict[str, object], raw_meta)
+                        arrays_subdir = meta.get("arrays_subdir", "")
+                        if (
+                            meta.get("schema_version") == _OHLCV_MMAP_SCHEMA_VERSION
+                            and meta.get("size") == int(csv_stat.st_size)
+                            and meta.get("mtime_ns") == int(csv_stat.st_mtime_ns)
+                            and meta.get("tf") == tf
+                            and meta.get("rth_only") is bool(self.rth_only)
+                            and meta.get("allow_non_positive") is bool(allow_non_pos)
+                            and isinstance(arrays_subdir, str)
+                        ):
+                            base_resolved = cache_dir.resolve()
+                            bundle_dir = (
+                                (cache_dir / arrays_subdir).resolve()
+                                if arrays_subdir
+                                else base_resolved
+                            )
+                            bundle_dir.relative_to(base_resolved)
+                            ts_b, o_b, h_b, l_b, c_b, v_b = core.read_ohlcv_npy_bundle(
+                                str(bundle_dir)
+                            )
+                            b_len = len(ts_b)
+                            if (
+                                b_len % 8 == 0
+                                and len(o_b) == b_len
+                                and len(h_b) == b_len
+                                and len(l_b) == b_len
+                                and len(c_b) == b_len
+                                and len(v_b) == b_len
+                            ):
+                                ts_arr = np.frombuffer(ts_b, dtype="<i8").copy()
+                                opens = np.frombuffer(o_b, dtype="<f8").copy()
+                                highs = np.frombuffer(h_b, dtype="<f8").copy()
+                                lows = np.frombuffer(l_b, dtype="<f8").copy()
+                                closes = np.frombuffer(c_b, dtype="<f8").copy()
+                                vols = np.frombuffer(v_b, dtype="<f8").copy()
+                                return _reconstruct_ohlcv_df(
+                                    ts_arr, opens, highs, lows, closes, vols, tz=tz
+                                )
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
 
-        if raw.empty or not set(CSV_COLUMNS).issubset(raw.columns):
-            return empty_ohlcv_df(tz=tz)
+            parsed = core.parse_and_clean_ohlcv_csv(
+                str(csv_path), tf, bool(self.rth_only), bool(allow_non_pos)
+            )
+            if parsed is not None:
+                ts_list, o_list, h_list, l_list, c_list, v_list = parsed
+                ts_arr = np.asarray(ts_list, dtype=np.int64)
+                opens = np.asarray(o_list, dtype=np.float64)
+                highs = np.asarray(h_list, dtype=np.float64)
+                lows = np.asarray(l_list, dtype=np.float64)
+                closes = np.asarray(c_list, dtype=np.float64)
+                vols = np.asarray(v_list, dtype=np.float64)
+                self._write_mmap_bundle(
+                    core,
+                    cache_dir,
+                    csv_stat,
+                    tf,
+                    allow_non_pos,
+                    ts_arr,
+                    opens,
+                    highs,
+                    lows,
+                    closes,
+                    vols,
+                )
+                return _reconstruct_ohlcv_df(ts_arr, opens, highs, lows, closes, vols, tz=tz)
 
-        return clean_ohlcv_bars(
-            raw,
-            timeframe=tf,
-            rth_only=self.rth_only,
-            tz=tz,
-            allow_non_positive_prices=is_signed_internal_symbol(symbol),
-        )
+            cleaned_utc = self._load_symbol_pandas(csv_path, tf, UTC, allow_non_pos)
+            if cleaned_utc is None:
+                return empty_ohlcv_df(tz=tz)
+            ts_arr, opens, highs, lows, closes, vols = _df_to_ohlcv_arrays(cleaned_utc)
+            self._write_mmap_bundle(
+                core,
+                cache_dir,
+                csv_stat,
+                tf,
+                allow_non_pos,
+                ts_arr,
+                opens,
+                highs,
+                lows,
+                closes,
+                vols,
+            )
+            if cleaned_utc.empty:
+                return empty_ohlcv_df(tz=tz)
+            out_idx = pd.DatetimeIndex(cleaned_utc.index).tz_convert(tz)
+            out_idx.name = "timestamp"
+            cleaned_utc.index = out_idx
+            return cleaned_utc
+
+        cleaned = self._load_symbol_pandas(csv_path, tf, tz, allow_non_pos)
+        if cleaned is None:
+            return empty_ohlcv_df(tz=tz)
+        return cleaned
 
     def save_symbol(self, symbol: str, df: pd.DataFrame) -> Path:
         """Normalize OHLCV bars to UTC ISO-8601 and atomically write ``<SYMBOL>_<TF>.csv``."""
         csv_path = self.symbol_path(symbol)
         csv_path.parent.mkdir(parents=True, exist_ok=True)
+        allow_non_pos = is_signed_internal_symbol(symbol)
         cleaned_utc = clean_ohlcv_bars(
             df,
             timeframe=self.timeframe,
             rth_only=self.rth_only,
             tz=UTC,
-            allow_non_positive_prices=is_signed_internal_symbol(symbol),
+            allow_non_positive_prices=allow_non_pos,
         )
         out = cleaned_utc.copy()
         utc_idx = pd.DatetimeIndex(out.index).tz_convert(UTC)
@@ -419,6 +721,30 @@ class RthBarStore:
         tmp_path = csv_path.with_suffix(".csv.tmp")
         out[CSV_COLUMNS].to_csv(tmp_path, index=False)
         tmp_path.replace(csv_path)
+
+        core = get_rust_core() if self.enable_mmap_cache else None
+        cache_dir = self._mmap_cache_dir(symbol, self.timeframe)
+        if core is not None:
+            csv_stat = csv_path.stat()
+            ts_arr, opens, highs, lows, closes, vols = _df_to_ohlcv_arrays(cleaned_utc)
+            self._write_mmap_bundle(
+                core,
+                cache_dir,
+                csv_stat,
+                self.timeframe,
+                allow_non_pos,
+                ts_arr,
+                opens,
+                highs,
+                lows,
+                closes,
+                vols,
+            )
+        else:
+            meta_path = cache_dir / "meta.json"
+            if meta_path.exists():
+                with contextlib.suppress(OSError):
+                    meta_path.unlink(missing_ok=True)
         return csv_path
 
     def load_universe(

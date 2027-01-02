@@ -755,11 +755,16 @@ def compute_causal_daily_trend_regime(
     fallback_bias: DailyTrendBias = "BEARISH",
 ) -> dict[str, DailyTrendBias]:
     """Compute strictly causal ``shift(1)`` daily SMA trend regime per ET session date."""
+    fallback_codes: dict[str, int] = {"BEARISH": 0, "BULLISH": 1, "NEUTRAL": 2}
     if isinstance(fast_sessions, bool) or fast_sessions < 5:
         raise ValueError(f"fast_sessions must be int >= 5, got {fast_sessions}")
     if isinstance(slow_sessions, bool) or slow_sessions < fast_sessions:
         raise ValueError(
             f"slow_sessions ({slow_sessions}) must be int >= fast_sessions ({fast_sessions})"
+        )
+    if fallback_bias not in fallback_codes:
+        raise ValueError(
+            f"fallback_bias must be one of BEARISH, BULLISH, NEUTRAL, got '{fallback_bias}'"
         )
     if bars_5m.empty:
         return {}
@@ -772,6 +777,30 @@ def compute_causal_daily_trend_regime(
         raise ValueError("bars_5m must have a DatetimeIndex or 'timestamp' column")
 
     et_idx = idx.tz_localize(ET_TZ) if idx.tz is None else idx.tz_convert(ET_TZ)
+    core = get_rust_core()
+    if core is not None:
+        valid_ts = np.asarray(et_idx.notna(), dtype=bool)
+        if not bool(np.any(valid_ts)):
+            return {}
+        closes = bars_5m["close"].to_numpy(dtype=np.float64)
+        if not bool(np.all(valid_ts)):
+            et_idx = pd.DatetimeIndex(et_idx[valid_ts])
+            closes = closes[valid_ts]
+        ts_ns = np.ascontiguousarray(et_idx.tz_convert("UTC").as_unit("ns").asi8, dtype=np.int64)
+        closes_c = np.ascontiguousarray(closes, dtype=np.float64)
+        ords, code_bytes = core.compute_causal_daily_trend_fast(
+            ts_ns,
+            closes_c,
+            int(fast_sessions),
+            int(slow_sessions),
+            fallback_codes[fallback_bias],
+        )
+        code_to_bias: tuple[DailyTrendBias, ...] = ("BEARISH", "BULLISH", "NEUTRAL")
+        return {
+            date.fromordinal(d).isoformat(): code_to_bias[c]
+            for d, c in zip(ords, code_bytes, strict=True)
+        }
+
     work = bars_5m.copy()
     work.index = et_idx
     if not et_idx.is_monotonic_increasing:

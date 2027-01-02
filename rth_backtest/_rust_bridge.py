@@ -80,6 +80,63 @@ SessionLiquidityTuple = tuple[
     float | None,
     int,
 ]
+OhlcvColumnsTuple = tuple[
+    list[int],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]
+OhlcvNpyBundleTuple = tuple[bytes, bytes, bytes, bytes, bytes, bytes]
+EquitiesFeaturesTuple = tuple[
+    list[int],
+    list[int],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    bytes,
+]
+EquitiesSimTradeTuple = tuple[
+    bool,
+    int,
+    int,
+    int,
+    int,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    int,
+    int,
+    int,
+    bool,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    int,
+    bool,
+    bool,
+    str,
+    float,
+]
 
 
 class RustCalendarGateIndexProtocol(Protocol):
@@ -770,6 +827,113 @@ class RustCoreModuleProtocol(Protocol):
         closes_buf: object,
         gap_min_pct: float,
     ) -> list[SessionLiquidityTuple]: ...
+
+    def parse_and_clean_ohlcv_csv(
+        self,
+        csv_path: str,
+        timeframe: str,
+        rth_only: bool,
+        allow_non_positive_prices: bool,
+    ) -> OhlcvColumnsTuple | None: ...
+
+    def write_ohlcv_npy_bundle(
+        self,
+        dir_path: str,
+        ts_ns_buf: object,
+        opens_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+    ) -> None: ...
+
+    def read_ohlcv_npy_bundle(self, dir_path: str) -> OhlcvNpyBundleTuple: ...
+
+    def compute_causal_daily_hv_fast(
+        self,
+        ts_ns_buf: object,
+        opens_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        window: int,
+        min_periods: int,
+        annualization_days: int,
+        min_vol: float,
+        max_vol: float,
+    ) -> tuple[list[int], list[float]]: ...
+
+    def compute_causal_daily_trend_fast(
+        self,
+        ts_ns_buf: object,
+        closes_buf: object,
+        fast_sessions: int,
+        slow_sessions: int,
+        fallback_code: int,
+    ) -> tuple[list[int], bytes]: ...
+
+    def prepare_equities_features_fast(
+        self,
+        ts_ns_buf: object,
+        opens_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+        atr_period: int,
+        rvol_lookback_days: int,
+        rvol_min_periods: int,
+        ema_period: int,
+        hv_window_days: int,
+        hv_min_periods: int,
+        hv_annualization_days: int,
+        hv_min_vol: float,
+        hv_max_vol: float,
+    ) -> EquitiesFeaturesTuple: ...
+
+    def simulate_equities_ticker_fast(
+        self,
+        ts_ns_buf: object,
+        opens_buf: object,
+        highs_buf: object,
+        lows_buf: object,
+        closes_buf: object,
+        vols_buf: object,
+        atr14_buf: object,
+        rth_open_buf: object,
+        vwaps_buf: object,
+        avg_bar_vols_tod_buf: object,
+        sess_rvols_buf: object,
+        bar_rvols_buf: object,
+        emas_buf: object,
+        valid_session_buf: object,
+        bar_minutes: int,
+        trigger_start_time: str,
+        trigger_end_time: str,
+        eod_flatten_time: str,
+        min_disp_atr: float,
+        max_disp_atr: float,
+        min_session_rvol: float,
+        min_bar_rvol: float,
+        vwap_mode: str,
+        min_vwap_clearance_atr: float,
+        stop_buffer_atr: float,
+        max_stop_atr: float,
+        scale1_r: float,
+        scale1_pct: float,
+        scale2_r: float,
+        scale2_pct: float,
+        time_stop_bars: int,
+        time_stop_min_mfe_r: float,
+        dollar_risk: float,
+        max_bar_vol_pct: float,
+        slippage_bps: float,
+        slippage_atr_mult: float,
+        stop_slippage_mult: float,
+        commission_per_share: float,
+        limit_trade_through: float,
+        conservative_same_bar_be: bool,
+    ) -> list[EquitiesSimTradeTuple]: ...
 
     def norm_cdf(self, x: float) -> float: ...
 

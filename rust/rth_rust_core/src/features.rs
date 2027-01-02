@@ -1,6 +1,6 @@
 //! Zero-copy 5m causal feature extraction and session liquidity pre-indexing kernels.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -933,6 +933,376 @@ pub fn preindex_session_liquidity_fast(
     Ok(out)
 }
 
+#[inline]
+fn rolling_mean_skipna(slice: &[f64], min_periods: usize) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for &v in slice {
+        if !v.is_nan() {
+            sum += v;
+            count += 1;
+        }
+    }
+    if count >= min_periods && count > 0 {
+        sum / (count as f64)
+    } else {
+        f64::NAN
+    }
+}
+
+#[inline]
+fn rolling_var_ddof1_skipna(slice: &[f64], min_periods: usize) -> (usize, f64) {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for &v in slice {
+        if !v.is_nan() {
+            sum += v;
+            count += 1;
+        }
+    }
+    if count < min_periods || count < 2 {
+        return (count, f64::NAN);
+    }
+    let mean = sum / (count as f64);
+    let mut sq = 0.0;
+    for &v in slice {
+        if !v.is_nan() {
+            let d = v - mean;
+            sq += d * d;
+        }
+    }
+    let var = (sq / ((count - 1) as f64)).max(0.0);
+    (count, var)
+}
+
+pub(crate) fn compute_causal_daily_hv_impl(
+    ts_ns: &[i64],
+    opens: &[f64],
+    highs: &[f64],
+    lows: &[f64],
+    closes: &[f64],
+    window: usize,
+    min_periods: usize,
+    annualization_days: i64,
+    min_vol: f64,
+    max_vol: f64,
+) -> (Vec<i32>, Vec<f64>) {
+    let n = ts_ns.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let is_sorted = ts_ns.windows(2).all(|w| w[0] <= w[1]);
+    let mut order: Vec<usize> = Vec::new();
+    if !is_sorted {
+        order = (0..n).collect();
+        order.sort_by_key(|&idx| ts_ns[idx]);
+    }
+
+    struct DailyOhlcAgg {
+        open: f64,
+        high: f64,
+        low: f64,
+        close: f64,
+    }
+
+    let mut daily_map: BTreeMap<i32, DailyOhlcAgg> = BTreeMap::new();
+    for pos in 0..n {
+        let idx = if is_sorted { pos } else { order[pos] };
+        let date_ord = utc_ns_to_et(ts_ns[idx]).date_ord;
+        let op = opens[idx];
+        let hi = highs[idx];
+        let lo = lows[idx];
+        let cl = closes[idx];
+
+        let entry = daily_map.entry(date_ord).or_insert(DailyOhlcAgg {
+            open: f64::NAN,
+            high: f64::NAN,
+            low: f64::NAN,
+            close: f64::NAN,
+        });
+        if entry.open.is_nan() && !op.is_nan() {
+            entry.open = op;
+        }
+        if !hi.is_nan() && (entry.high.is_nan() || hi > entry.high) {
+            entry.high = hi;
+        }
+        if !lo.is_nan() && (entry.low.is_nan() || lo < entry.low) {
+            entry.low = lo;
+        }
+        if !cl.is_nan() {
+            entry.close = cl;
+        }
+    }
+
+    let mut sess_ords: Vec<i32> = Vec::with_capacity(daily_map.len());
+    let mut d_open: Vec<f64> = Vec::with_capacity(daily_map.len());
+    let mut d_high: Vec<f64> = Vec::with_capacity(daily_map.len());
+    let mut d_low: Vec<f64> = Vec::with_capacity(daily_map.len());
+    let mut d_close: Vec<f64> = Vec::with_capacity(daily_map.len());
+
+    for (ord, agg) in daily_map {
+        if agg.open.is_finite()
+            && agg.open > 0.0
+            && agg.high.is_finite()
+            && agg.high > 0.0
+            && agg.low.is_finite()
+            && agg.low > 0.0
+            && agg.close.is_finite()
+            && agg.close > 0.0
+        {
+            sess_ords.push(ord);
+            d_open.push(agg.open);
+            d_high.push(agg.high);
+            d_low.push(agg.low);
+            d_close.push(agg.close);
+        }
+    }
+
+    let m = sess_ords.len();
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let eff_min = window.min(min_periods).max(2);
+    let mut log_o = vec![f64::NAN; m];
+    let mut log_c = Vec::with_capacity(m);
+    let mut rs = Vec::with_capacity(m);
+    let mut cc_ret = vec![f64::NAN; m];
+
+    for i in 0..m {
+        if i >= 1 {
+            log_o[i] = (d_open[i] / d_close[i - 1]).ln();
+            cc_ret[i] = (d_close[i] / d_close[i - 1]).ln();
+        }
+        log_c.push((d_close[i] / d_open[i]).ln());
+        let rs_raw = (d_high[i] / d_close[i]).ln() * (d_high[i] / d_open[i]).ln()
+            + (d_low[i] / d_close[i]).ln() * (d_low[i] / d_open[i]).ln();
+        rs.push(if rs_raw.is_nan() {
+            f64::NAN
+        } else {
+            rs_raw.max(0.0)
+        });
+    }
+
+    let ann_f = annualization_days as f64;
+    let sqrt_ann = ann_f.sqrt();
+    let mut combined = vec![f64::NAN; m];
+
+    for i in 0..m {
+        let lo = (i + 1).saturating_sub(window);
+        let (count_o, var_o) = rolling_var_ddof1_skipna(&log_o[lo..=i], eff_min);
+        let (_, var_c) = rolling_var_ddof1_skipna(&log_c[lo..=i], eff_min);
+        let mean_rs = rolling_mean_skipna(&rs[lo..=i], eff_min);
+        let (_, var_cc) = rolling_var_ddof1_skipna(&cc_ret[lo..=i], eff_min);
+
+        let n_obs = if count_o >= eff_min {
+            count_o as f64
+        } else {
+            f64::NAN
+        };
+        let k = if n_obs >= 2.0 {
+            0.34 / (1.34 + (n_obs + 1.0) / (n_obs - 1.0))
+        } else {
+            f64::NAN
+        };
+        let yz_var_raw = var_o + k * var_c + (1.0 - k) * mean_rs;
+        let yz_var = if yz_var_raw.is_nan() {
+            f64::NAN
+        } else {
+            yz_var_raw.max(0.0)
+        };
+        let yz_vol = (yz_var * ann_f).sqrt();
+        let cc_vol = var_cc.sqrt() * sqrt_ann;
+
+        combined[i] = if yz_vol.is_finite() && yz_vol > 1e-12 {
+            yz_vol
+        } else {
+            cc_vol
+        };
+    }
+
+    let mut causal = vec![f64::NAN; m];
+    for i in 1..m {
+        let v = combined[i - 1];
+        if !v.is_nan() {
+            causal[i] = v.clamp(min_vol, max_vol);
+        }
+    }
+
+    (sess_ords, causal)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_causal_daily_hv_fast(
+    ts_ns_buf: &Bound<'_, PyAny>,
+    opens_buf: &Bound<'_, PyAny>,
+    highs_buf: &Bound<'_, PyAny>,
+    lows_buf: &Bound<'_, PyAny>,
+    closes_buf: &Bound<'_, PyAny>,
+    window: i64,
+    min_periods: i64,
+    annualization_days: i64,
+    min_vol: f64,
+    max_vol: f64,
+) -> PyResult<(Vec<i32>, Vec<f64>)> {
+    if window < 2 {
+        return Err(PyValueError::new_err(format!(
+            "window must be >= 2, got {window}"
+        )));
+    }
+    if min_periods < 1 {
+        return Err(PyValueError::new_err(format!(
+            "min_periods must be >= 1, got {min_periods}"
+        )));
+    }
+    if annualization_days <= 0 {
+        return Err(PyValueError::new_err(format!(
+            "annualization_days must be > 0, got {annualization_days}"
+        )));
+    }
+    if !min_vol.is_finite() || !max_vol.is_finite() || min_vol > max_vol {
+        return Err(PyValueError::new_err(format!(
+            "min_vol/max_vol must be finite with min_vol <= max_vol, got ({min_vol}, {max_vol})"
+        )));
+    }
+
+    let ts = load_py_buffer::<i64>(ts_ns_buf, "ts_ns")?;
+    let opens = load_py_buffer::<f64>(opens_buf, "opens")?;
+    let highs = load_py_buffer::<f64>(highs_buf, "highs")?;
+    let lows = load_py_buffer::<f64>(lows_buf, "lows")?;
+    let closes = load_py_buffer::<f64>(closes_buf, "closes")?;
+    let n = ts.len();
+    check_same_len(n, opens.len(), "opens")?;
+    check_same_len(n, highs.len(), "highs")?;
+    check_same_len(n, lows.len(), "lows")?;
+    check_same_len(n, closes.len(), "closes")?;
+    Ok(compute_causal_daily_hv_impl(
+        ts.as_slice(),
+        opens.as_slice(),
+        highs.as_slice(),
+        lows.as_slice(),
+        closes.as_slice(),
+        window as usize,
+        min_periods as usize,
+        annualization_days,
+        min_vol,
+        max_vol,
+    ))
+}
+
+fn compute_causal_daily_trend_impl(
+    ts_ns: &[i64],
+    closes: &[f64],
+    fast_sessions: usize,
+    slow_sessions: usize,
+    fallback_code: u8,
+) -> (Vec<i32>, Vec<u8>) {
+    let n = ts_ns.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let is_sorted = ts_ns.windows(2).all(|w| w[0] <= w[1]);
+    let mut order: Vec<usize> = Vec::new();
+    if !is_sorted {
+        order = (0..n).collect();
+        order.sort_by_key(|&idx| ts_ns[idx]);
+    }
+
+    let mut daily_close_map: BTreeMap<i32, f64> = BTreeMap::new();
+    for pos in 0..n {
+        let idx = if is_sorted { pos } else { order[pos] };
+        let et = utc_ns_to_et(ts_ns[idx]);
+        let sec = (et.hour * 3600 + et.minute * 60 + et.second) as i32;
+        if !(RTH_START_SEC..RTH_END_SEC).contains(&sec) {
+            continue;
+        }
+        let cl = closes[idx];
+        let entry = daily_close_map.entry(et.date_ord).or_insert(f64::NAN);
+        if !cl.is_nan() {
+            *entry = cl;
+        }
+    }
+
+    let m = daily_close_map.len();
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut date_ords = Vec::with_capacity(m);
+    let mut daily_closes = Vec::with_capacity(m);
+    for (d_ord, cl) in daily_close_map {
+        date_ords.push(d_ord);
+        daily_closes.push(cl);
+    }
+
+    let mut pdc = vec![f64::NAN; m];
+    for i in 1..m {
+        pdc[i] = daily_closes[i - 1];
+    }
+
+    let min_fast = fast_sessions.min(10);
+    let min_slow = slow_sessions.min(20);
+    let mut codes = Vec::with_capacity(m);
+    for i in 0..m {
+        let lo_f = (i + 1).saturating_sub(fast_sessions);
+        let lo_s = (i + 1).saturating_sub(slow_sessions);
+        let p_val = pdc[i];
+        let f_val = rolling_mean_skipna(&pdc[lo_f..=i], min_fast);
+        let s_val = rolling_mean_skipna(&pdc[lo_s..=i], min_slow);
+        let code = if !(p_val.is_finite() && f_val.is_finite() && s_val.is_finite()) {
+            fallback_code
+        } else if p_val > f_val && f_val >= s_val {
+            1u8
+        } else if p_val < f_val && (f_val <= s_val || p_val < s_val) {
+            0u8
+        } else {
+            2u8
+        };
+        codes.push(code);
+    }
+
+    (date_ords, codes)
+}
+
+#[pyfunction]
+pub fn compute_causal_daily_trend_fast(
+    ts_ns_buf: &Bound<'_, PyAny>,
+    closes_buf: &Bound<'_, PyAny>,
+    fast_sessions: i64,
+    slow_sessions: i64,
+    fallback_code: i64,
+) -> PyResult<(Vec<i32>, Vec<u8>)> {
+    if fast_sessions < 5 {
+        return Err(PyValueError::new_err(format!(
+            "fast_sessions must be >= 5, got {fast_sessions}"
+        )));
+    }
+    if slow_sessions < fast_sessions {
+        return Err(PyValueError::new_err(format!(
+            "slow_sessions ({slow_sessions}) must be >= fast_sessions ({fast_sessions})"
+        )));
+    }
+    if !(0..=2).contains(&fallback_code) {
+        return Err(PyValueError::new_err(format!(
+            "fallback_code must be in 0..=2, got {fallback_code}"
+        )));
+    }
+
+    let ts = load_py_buffer::<i64>(ts_ns_buf, "ts_ns")?;
+    let closes = load_py_buffer::<f64>(closes_buf, "closes")?;
+    check_same_len(ts.len(), closes.len(), "closes")?;
+    Ok(compute_causal_daily_trend_impl(
+        ts.as_slice(),
+        closes.as_slice(),
+        fast_sessions as usize,
+        slow_sessions as usize,
+        fallback_code as u8,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,5 +1529,93 @@ mod tests {
         assert!(out2[1].2.unwrap().is_nan());  // PDL
         assert!(out2[1].4.unwrap().is_nan());  // ONH
         assert!(out2[1].5.unwrap().is_nan());  // ONL
+    }
+
+    #[test]
+    fn test_compute_causal_daily_hv_yz_and_c2c_fallback() {
+        let mut ts = Vec::new();
+        let mut o = Vec::new();
+        let mut h = Vec::new();
+        let mut l = Vec::new();
+        let mut c = Vec::new();
+
+        // 6 sessions: constant open/high/low/close on each day except close drift -> RS=0, var_c=0, var_o>0
+        let days = [10u32, 11, 12, 13, 14, 17];
+        let prices = [100.0, 102.0, 101.0, 105.0, 103.0, 106.0];
+        for (i, &day) in days.iter().enumerate() {
+            ts.push(et_civil_time_to_utc_ns(2024, 6, day, 9, 30, 0));
+            let p = prices[i];
+            o.push(p);
+            h.push(p);
+            l.push(p);
+            c.push(p);
+        }
+
+        // Unsorted check: reverse last two elements
+        let (ords, hv) = compute_causal_daily_hv_impl(&ts, &o, &h, &l, &c, 4, 2, 252, 0.05, 3.0);
+        assert_eq!(ords.len(), 6);
+        assert!(hv[0].is_nan()); // shift(1)
+        assert!(hv[1].is_nan()); // day 0 had only 0 log_o obs
+        assert!(hv[2].is_nan()); // day 1 had only 1 log_o obs (< eff_min=2)
+        // day 2 has 2 log_o obs -> shifted into hv[3]
+        assert!(hv[3].is_finite() && hv[3] >= 0.05 && hv[3] <= 3.0);
+
+        // Flat prices -> yz_vol == 0 -> C2C fallback (also 0) -> clamped to min_vol=0.05
+        let flat = [100.0; 6];
+        let (_, hv_flat) =
+            compute_causal_daily_hv_impl(&ts, &flat, &flat, &flat, &flat, 4, 2, 252, 0.05, 3.0);
+        assert!((hv_flat[3] - 0.05).abs() < 1e-12);
+
+        // Shuffled order produces identical result
+        let mut ts_shuf = ts.clone();
+        let mut o_shuf = o.clone();
+        let mut h_shuf = h.clone();
+        let mut l_shuf = l.clone();
+        let mut c_shuf = c.clone();
+        ts_shuf.reverse();
+        o_shuf.reverse();
+        h_shuf.reverse();
+        l_shuf.reverse();
+        c_shuf.reverse();
+        let (ords_s, hv_s) =
+            compute_causal_daily_hv_impl(&ts_shuf, &o_shuf, &h_shuf, &l_shuf, &c_shuf, 4, 2, 252, 0.05, 3.0);
+        assert_eq!(ords, ords_s);
+        for i in 0..hv.len() {
+            if hv[i].is_nan() {
+                assert!(hv_s[i].is_nan());
+            } else {
+                assert!((hv[i] - hv_s[i]).abs() < 1e-15);
+            }
+        }
+    }
+
+    #[test]
+    fn test_compute_causal_daily_trend_codes_and_shift() {
+        let mut ts = Vec::new();
+        let mut cl = Vec::new();
+        // 15 strictly rising sessions + 1 sharp drop session (total 16 sessions)
+        let mut day_ord = date_ord_from_civil(2024, 5, 1) as i32;
+        for i in 0..16 {
+            while crate::dte::weekday_from_ord(day_ord as i64) >= 5 {
+                day_ord += 1;
+            }
+            ts.push(crate::calendar::et_ord_time_to_utc_ns(day_ord, 9, 30, 0));
+            let val = if i < 14 { 100.0 + (i as f64) * 2.0 } else { 80.0 };
+            cl.push(val);
+            day_ord += 1;
+        }
+        // fast=5, slow=5 -> min_fast=5, min_slow=5; fallback=2 (NEUTRAL)
+        let (ords, codes) = compute_causal_daily_trend_impl(&ts, &cl, 5, 5, 2);
+        assert_eq!(ords.len(), 16);
+        // First 5 sessions lack 5 valid pdc values -> fallback=2
+        for &code in &codes[..5] {
+            assert_eq!(code, 2);
+        }
+        // Session 5 uses pdc=daily_closes[4]=108 > sma5(100..108)=104 -> BULLISH (1)
+        assert_eq!(codes[5], 1);
+        // Session 14 uses pdc=daily_closes[13]=126 (still before drop!) -> BULLISH (1)
+        assert_eq!(codes[14], 1);
+        // Session 15 uses pdc=daily_closes[14]=80 < sma5 -> BEARISH (0)
+        assert_eq!(codes[15], 0);
     }
 }

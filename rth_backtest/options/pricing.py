@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, cast
 
 import numpy as np
 import pandas as pd
 
+from rth_backtest._rust_bridge import get_rust_core
 from rth_backtest.bar_store import ET_TZ
 
 OptionRight = Literal["C", "P"]
@@ -448,15 +449,73 @@ def compute_causal_daily_hv(
     Session ``d`` receives volatility estimated exclusively from completed sessions
     strictly prior to ``d``, guaranteeing zero intra-session or future-session leakage.
     """
-    if window < 2:
+    if isinstance(window, bool) or window < 2:
         raise ValueError(f"window must be >= 2, got {window}")
-    if min_periods < 1:
+    if isinstance(min_periods, bool) or min_periods < 1:
         raise ValueError(f"min_periods must be >= 1, got {min_periods}")
-    if annualization_days <= 0:
+    if isinstance(annualization_days, bool) or annualization_days <= 0:
         raise ValueError(f"annualization_days must be > 0, got {annualization_days}")
+    if (
+        isinstance(min_vol, bool)
+        or isinstance(max_vol, bool)
+        or not math.isfinite(min_vol)
+        or not math.isfinite(max_vol)
+        or min_vol > max_vol
+    ):
+        raise ValueError(
+            f"min_vol/max_vol must be finite with min_vol <= max_vol, got ({min_vol}, {max_vol})"
+        )
 
     if bars_df.empty:
         return pd.Series(dtype=float, name="causal_hv")
+
+    core = get_rust_core()
+    if core is not None and (
+        isinstance(bars_df.index, pd.DatetimeIndex) or "timestamp" in bars_df.columns
+    ):
+        if isinstance(bars_df.index, pd.DatetimeIndex):
+            idx = bars_df.index
+            et_idx = idx.tz_localize(ET_TZ) if idx.tz is None else idx.tz_convert(ET_TZ)
+        else:
+            ts = pd.to_datetime(bars_df["timestamp"], utc=True, errors="coerce")
+            et_idx = pd.DatetimeIndex(ts).tz_convert(ET_TZ)
+
+        valid_ts = np.asarray(et_idx.notna(), dtype=bool)
+        if not bool(np.any(valid_ts)):
+            return pd.Series(dtype=float, name="causal_hv")
+        if not bool(np.all(valid_ts)):
+            et_idx = pd.DatetimeIndex(et_idx[valid_ts])
+            opens = np.ascontiguousarray(bars_df["open"].to_numpy(dtype=np.float64)[valid_ts])
+            highs = np.ascontiguousarray(bars_df["high"].to_numpy(dtype=np.float64)[valid_ts])
+            lows = np.ascontiguousarray(bars_df["low"].to_numpy(dtype=np.float64)[valid_ts])
+            closes = np.ascontiguousarray(bars_df["close"].to_numpy(dtype=np.float64)[valid_ts])
+        else:
+            opens = np.ascontiguousarray(bars_df["open"].to_numpy(dtype=np.float64))
+            highs = np.ascontiguousarray(bars_df["high"].to_numpy(dtype=np.float64))
+            lows = np.ascontiguousarray(bars_df["low"].to_numpy(dtype=np.float64))
+            closes = np.ascontiguousarray(bars_df["close"].to_numpy(dtype=np.float64))
+
+        ts_ns = np.ascontiguousarray(et_idx.tz_convert(UTC).as_unit("ns").asi8, dtype=np.int64)
+        ords, vals = core.compute_causal_daily_hv_fast(
+            ts_ns,
+            opens,
+            highs,
+            lows,
+            closes,
+            int(window),
+            int(min_periods),
+            int(annualization_days),
+            float(min_vol),
+            float(max_vol),
+        )
+        if not ords:
+            return pd.Series(dtype=float, name="causal_hv")
+        return pd.Series(
+            np.asarray(vals, dtype=float),
+            index=pd.Index([date.fromordinal(d).isoformat() for d in ords], name="session_date"),
+            name="causal_hv",
+            dtype=float,
+        )
 
     work = cast(pd.DataFrame, bars_df[["open", "high", "low", "close"]].copy())
     if isinstance(bars_df.index, pd.DatetimeIndex):
@@ -487,7 +546,11 @@ def compute_causal_daily_hv(
         close=("close", "last"),
     )
     valid_mask = (
-        (daily["open"] > 0.0)
+        np.isfinite(daily["open"])
+        & np.isfinite(daily["high"])
+        & np.isfinite(daily["low"])
+        & np.isfinite(daily["close"])
+        & (daily["open"] > 0.0)
         & (daily["high"] > 0.0)
         & (daily["low"] > 0.0)
         & (daily["close"] > 0.0)

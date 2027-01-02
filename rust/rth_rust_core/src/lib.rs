@@ -3,9 +3,11 @@
 mod bs_math;
 mod calendar;
 mod dte;
+mod equities;
 mod features;
 mod gex;
 mod npy_mmap;
+mod ohlcv_io;
 mod selection;
 mod store;
 mod synthetic;
@@ -19,12 +21,17 @@ use crate::dte::{
     add_trading_days_ord, calendar_years_to_expiry_impl, trading_days_to_expiry_impl,
     trading_session_dte_impl, years_to_expiry_impl,
 };
+use crate::equities::{prepare_equities_features_fast, simulate_equities_ticker_fast};
 use crate::features::{
-    compute_anchored_vwap_fast, compute_causal_vpa_5m_fast, compute_intraday_vwap_bands_fast,
+    compute_anchored_vwap_fast, compute_causal_daily_hv_fast, compute_causal_daily_trend_fast,
+    compute_causal_vpa_5m_fast, compute_intraday_vwap_bands_fast,
     compute_rolling_multi_anchor_avwaps_fast, compute_rvol_5m_fast, compute_vix_intraday_vwap_fast,
     extract_et_bar_fields, preindex_session_liquidity_fast,
 };
 use crate::gex::RustGexResult;
+use crate::ohlcv_io::{
+    parse_and_clean_ohlcv_csv, read_ohlcv_npy_bundle, write_ohlcv_npy_bundle,
+};
 use crate::selection::RustContractSelectionResult;
 use crate::store::RustCsrChainStore;
 use crate::synthetic::{
@@ -136,6 +143,13 @@ fn rth_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_anchored_vwap_fast, m)?)?;
     m.add_function(wrap_pyfunction!(compute_rolling_multi_anchor_avwaps_fast, m)?)?;
     m.add_function(wrap_pyfunction!(preindex_session_liquidity_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_and_clean_ohlcv_csv, m)?)?;
+    m.add_function(wrap_pyfunction!(write_ohlcv_npy_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(read_ohlcv_npy_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_causal_daily_hv_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_causal_daily_trend_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(prepare_equities_features_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_equities_ticker_fast, m)?)?;
     m.add_class::<RustGexResult>()?;
     m.add_class::<RustContractSelectionResult>()?;
     m.add_class::<RustCsrChainStore>()?;

@@ -46,7 +46,7 @@ try {
             }
         }
 
-        $blockedPathPattern = '^(?:(?:.*[\\/])?\.env(?:\.(?!example$).*)?$|schwab_token\.json$|.*[\\/]schwab_token\.json$|\.agents[\\/]brain[\\/]handoff\.md$|data(?:[\\/]|$)|outputs(?:[\\/]|$)|\.chain_mmap_cache(?:[\\/]|$))'
+        $blockedPathPattern = '^(?:(?:.*[\\/])?\.env(?:\.(?!example$).*)?$|schwab_token\.json$|.*[\\/]schwab_token\.json$|\.agents[\\/]brain[\\/]handoff\.md$|data(?:[\\/]|$)|outputs(?:[\\/]|$)|(?:.*[\\/])?\.chain_mmap_cache(?:[\\/]|$)|(?:.*[\\/])?\.ohlcv_mmap_cache(?:[\\/]|$))'
         $blockedExtPattern = '\.(?:csv|png|html|sqlite|sqlite3|db)$'
         function Test-BlockedGitPath {
             param([Parameter(Mandatory)][string]$CandidatePath)
